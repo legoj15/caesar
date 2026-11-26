@@ -722,6 +722,197 @@ def test_plaza_path_structure_for_battery_a():
 
 
 # =========================================================================== #
+# Closed-loop navigation (NavStep.repeat_until_max): the plaza card boundary
+# =========================================================================== #
+# The number of plaza announcement cards varies per launch, so the clear-modals
+# step repeats its A until the walkable plaza is VERIFIED -- pressing one time
+# too many opens the player's own Mii menu and the rest of the path walks into a
+# different game. The frames here are built synthetically from the region-mean
+# table next to PLAZA_NAME_LABEL_REGION (measured 2026-11-26), so the predicate
+# is exercised without a console.
+_PLAZA_STATE_MEANS = {
+    # state: (name-label mean RGB, card-margin mean RGB) from the measured table
+    "title-card": ((2, 46, 16), (19, 45, 22)),
+    "card": ((38, 81, 53), (254, 254, 254)),
+    "plaza": ((254, 255, 254), (89, 185, 102)),
+}
+
+
+def _plaza_frame(state: str):
+    """A synthetic 400x240 top screen for one measured plaza state: a base
+    colour with the two measured regions painted at their measured means."""
+    from PIL import Image
+
+    name_rgb, margin_rgb = _PLAZA_STATE_MEANS[state]
+    img = Image.new("RGB", (400, 240), (12, 12, 12))
+    for (x, y, w, h), rgb in (
+        (cc.PLAZA_NAME_LABEL_REGION, name_rgb),
+        (cc.PLAZA_CARD_MARGIN_REGION, margin_rgb),
+    ):
+        img.paste(rgb, (x, y, x + w, y + h))
+    return img
+
+
+class ScriptedEye:
+    """A ScreenSource fake serving a scripted frame per grab, HOLDING the last
+    one when the script runs out (a screen that stops changing)."""
+
+    name = "scripted"
+
+    def __init__(self, frames) -> None:
+        self.frames = list(frames)
+        self.grabs = 0
+
+    def grab(self, step, screen="top"):
+        self.grabs += 1
+        return self.frames[min(self.grabs, len(self.frames)) - 1]
+
+
+class CountingSink:
+    """An InputClient fake that records button presses (the closed-loop tests
+    need the press COUNT, not the packets the sims deliver)."""
+
+    def __init__(self) -> None:
+        self.press_log: list[tuple[str, ...]] = []
+
+    def press(self, buttons, hold_ms=80) -> None:
+        self.press_log.append(tuple(buttons))
+
+    def touch(self, x, y, hold_ms=80) -> None:
+        pass
+
+    def close(self) -> None:
+        pass
+
+
+def _no_settle(monkeypatch):
+    """No-op every harness sleep: the closed-loop tests drive the REAL
+    clear-modals step (2500 ms after each A + MODAL_CLEAR_SETTLE_MS per repeat),
+    which must not cost real seconds offline."""
+    monkeypatch.setattr(cc.time, "sleep", lambda _s: None)
+
+
+def _eye_sess(tmp_path, frames):
+    """A session with the scripted eye on the NTR slot and the counting sink on
+    the input slot -- no sims, no console."""
+    eye = ScriptedEye(frames)
+    sink = CountingSink()
+    sess = ConsoleCaptureSession(_cfg(tmp_path), input_client=sink,
+                                 screen_sources={"ntr": eye})
+    return sess, eye, sink
+
+
+def _clear_modals_step():
+    """The default (closed-loop) clear-modals step of the plaza path."""
+    return next(s for s in plaza_path_for_track("Entrance")
+                if s.name == "clear-modals")
+
+
+def test_clear_modals_presses_a_once_per_overlay_then_stops(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # title card -> one announcement card -> walkable plaza: exactly two A
+    # presses (one per overlay) and then stop -- one press more opens the
+    # player's own Mii menu.
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("title-card"),
+                                           _plaza_frame("card"),
+                                           _plaza_frame("plaza")])
+    res = sess.navigate([_clear_modals_step()])
+    assert res.ok, res.message
+    assert sink.press_log == [("A",), ("A",)]
+    assert res.data["checkpoints"][0]["repeats"] == 2
+
+
+def test_clear_modals_presses_nothing_when_already_at_the_plaza(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # The loop verifies FIRST: a plaza already reached presses nothing at all.
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
+    res = sess.navigate([_clear_modals_step()])
+    assert res.ok, res.message
+    assert sink.press_log == []
+    assert eye.grabs == 1
+    assert res.data["checkpoints"][0]["repeats"] == 0
+
+
+def test_clear_modals_stuck_card_fails_at_the_bound(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # A card that never goes away: exactly repeat_until_max presses, then the
+    # checkpoint fails and names the step.
+    bound = _clear_modals_step().repeat_until_max
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("card")])
+    res = sess.navigate([_clear_modals_step()])
+    assert not res.ok
+    assert res.data["failed_step"] == "clear-modals"
+    assert sink.press_log == [("A",)] * bound
+    assert res.data["checkpoints"][0]["repeats"] == bound
+
+
+def test_closed_loop_step_without_mean_rgb_refused_before_any_tap(tmp_path):
+    # With only the frame-is-present check the loop would "succeed" at once and
+    # press nothing -- so it is refused outright, before any grab or tap.
+    sess, eye, sink = _eye_sess(tmp_path, [])
+    hintless = [NavStep("look", (Tap(("A",),),), ExpectScreen("cp", "top"),
+                        repeat_until_max=3)]
+    with pytest.raises(ValueError, match="mean_rgb"):
+        sess.navigate(hintless)
+    assert sink.press_log == [] and eye.grabs == 0
+    # a closed-loop step with no expectation at all is the same trap
+    with pytest.raises(ValueError, match="mean_rgb"):
+        sess.navigate([NavStep("bare", (Tap(("A",),),), repeat_until_max=3)])
+    assert sink.press_log == [] and eye.grabs == 0
+
+
+def test_modal_clear_a_presses_override_keeps_the_fixed_step():
+    # None (the new default) builds the closed-loop step; an integer keeps the
+    # old fixed-count step verbatim, for a caller with no usable eye.
+    loop_step = next(s for s in cc.plaza_music_player_path(0)
+                     if s.name == "clear-modals")
+    fixed_step = next(s for s in cc.plaza_music_player_path(
+        0, modal_clear_a_presses=2) if s.name == "clear-modals")
+    assert loop_step.repeat_until_max == 8
+    assert len(loop_step.taps) == 1 and loop_step.taps[0].buttons == ("A",)
+    assert loop_step.taps[0].wait_ms == 2500          # kept after each A
+    assert loop_step.settle_ms == cc.MODAL_CLEAR_SETTLE_MS
+    assert loop_step.expect == cc.PLAZA_MAIN_EXPECT
+    assert loop_step.expect.region == cc.PLAZA_NAME_LABEL_REGION
+    assert loop_step.expect.hints["mean_rgb"] == cc.MEAN_RGB_WHITE
+    assert fixed_step.repeat_until_max == 0 and len(fixed_step.taps) == 2
+    assert all(t.buttons == ("A",) for t in fixed_step.taps)
+    assert "mean_rgb" not in fixed_step.expect.hints  # the old prose-only step
+    assert cc.PLAZA_PROFILE.modal_clear_a_presses is None
+
+
+def test_closed_loop_predicate_ignores_the_callers_verifier(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # The predicate is evaluated through a RegionMeanVerifier even when the
+    # caller passed a frame-presence-only verifier: an AcceptingVerifier would
+    # "hold" on the title-card frame at once and the loop would press nothing.
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("title-card"),
+                                           _plaza_frame("card"),
+                                           _plaza_frame("plaza")])
+    res = sess.navigate([_clear_modals_step()], verifier=cc.AcceptingVerifier())
+    assert res.ok, res.message
+    assert sink.press_log == [("A",), ("A",)]
+
+
+def test_engine_default_verifier_checks_mean_rgb_open_loop(tmp_path):
+    # The engine default wraps AcceptingVerifier in RegionMeanVerifier: an
+    # open-loop step carrying a mean_rgb hint is identity-checked by the default
+    # session, and a hint-less step keeps the frame-is-present behaviour.
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("card")])
+    card_margin_white = NavStep("card-margin-white", (), ExpectScreen(
+        "cards-up", "top", region=cc.PLAZA_CARD_MARGIN_REGION,
+        hints={"mean_rgb": cc.MEAN_RGB_WHITE}), settle_ms=0)
+    name_label_white = NavStep("name-label-white", (), ExpectScreen(
+        "plaza-main", "top", region=cc.PLAZA_NAME_LABEL_REGION,
+        hints={"mean_rgb": cc.MEAN_RGB_WHITE}), settle_ms=0)
+    assert sess.navigate([card_margin_white]).ok   # a card's margin IS white
+    res = sess.navigate([name_label_white])        # a card's name label is not
+    assert not res.ok and res.data["failed_step"] == "name-label-white"
+    prose = NavStep("prose", (), ExpectScreen("cp", "top"), settle_ms=0)
+    assert sess.navigate([prose]).ok               # unchanged hint-less default
+
+
+# =========================================================================== #
 # Stage 4: record (level assertion inline)
 # =========================================================================== #
 def test_record_good_passes_and_uses_correct_seconds(tmp_path):

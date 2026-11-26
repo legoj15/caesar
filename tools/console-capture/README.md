@@ -22,7 +22,7 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
 | --- | --- | --- |
 | 1. preflight | `preflight()` | File service reachable + NTR stream healthy; re-applies the Rosalina volume-override pin **closed-loop against the text readout** (every press verified from the cursor text, the value read back from the `Value: [NN%]` row). |
 | 2. deploy | `deploy(bcsar)` | **Verify-first**, straight over the file service (`/luma/titles/` content lane, port 4952 — **no ftpd**): `ftp_get` the remote back and sha256-compare — identical bytes = "already deployed, verified" with no write; differing bytes are pushed then re-verified. Refuses a >16 MiB cartridge **before** transferring, and names a missing LayeredFS directory (the lane has no MKD). |
-| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. |
+| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed. |
 | 4. record | `record(out, passes, ...)` | ffmpeg/dshow capture of N passes' seconds, then a **level/noise assertion** (peak window, noise floor, both channels present; loud fail on clipping/silence). |
 | 5. verdict | `verdict(capture, render)` | Runs `console_tolerance.py`; maps exit 0/1/2 → PASS / out-of-tolerance / harness-error. |
 | 6. perturbation A/B | `perturbation_ab(...)` | Records the same pass twice, NTR streaming **on** then **off**, and reports whether the audio moved beyond noise (proves the stream doesn't perturb the DAC). |
@@ -63,8 +63,27 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   is the real guard**, and a wrong count fails there loudly rather than
   launching the wrong tile. The checkpoint fires *before* the launching A. Fresh
   launch: splash + "Please wait" (~11 s) → "Careful!" modal ("Play"
-  preselected) → announcement cards (ONE `A` each, count varies — 2 on the
-  verified run; an extra `A` opens your own Mii's menu, `B` backs out).
+  preselected) → a **title card**, then the **announcement cards** (ONE `A`
+  each; the count varies per launch, so no fixed press list can know it — an
+  extra `A` past the last card opens your own Mii's menu, `B` backs out).
+  `clear-modals` therefore runs **closed-loop** (`NavStep.repeat_until_max`,
+  bound 8): it grabs a frame and verifies FIRST — an already-clear plaza
+  presses nothing — then presses one `A` per repeat (2500 ms after each A),
+  re-verifying after each, failing at its bound if the cards never clear.
+  **The predicate** (measured 2026-11-26 from three real-console frames off
+  the NTR/JPEG stream, so "white" tolerates 225–255 per channel): the
+  top-screen **name-label region `(126, 221, 24, 14)`** reads white only on
+  the walkable plaza (title card ≈ (2, 46, 16), card ≈ (38, 81, 53)), and the
+  **card-margin region `(30, 40, 40, 150)`** reads white only while a card is
+  up (plaza ≈ (89, 185, 102)). The step targets the walkable plaza through the
+  name-label region (`PLAZA_MAIN_EXPECT`; the engine default verifier,
+  `RegionMeanVerifier` wrapping `AcceptingVerifier`, identity-checks any step
+  carrying a `mean_rgb` hint). Passing an integer `modal_clear_a_presses`
+  keeps the old fixed-count press list, for a caller with no usable eye.
+  **Limit that remains:** the predicates describe a first visit of the
+  session — a relaunch that opens straight into the quick plaza is not
+  recognised, and the step then fails at its bound without having reached the
+  plaza.
 - **Music Player**: press `Y` ("Switch Icons") to swap the bottom grid from
   StreetPass GAMES to plaza FEATURES — the games grid never contains it —
   then touch (52, 172) (row 3 col 1, the music note): touching a tile selects
@@ -200,25 +219,32 @@ Covers: pass-count→seconds math, the ffmpeg command shape, the level assertion
 deploy** (identical-skip, hash-mismatch, titles-lane targeting, missing-directory
 hint, generic lane hint, oversize client-side refusal, exactly-at-ceiling,
 NTR-streaming write refusal + verify-only-still-works), navigation
-checkpoint-failure abort, the live-verified path structure, the **`ScreenSource`
-seam** (Rosalina-screenshot set-difference fetch that survives future-dated
+checkpoint-failure abort, the live-verified path structure, the **closed-loop
+card clear** (one A per overlay then stop, already-at-plaza → 0 presses, stuck
+card → fails at the bound naming the step, hint-less closed-loop step refused
+before any tap, fixed-count override intact, the predicate ignores the caller's
+verifier, the engine default checks `mean_rgb` on open-loop steps), the
+**`ScreenSource`**
+seam (Rosalina-screenshot set-difference fetch that survives future-dated
 litter + BMP decode, no-new-BMP → None, mid-record refusal, leak-unsafe refusal,
 NTR default, per-step opt-in, unknown-source error), the **`SoundTestProfile`**
 (plaza path reproduced byte-for-byte, constant composition, config default,
 stop-tap send, no-stop-tap no-op), the volume walk (happy / arbitrary start /
 close-on-failure / step law / screen parse), the verdict exit-code mapping, and
-the NTR on/off perturbation A/B. **51 tests.**
+the NTR on/off perturbation A/B. **59 tests.**
 
 ## Open follow-ups
 
-- **Screen-verification predicates — reference data.** The default
-  `AcceptingVerifier` only asserts a frame arrived at each checkpoint (proves the
-  stream is alive, no brittle pixels). The `RegionMeanVerifier` (region mean-RGB,
-  tolerant) and the `"rosalina-screenshot"` eye are both wired offline; the
-  missing piece is *reference frames* — every plaza `ExpectScreen` carries a
-  prose-only `note`, no `mean_rgb`. **Needs console** to capture the reference
-  BMPs (e.g. at the variable plaza card boundary), then set the hints. The
-  offline `ScreenSource` seam prerequisite is **done**.
+- **Screen-verification predicates — reference data.** The engine default
+  verifier (`RegionMeanVerifier` wrapping `AcceptingVerifier`) asserts a frame
+  arrived at each checkpoint and identity-checks the steps that carry a
+  `mean_rgb` hint. `plaza-main` is the first (measured 2026-11-26; see the
+  closed-loop card clear above) — it is what made the variable card boundary
+  navigable closed-loop. The remaining plaza `ExpectScreen`s still carry
+  prose-only `note`s, no `mean_rgb`. **Needs console** to capture reference
+  frames for them (e.g. the features grid, the track list, the playing state).
+  The `"rosalina-screenshot"` eye and the offline `ScreenSource` seam
+  prerequisite are **done**.
 - **Battery B's DDOWN count** in the plaza track list. The existing counts were
   read with session eyes, not verified by tooling; fill B's in the same way on
   its next capture, ideally with a screen checkpoint on the highlighted row.

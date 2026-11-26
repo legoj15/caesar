@@ -378,6 +378,21 @@ House rules:
 
 ### Changed
 
+- **Console capture harness: the plaza's announcement cards are cleared by
+  looking, not by counting.** Entering StreetPass Mii Plaza shows a title card
+  and then a varying number of announcement cards, one A press each; the
+  harness pressed A a fixed number of times, and one press too many opens the
+  player's own Mii menu and sends the rest of the navigation into another
+  game. A navigation step can now be closed-loop (`NavStep.repeat_until_max`):
+  it checks the screen first and repeats its taps only until the expected
+  screen is there. The card step uses it with a predicate measured from the
+  console on 2026-11-26 (a small region of the top screen that is white only
+  in the walkable plaza). The harness's default verifier now checks a step's
+  region colour when the step carries one. Limit: the predicate describes a
+  first visit of the session; a relaunch that opens straight into the quick
+  plaza is not recognised and the step fails at its bound. Tooling only; no
+  output changes.
+
 - **Regression gate: a player-only edit no longer trips the converter and
   round-trip nets.** Each net refuses to run against a binary older than its
   sources, but all five watched the whole of `src/`, so editing `src/play`

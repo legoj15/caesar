@@ -16,8 +16,13 @@ success/failure and a machine-readable ``data`` payload:
                     cartridge before transferring; names a missing LayeredFS dir.
   3. navigate    -- frame-liveness-verified plaza navigation to a named track,
                     driven by InputRedirection input + a per-step NTR frame
-                    check. NOTE: screen *identity* is unchecked by default (see
-                    AcceptingVerifier) -- that gap is what caused take 6.
+                    check. Steps carrying a ``mean_rgb`` hint are
+                    identity-checked through RegionMeanVerifier (the engine
+                    default wraps AcceptingVerifier); steps without one only
+                    assert the stream produced a frame -- that gap is what
+                    caused take 6. A step with ``repeat_until_max > 0`` is
+                    closed-loop: it verifies first and repeats its taps until
+                    the expectation holds (see NavStep).
   4. record      -- ffmpeg/dshow capture of N passes' worth of seconds, then a
                     level/noise assertion (peak window, noise floor, both
                     channels present; fail loudly on clipping or silence).
@@ -252,6 +257,19 @@ class NavStep:
     into the app underneath, so the screenshot eye REFUSES to run on a step that
     has not asserted the leaked press is inert at this position (constraint (b)
     of :class:`RosalinaScreenshotSource`). It is meaningless for the NTR eye.
+
+    ``repeat_until_max`` closes the loop. With 0 (the default) the taps run once
+    and the frame is verified once -- the original open-loop behaviour. With
+    N > 0 the step means "repeat the taps until the expectation holds, at most N
+    times": the frame is grabbed and verified FIRST, so an expectation already
+    satisfied presses nothing (this is what lets the variable number of plaza
+    announcement cards be dismissed without ever over-pressing into the
+    player's own Mii menu); each round then runs the taps, waits ``settle_ms``
+    and re-verifies, succeeding as soon as the expectation holds, and failing
+    the checkpoint after N rounds. A closed-loop step needs a REAL predicate --
+    a ``mean_rgb`` hint on ``expect``; navigate() refuses one without it before
+    pressing anything, and always evaluates that predicate through a
+    :class:`RegionMeanVerifier` regardless of the verifier the caller passed.
     """
 
     name: str
@@ -260,6 +278,7 @@ class NavStep:
     settle_ms: int = 500
     source: str = "ntr"
     menu_leak_safe: bool = False
+    repeat_until_max: int = 0
 
 
 @dataclass
@@ -582,12 +601,15 @@ class ScreenVerifier(Protocol):
 
 
 class AcceptingVerifier:
-    """Default verifier: a checkpoint passes iff a frame was actually captured.
+    """Frame-presence fallback: a checkpoint passes iff a frame was captured.
 
     This proves the NTR stream is alive and the console is responding at each
     step (the single most common live failure), WITHOUT brittle pixel checks.
-    Drop in a template/region verifier for true screen identification -- the
-    ExpectScreen hints (label / region / template path) are the interface for it.
+    It is the fallback inside the engine's default verifier
+    (``RegionMeanVerifier(AcceptingVerifier())``), used for steps without a
+    ``mean_rgb`` hint; drop in a template/region verifier for stricter
+    identification -- the ExpectScreen hints (label / region / template path)
+    are the interface for it.
     """
 
     def verify(self, step: NavStep, frame) -> tuple[bool, str]:
@@ -598,12 +620,15 @@ class AcceptingVerifier:
 
 
 class RegionMeanVerifier:
-    """Example concrete verifier: checks a region's mean RGB against an expected
+    """Concrete verifier: checks a region's mean RGB against an expected
     range from ``expect.hints['mean_rgb']`` = ((rlo,rhi),(glo,ghi),(blo,bhi)).
 
     A tolerant mean over a region -- not a per-pixel template -- so JPEG noise and
     small layout shifts don't cause false negatives. Falls back to AcceptingVerifier
-    behaviour when no ``mean_rgb`` hint is present on the step.
+    behaviour when no ``mean_rgb`` hint is present on the step. This is also the
+    eye navigate() evaluates a CLOSED-LOOP step's predicate through (the
+    ``repeat_until_max`` loop needs a real predicate whatever verifier the
+    caller passed -- see :class:`NavStep`).
     """
 
     def __init__(self, fallback: Optional[ScreenVerifier] = None) -> None:
@@ -1126,30 +1151,73 @@ MODAL_CLEAR_SETTLE_MS = 4000    # shakedown take-4: a Y sent ~2.4 s after the
 # identify trick); the following A opens it.
 MUSIC_PLAYER_TOUCH_XY: tuple[int, int] = (52, 172)
 
+# --- Plaza screen predicates (measured 2026-11-26, three real-console frames)
+# Mean RGB of two small top-screen (400x240) regions across the three states the
+# plaza presents on entry, off the NTR video stream (JPEG -- hence the wide
+# "white" range below):
+#
+#   region (x, y, w, h)       | title card   | announcement card | walkable plaza
+#   name label (126, 221, ..) | (2, 46, 16)  | (38, 81, 53)      | (254, 255, 254)
+#   card margin (30, 40, ..)  | (19, 45, 22) | (254, 254, 254)   | (89, 185, 102)
+#
+# So the walkable plaza is the only state whose name-label region reads white,
+# and an announcement card is the only one whose card-margin region reads white.
+# The shared plaza-main expectation keys on the NAME LABEL (the walkable-plaza
+# target); the card-margin region is kept here for a future "cards still up"
+# predicate. Both are shared by the path builder and the tests so the synthetic
+# test frames and the live predicate cannot drift apart.
+PLAZA_NAME_LABEL_REGION: tuple[int, int, int, int] = (126, 221, 24, 14)
+PLAZA_CARD_MARGIN_REGION: tuple[int, int, int, int] = (30, 40, 40, 150)
+MEAN_RGB_WHITE: tuple[tuple[int, int], tuple[int, int], tuple[int, int]] = (
+    (225, 255), (225, 255), (225, 255),
+)
+
+# The walkable-plaza expectation: the name-label region reads white (table
+# above). This is the closed-loop clear-modals step's target -- see
+# :func:`plaza_music_player_path`.
+PLAZA_MAIN_EXPECT = ExpectScreen(
+    "plaza-main", "top",
+    region=PLAZA_NAME_LABEL_REGION,
+    hints={
+        "mean_rgb": MEAN_RGB_WHITE,
+        "note": "walkable plaza, 'Plaza' label, no card overlay (name-label "
+                "region reads white; measured 2026-11-26)",
+    },
+)
+
 
 def plaza_music_player_path(
     ddown_count: int,
     *,
     launch_taps: Sequence[Tap] = DEFAULT_HOME_TO_PLAZA_TAPS,
-    modal_clear_a_presses: int = 2,
+    modal_clear_a_presses: Optional[int] = None,
     music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY,
 ) -> list[NavStep]:
     """Build the data-driven navigation path to a plaza music-player track.
 
     Live-verified flow (2026-07-18): HOME -> select the plaza tile (banner
     checkpoint) -> A launches (splash + "Please wait", ~11 s) -> A through the
-    "Careful!" modal ("Play" preselected) -> A through the announcement cards
-    ("Someone's here", "New stock", ... -- ONE A each; the count varies with
-    pending announcements, 2 on the verified run; an extra A opens your own
-    Mii's menu, B backs out of it) -> Y switches the bottom grid to FEATURES ->
-    touch selects Music Player (top screen names it) -> A opens the track list
-    (cursor on Entrance) -> DDOWN * n -> A plays ("A: Stop" appears).
+    "Careful!" modal ("Play" preselected) -> the card clear (see below) -> Y
+    switches the bottom grid to FEATURES -> touch selects Music Player (top
+    screen names it) -> A opens the track list (cursor on Entrance) -> DDOWN * n
+    -> A plays ("A: Stop" appears).
+
+    The card clear is CLOSED-LOOP by default (``modal_clear_a_presses=None``):
+    on entering the plaza the top screen shows a title card, then zero or more
+    announcement cards -- each dismissed with one A, the count varying per
+    launch -- and then the walkable plaza. The clear-modals step therefore
+    verifies first and presses one A per repeat only while the expectation does
+    not yet hold (see :class:`NavStep.repeat_until_max`), targeting the
+    walkable plaza through :data:`PLAZA_MAIN_EXPECT` -- the name-label region
+    reads white only once the cards are gone. An extra A past the plaza would
+    open the player's own Mii's menu (B backs out of it), which is exactly what
+    the verify-first loop prevents. Pass an integer to keep the old fixed-count
+    step instead, for a caller with no usable eye.
 
     Every step is a checkpoint so a wrong count/layout fails loudly at its step
-    rather than silently mis-navigating. NOTE: the default AcceptingVerifier
-    only proves the stream produced a frame per step -- true screen identity
-    (e.g. catching a third announcement card) needs a RegionMean/template
-    verifier over the ExpectScreen hints.
+    rather than silently mis-navigating. Steps without a ``mean_rgb`` hint only
+    prove the stream produced a frame; the plaza-main expectation carries the
+    measured hint (see the region table above :data:`PLAZA_MAIN_EXPECT`).
     """
     steps: list[NavStep] = []
     steps.append(NavStep(
@@ -1170,16 +1238,39 @@ def plaza_music_player_path(
         "enter-plaza",
         (Tap(("A",), wait_ms=5000),),
         ExpectScreen("plaza-cards", "top",
-                     hints={"note": "walkable plaza loads; announcement cards may stack"}),
+                     hints={"note": "unverified -- legitimately any of the three "
+                                    "measured states: title card (name label dark, "
+                                    "card margin dark), announcement card(s) (card "
+                                    "margin white), or the walkable plaza (name "
+                                    "label white); see the table above "
+                                    "PLAZA_MAIN_EXPECT"}),
         settle_ms=1000,
     ))
-    steps.append(NavStep(
-        "clear-modals",
-        tuple(Tap(("A",), wait_ms=2500) for _ in range(modal_clear_a_presses)),
-        ExpectScreen("plaza-main", "top",
-                     hints={"note": "walkable plaza, 'Plaza' label, no card overlay"}),
-        settle_ms=MODAL_CLEAR_SETTLE_MS,
-    ))
+    if modal_clear_a_presses is None:
+        # Closed loop: look first (an already-clear plaza presses nothing), then
+        # one A per repeat until the name-label region reads white -- the title
+        # card plus up to seven announcement cards, the launch-dependent count
+        # the fixed press list could never know. settle_ms is the wait after
+        # EACH A before the re-grab, and on the press that clears the final card
+        # it is also the load-bearing pause before the next step's taps (a tap
+        # sent sooner is swallowed; see MODAL_CLEAR_SETTLE_MS).
+        steps.append(NavStep(
+            "clear-modals",
+            (Tap(("A",), wait_ms=2500),),
+            PLAZA_MAIN_EXPECT,
+            settle_ms=MODAL_CLEAR_SETTLE_MS,
+            repeat_until_max=8,
+        ))
+    else:
+        # Explicit override: the old fixed-count step, for a caller with no
+        # usable eye (kept prose-only -- it cannot verify screen identity).
+        steps.append(NavStep(
+            "clear-modals",
+            tuple(Tap(("A",), wait_ms=2500) for _ in range(modal_clear_a_presses)),
+            ExpectScreen("plaza-main", "top",
+                         hints={"note": "walkable plaza, 'Plaza' label, no card overlay"}),
+            settle_ms=MODAL_CLEAR_SETTLE_MS,
+        ))
     steps.append(NavStep(
         "switch-icons",
         (Tap(("Y",), hold_ms=120, wait_ms=1200),),
@@ -1260,7 +1351,11 @@ class SoundTestProfile:
     # via a factory returning the shared singleton. None => no single-tap stop.
     stop_playback_tap: Optional[Tap] = field(default_factory=lambda: STOP_PLAYBACK_TAP)
     music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY
-    modal_clear_a_presses: int = 2
+    # None (the default) builds the closed-loop clear-modals step -- repeat the
+    # A until the walkable plaza verifies, at most 8 times (see
+    # :func:`plaza_music_player_path`). An integer keeps the fixed-count press
+    # list, for a caller with no usable eye.
+    modal_clear_a_presses: Optional[int] = None
 
     def path_for_track(self, track_name: str, **kwargs) -> list[NavStep]:
         """Navigation path to ``track_name`` for this profile's layout.
@@ -1294,7 +1389,7 @@ PLAZA_PROFILE = SoundTestProfile(
     seconds_per_pass=SECONDS_PER_PASS_V2,
     stop_playback_tap=STOP_PLAYBACK_TAP,
     music_player_touch=MUSIC_PLAYER_TOUCH_XY,
-    modal_clear_a_presses=2,
+    modal_clear_a_presses=None,  # closed-loop card clear (see the field above)
 )
 
 
@@ -1348,7 +1443,10 @@ class ConsoleCaptureSession:
         self._ftp_get = ftp_get or devtools.ftp_get
         self._ftp_list = ftp_list or devtools.ftp_list
         self._recorder = recorder or FfmpegRecorder()
-        self._verifier = verifier or AcceptingVerifier()
+        # Default verifier: region-mean identity checks where a step carries a
+        # mean_rgb hint, frame-presence-only otherwise (AcceptingVerifier kept
+        # as the wrapped fallback so hint-less steps behave exactly as before).
+        self._verifier = verifier or RegionMeanVerifier(AcceptingVerifier())
         self._verdict_runner = verdict_runner or _subprocess_verdict_runner
         self._rosalina = rosalina_driver
         # Per-step screen "eyes"; seeded from injection (tests), otherwise built
@@ -1703,6 +1801,27 @@ class ConsoleCaptureSession:
         return note
 
     # -- stage 3: navigate -------------------------------------------------- #
+    @staticmethod
+    def _require_closed_loop_predicates(path: Sequence[NavStep]) -> None:
+        """Refuse a closed-loop step with no real predicate BEFORE any tap.
+
+        A closed-loop step drives its repeats from its ExpectScreen's
+        ``mean_rgb`` hint. With only the frame-is-present check the loop would
+        "succeed" on the first look and press nothing -- silently skipping the
+        step -- so a missing hint (or missing expectation) is a wiring error,
+        raised before the path drives anything.
+        """
+        for i, step in enumerate(path):
+            if step.repeat_until_max > 0 and (
+                step.expect is None or "mean_rgb" not in step.expect.hints
+            ):
+                raise ValueError(
+                    f"closed-loop step '{step.name}' (#{i}) needs a mean_rgb hint "
+                    "on its ExpectScreen: without a region predicate the loop "
+                    "would pass the frame-is-present check and press nothing. "
+                    "Add hints={'mean_rgb': ...} (see RegionMeanVerifier) or set "
+                    "repeat_until_max=0.")
+
     def navigate(self, path: Sequence[NavStep], *,
                  verifier: Optional[ScreenVerifier] = None) -> StageResult:
         """Drive a data-driven navigation path, verifying a frame at each step.
@@ -1713,10 +1832,24 @@ class ConsoleCaptureSession:
         eye it names in ``NavStep.source`` (default ``"ntr"``); a source error --
         e.g. a step that opts into the Rosalina screenshot eye without declaring
         the menu-open leak safe -- fails that checkpoint rather than crashing.
+
+        A step with ``repeat_until_max > 0`` is CLOSED-LOOP (see
+        :class:`NavStep`): it verifies first and repeats its taps until its
+        expectation holds, at most that many times. Its predicate is always
+        evaluated through a :class:`RegionMeanVerifier` -- the loop needs the
+        mean_rgb hint, not whatever verifier the caller passed -- and its
+        checkpoint records how many repeats were pressed (``repeats``; 0 for the
+        open-loop steps). Every checkpoint carries that key.
         """
+        self._require_closed_loop_predicates(path)
         verifier = verifier or self._verifier
         checkpoints: list[dict] = []
         for i, step in enumerate(path):
+            if step.repeat_until_max > 0:
+                failure = self._navigate_closed_loop(step, i, checkpoints)
+                if failure is not None:
+                    return failure
+                continue
             self._run_taps(step.taps)
             if step.settle_ms > 0:
                 time.sleep(step.settle_ms / 1000.0)
@@ -1725,14 +1858,16 @@ class ConsoleCaptureSession:
                 frame = self.screen_source(step.source).grab(step, screen)
             except Exception as exc:
                 note = f"screen source {step.source!r} error: {exc}"
-                checkpoints.append({"step": step.name, "index": i, "ok": False, "note": note})
+                checkpoints.append({"step": step.name, "index": i, "ok": False,
+                                    "note": note, "repeats": 0})
                 return StageResult(
                     "navigate", False,
                     f"checkpoint '{step.name}' (#{i}) failed: {note}",
                     {"checkpoints": checkpoints, "failed_step": step.name, "failed_index": i},
                 )
             ok, note = verifier.verify(step, frame)
-            checkpoints.append({"step": step.name, "index": i, "ok": ok, "note": note})
+            checkpoints.append({"step": step.name, "index": i, "ok": ok,
+                                "note": note, "repeats": 0})
             if not ok:
                 return StageResult(
                     "navigate", False,
@@ -1742,6 +1877,50 @@ class ConsoleCaptureSession:
         return StageResult("navigate", True,
                            f"reached target through {len(path)} checkpoints",
                            {"checkpoints": checkpoints})
+
+    def _navigate_closed_loop(self, step: NavStep, i: int,
+                              checkpoints: list[dict]) -> Optional[StageResult]:
+        """Run one closed-loop step: verify FIRST, then repeat the taps until
+        the expectation holds, at most ``repeat_until_max`` times.
+
+        The verify-first pre-check is what prevents the one-press-too-many
+        failure (e.g. an A past the last plaza card opens the player's own Mii
+        menu). The predicate always runs through a :class:`RegionMeanVerifier`
+        -- a closed-loop step was required to carry a ``mean_rgb`` hint, and the
+        loop must see the region truth even when the caller passed a looser
+        verifier. Appends the checkpoint (with the pressed-repeat count) and
+        returns a failure StageResult once the bound is exhausted or the eye
+        errors; None on success.
+        """
+        predicate = RegionMeanVerifier()
+        screen = step.expect.screen if step.expect else "top"
+        repeats = 0
+        while True:
+            source_error = False
+            try:
+                frame = self.screen_source(step.source).grab(step, screen)
+            except Exception as exc:
+                source_error = True
+                ok, note = False, f"screen source {step.source!r} error: {exc}"
+            else:
+                ok, note = predicate.verify(step, frame)
+            # A failed eye must not be answered with more presses.
+            if ok or source_error or repeats >= step.repeat_until_max:
+                break
+            self._run_taps(step.taps)
+            repeats += 1
+            if step.settle_ms > 0:
+                time.sleep(step.settle_ms / 1000.0)
+        checkpoints.append({"step": step.name, "index": i, "ok": ok,
+                            "note": note, "repeats": repeats})
+        if not ok:
+            return StageResult(
+                "navigate", False,
+                f"checkpoint '{step.name}' (#{i}) failed after {repeats} "
+                f"repeat(s): {note}",
+                {"checkpoints": checkpoints, "failed_step": step.name, "failed_index": i},
+            )
+        return None
 
     def stop_playback(self, *, profile: Optional[SoundTestProfile] = None) -> None:
         """Send the profile's stop-playback tap after a recording.
@@ -1887,7 +2066,7 @@ def _build_cli():
     d = sub.add_parser("deploy", help="Push a cartridge .bcsar and hash-verify it.")
     d.add_argument("bcsar")
 
-    n = sub.add_parser("navigate", help="Navigate to a sound-test track (frame-liveness-verified; screen identity unchecked).")
+    n = sub.add_parser("navigate", help="Navigate to a sound-test track (frame-liveness-verified; screen identity checked where a step carries a mean_rgb hint).")
     n.add_argument("--track", default="Main Theme 1", choices=sorted(PLAZA_PROFILE.tracks))
 
     r = sub.add_parser("record", help="Record N passes and level-check.")
