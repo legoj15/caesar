@@ -171,11 +171,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/bgm-den-result/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "58A67846536178D530D4035D15CF3599B2E3DC7268E0AB166AF973042EECA5B5",
+      "pinnedRenderSha256": "5B8334114D72686BD9602DF194C91191EA1BA47EEBC06FA6D71957CB9FA37964",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C3 first-audible sequence render (MeetSound BGM_DEN_RESULT); also an LFO-rate witness."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C3 first-audible sequence render (MeetSound BGM_DEN_RESULT); also an LFO-rate witness. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 58A678465361.."
     },
     {
       "id": "play-se-square",
@@ -184,11 +184,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/se-square/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "1BB89955F083AE08D96D529546208254E55A750EC4311243E210A6A37D3AB115",
+      "pinnedRenderSha256": "383F31640DD3CD08E7A643DD2A434EA294E19D558706905517481B083B3A2817",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. Tiny 2-note SE (SE_SQUARE_CONGRATULATION), structural duration check."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. Tiny 2-note SE (SE_SQUARE_CONGRATULATION), structural duration check. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 1BB89955F083.."
     },
     {
       "id": "play-ramp-kaen",
@@ -197,11 +197,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/ramp-kaen/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "6AAE176EA4A8D98F7D0C77F4BBB3F04FF9EEA0ED676DCF45C88F2606670F3EC5",
+      "pinnedRenderSha256": "65F481A6B81FD68901164E07F8DF86DE7EDC32A5BC273F6F9573ADFFF3066CB0",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C7 _t ramp witness (Kirby Torte SE_BossVo_KaenAttack, ~10 s 0xC1 volume fade); LFO-rate witness."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C7 _t ramp witness (Kirby Torte SE_BossVo_KaenAttack, ~10 s 0xC1 volume fade); LFO-rate witness. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 6AAE176EA4A8.."
     },
     {
       "id": "play-tie-warpstar",
@@ -210,11 +210,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/tie-warpstar/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "95235AFF692E7A87F141A6D816232C918169C1BAE44A57CDFC1908A1AD1A36E3",
+      "pinnedRenderSha256": "4CAD6D625A1D937DB965EC414127238666113C18BEE970109D0E51FF09850C78",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C8 tie witness (Torte SE_Map_WarpstarUp2, ~246 tied notes collapse to 3 continuous voices)."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C8 tie witness (Torte SE_Map_WarpstarUp2, ~246 tied notes collapse to 3 continuous voices). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 95235AFF692E.."
     },
     {
       "id": "play-vibrato-zelda",
@@ -223,11 +223,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/vibrato-zelda/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "DCA6668EB7D98F5E087CAC433B035DF6736936AC62EC5D65E9557EE1A198747B",
+      "pinnedRenderSha256": "02DD15047E2911B3EAF35999F1A2A33961605236FE83E0E64D545D85F73E7984",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C9 LFO-plumbing witness (WarioWare SEQ_M_ZELDA1); inert to the LFO rate constant (re-point owed on roadmap)."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C9 LFO-plumbing witness (WarioWare SEQ_M_ZELDA1); inert to the LFO rate constant (re-point owed on roadmap). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha DCA6668EB7D9.."
     },
     {
       "id": "play-bank-blackboard",
@@ -236,11 +236,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/bank-blackboard/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "C52D9694690EC8CC157D3B09DEA796B95ED305C453C8152D2A121EB823E5ADC9",
+      "pinnedRenderSha256": "FC895E1B61A84CFF3933987D1335396BC0C2DD73909153E35B8A7B732F1587F1",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 mid-sequence 0xB6 bank-switch witness (WarioWare SEQ_M_BLACKBOARD1, 5 switches / 9 tracks / 0 dropped notes)."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 mid-sequence 0xB6 bank-switch witness (WarioWare SEQ_M_BLACKBOARD1, 5 switches / 9 tracks / 0 dropped notes). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha C52D9694690E.."
     },
     {
       "id": "play-lpf-slide",
@@ -249,11 +249,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/lpf-slide/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "F28273154DCD327F1403B302D644C06296E863CA567301F917D5505896F0FCA3",
+      "pinnedRenderSha256": "E53BD863C10C60E7EE5FAD73BBCE046389C1339B21DA75A6FFDACF07171B9651",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 LPF witness (MeetSound SE_NEW_SLIDE_MAP, 0xD8 voice low-pass); the battery-v2 5150 Hz + 1-pole re-pin."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 LPF witness (MeetSound SE_NEW_SLIDE_MAP, 0xD8 voice low-pass); the battery-v2 5150 Hz + 1-pole re-pin. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha F28273154DCD.."
     },
     {
       "id": "diag-goldens-set",

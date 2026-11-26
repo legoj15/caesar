@@ -194,10 +194,18 @@ def fit_map(rec, sched, pilot_guess, clock0=0.999):
 # --------------------------------------------------------------------------- #
 # Pan-law helpers
 # --------------------------------------------------------------------------- #
+def engine_pan(byte):
+    """(left, right) gains of the engine's pan curve (disasm Session 8 Q3, the
+    SQRT table caesar-play's Dsp.cpp panCurveGain reproduces): p = clamp((byte -
+    64) / 63, -1, 1); left = lane 0 = T[int((p+1)*128 + 0.5)], right = lane 1 =
+    T[int((1-p)*128 + 0.5)], T[i] = sqrt(1 - i/256). Byte 0 = hard LEFT."""
+    p = min(1.0, max(-1.0, (byte - 64) / 63.0))
+    t = lambda i: np.sqrt(1.0 - i / 256.0)
+    return t(int((p + 1) * 128 + 0.5)), t(int((1 - p) * 128 + 0.5))
 def eqpow_right(byte):      # equal-power cos/sin: R = sin(byte/127 * pi/2)
     return np.sin(byte / 127.0 * np.pi / 2)
-def sqrt_right(byte):       # constant-power sqrt: R = sqrt(byte/127)
-    return np.sqrt(byte / 127.0)
+def sqrt_right(byte):       # constant-power sqrt, the engine table's right lane
+    return engine_pan(byte)[1]
 def db(x):
     return 20 * np.log10(np.abs(x) + 1e-12)
 
@@ -236,8 +244,9 @@ def analyze_pan_split(rec, a, b, sched, out):
     probes = [(t, int(re.search(r"byte (\d+)", p).group(1)))
               for t, s, p in sched if s == "A1"]
 
-    def split_sqrt(byte):    # L=sqrt((127-b)/127), R=sqrt(b/127)  (task convention)
-        return db(np.sqrt((127 - byte) / 127.0)) - db(np.sqrt(byte / 127.0))
+    def split_sqrt(byte):    # the engine's sqrt table, byte 0 = LEFT (engine_pan)
+        l, r = engine_pan(byte)
+        return db(l) - db(r)
 
     def split_cossin(byte):  # L=cos(b/127*pi/2), R=sin(b/127*pi/2)
         return db(np.cos(byte / 127.0 * np.pi / 2)) - db(np.sin(byte / 127.0 * np.pi / 2))
@@ -273,13 +282,17 @@ def analyze_pan_split(rec, a, b, sched, out):
         law = "SQRT (constant-power)" if esq < ecs else "EQUAL-POWER (cos/sin)"
         out.append(f"     -> PAN LAW (split level): {law}  "
                    f"(mean |err| sqrt {esq:.2f} dB, cos/sin {ecs:.2f} dB)")
-        # direction: sign of measured vs the task's L=sqrt((127-b)/127) mapping
+        # direction: sign of measured vs the engine's byte 0 = LEFT (lane 0) mapping,
+        # which caesar-play renders. An inverted reading means the capture's
+        # channels are swapped relative to the console's lanes (check the rig's
+        # left/right order), not that the engine pans the other way.
         b32 = next((r for by, r, s, c in disc if by == 32), None)
         if b32 is not None:
             player_sign = "byte0->LEFT (increasing byte pans RIGHT)"
             meas_sign = ("byte0->LEFT (increasing byte pans RIGHT)" if b32 > 0
                          else "byte0->RIGHT (increasing byte pans LEFT)")
-            note = "" if b32 > 0 else "  ** INVERTED vs the player's cos/sin mapping **"
+            note = ("" if b32 > 0 else "  ** INVERTED vs the engine's lane order: "
+                    "check the capture's channel order **")
             out.append(f"     -> PAN DIRECTION: console {meas_sign}; "
                        f"player renders {player_sign}.{note}")
 

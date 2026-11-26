@@ -1049,6 +1049,17 @@ only on 2026-07-19. One listen settles it: a sequence with `0xC0 0` on headphone
 known left-only stereo stream on the current rig. Confidence: law confirmed in this binary; lane-to-speaker
 mapping precedent only.
 
+**Added 2026-11-26: what the sound designers wrote.** Sounds whose names say left or right pan the
+way "byte 0 = left" predicts, in every pair the corpus has: Majora's Mask 3D
+`NA_SE_SY_WIN_SCROLL_LEFT` / `_RIGHT` carry pan 0 / 127 (Ocarina 3D, same names: 24 / 104); Mii Plaza
+`SE_MEET3_MOVE_MII_LEFT` / `_RIGHT` 32 / 96 and `SE_JOURNEY_PICTRUE_LEFT` / `_RIGHT` 34 / 94 (both
+then return to 64); WarioWare Gold `SEQ_S_BOSS_DANCING_LEFT1` / `RIGHT1` 17 / 117. Five pairs, four
+archives, three developers, no counter-example (the other LEFT/RIGHT-named sequences carry no pan
+command). Read off the converted `.mid` files' CC10, which is the 0xC0 byte plus the 0xDC init-pan
+offset (zero unless a sequence sets it). Together with
+the order-preserving path above, pan 0 = left unless all of those games play mirrored. A capture on
+a two-channel rig remains the only physical check (the current rig's Windows input is dual-mono).
+
 Extra: `0xD7` is **span** (surround pan): `sxtb(arg)` (not `arg − 64`), ramped (MoveValue track
 `+0x78`), `/63` clamped to `[0, 2]` (`0x202054..0x20207C`) → `ch+0xD8` → `Voice+0x34` (`0x14C400`). In
 surround output mode it drives `front = Curve2(span)`, `rear = Curve2(2 − span)` (`0x14E18C..0x14E1B4`).

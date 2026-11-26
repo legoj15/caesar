@@ -721,6 +721,37 @@ namespace play
 		return sine * depth;
 	}
 
+	// The engine's stereo pan curve (disasm Session 8 Q3, MiiPlaza Curve @ 0x2103A8 over
+	// the SQRT table @ 0x326F04; System Settings carries a byte-identical copy). `p` is
+	// the voice pan position, -1 = byte 0 ... 0 = byte 64 ... +1 = byte 127. Curve
+	// clamps p to [-1, 1], maps it to idx = (int)((p + 1) / 2 * 256 + 0.5) (f32, truncating
+	// convert) and reads T[idx] from a 257-entry table T[i] = sqrt(1 - i/256). The DSP's
+	// lane 0 (gain[0][0], left) is Curve(p) and lane 1 (gain[0][1], right) is Curve(-p),
+	// so byte 0 is hard LEFT. The table lookup, not a continuous sqrt, is what the console
+	// writes: battery DSP read-back at byte 32 gave 0.86828 / 0.49608 = T[63] / T[193].
+	float panCurveGain(float p)
+	{
+		static const vector<float> table = []
+		{
+			vector<float> t(257);
+
+			for (int i = 0; i <= 256; ++i)
+			{
+				t[static_cast<size_t>(i)] = static_cast<float>(sqrt(1.0 - static_cast<double>(i) / 256.0));
+			}
+
+			return t;
+		}();
+
+		p = p < -1.0f ? -1.0f : (p > 1.0f ? 1.0f : p);
+
+		float x = (p + 1.0f) * 0.5f;
+		int idx = static_cast<int>(x * 256.0f + 0.5f);
+		idx = idx < 0 ? 0 : (idx > 256 ? 256 : idx);
+
+		return table[static_cast<size_t>(idx)];
+	}
+
 	// The additive semitone offset a per-note glide (sweep 0xE3 or portamento
 	// 0xC9/CE/CF) contributes at absolute sample `absPos`: it starts at `fromSemis`
 	// and ramps LINEARLY to 0 over `durSamples`, then stays 0. Sweep and portamento
@@ -831,8 +862,16 @@ namespace play
 					// Volume: track volume x expression x master, all in the
 					// control-value domain, converted per frame (a `_t` volume fade
 					// glides the byte linearly and lands in the dB table each frame).
+					// Pan is summed in the engine's -1..1 position domain (a byte b is
+					// (b - 64) / 63). The conversion is linear, so this equals summing the
+					// bytes first and converting once, with ONE exception the engine has
+					// and a byte sum cannot express: UpdateChannelParam (0x201FD4) clamps
+					// the track pan to [-1, 1] on its own before adding it (byte 0 is
+					// -64/63, clamped to -1), and Curve clamps the total again. The note's
+					// zone pan and the 0xDC init pan ride unclamped in the channel's init
+					// pan (ch+0x104; how the two compose is not traced, so they add).
 					float volAmp = 1.0f;
-					float panPos = static_cast<float>(v.notePan);
+					float panPos = (static_cast<float>(v.notePan) - 64.0f) / 63.0f;
 					double semis = 0.0;
 
 					if (mod->track)
@@ -842,7 +881,10 @@ namespace play
 						volAmp = decibelSquareAmp(tl.volume.valueAt(absPos))
 							* decibelSquareAmp(tl.expression.valueAt(absPos));
 
-						panPos += (tl.pan.valueAt(absPos) - 64.0f) + (tl.initPan.valueAt(absPos) - 64.0f);
+						float trackPan = (tl.pan.valueAt(absPos) - 64.0f) / 63.0f;
+						trackPan = trackPan < -1.0f ? -1.0f : (trackPan > 1.0f ? 1.0f : trackPan);
+
+						panPos += trackPan + (tl.initPan.valueAt(absPos) - 64.0f) / 63.0f;
 
 						semis = (tl.bend.valueAt(absPos) / 128.0) * tl.bendRange.valueAt(absPos)
 							+ tl.transpose.valueAt(absPos);
@@ -860,7 +902,7 @@ namespace play
 							{
 								volAmp *= decibelSquareAmp(127.0f + lfo) / decibelSquareAmp(127.0f);
 							}
-							else if (lfoTarget == 2) { panPos += lfo; } // auto-pan: control-value delta
+							else if (lfoTarget == 2) { panPos += lfo / 63.0f; } // auto-pan: a control-byte delta, in position units
 						}
 					}
 
@@ -880,26 +922,24 @@ namespace play
 					semis += glideOffset(mod->sweepFromSemis, mod->sweepDurSamples, mod->noteOnSample, absPos);
 					semis += glideOffset(mod->portaFromSemis, mod->portaDurSamples, mod->noteOnSample, absPos);
 
-					panPos = panPos < 0.0f ? 0.0f : (panPos > 127.0f ? 127.0f : panPos);
-
-					// Constant-power PAN via the engine's sqrt law (mgL^2 + mgR^2 = 1),
-					// NOT the equal-power cos/sin. The console battery v2 (2026-07-15
-					// stereo, both passes <= 0.01 dB apart) measured a sqrt split -- byte
-					// 32 = -4.83 dB, byte 96 = +4.82 dB L/R -- fit by sqrt to 0.10 dB
-					// where cos/sin misses by 2.91 dB. The sqrt law is corroborated by the
-					// disasm: the vsqrt-based pan routine at 0x14AFC8 (NW4C-disasm-handoff.md,
-					// re-identified as the pan calc -- not sustain -- in the stage-2 memo).
+					// Constant-power PAN through the engine's quantised sqrt table
+					// (panCurveGain; Session 8 Q3): left = lane 0 = Curve(p), right =
+					// lane 1 = Curve(-p). Byte 0 is hard LEFT, byte 64 is 0.70711 both
+					// sides, byte 127 hard RIGHT. Two witnesses: the binary (no negation
+					// anywhere from the 0xC0 arm to the gain[0][*] write) and the console's
+					// own DSP gains read back while the battery played (byte 32 ->
+					// lane 0 = 0.86828, lane 1 = 0.49608 of the voice amplitude). The
+					// earlier "byte 0 -> RIGHT" (9769a96) rested on the analog rig's
+					// channel labelling and on Session 7, which had read the one-pole LPF
+					// routine (0x14AFB8) as the pan routine.
 					//
-					// DIRECTION: byte 0 -> RIGHT, byte 127 -> LEFT (byte 64 -> both
-					// sqrt(0.5)). The console measured this unambiguously (byte 32's
-					// -4.83 dB split is L-below-R; byte 96's +4.82 is L-above-R). The
-					// 0x14AFC8 L/R lane assignment was NOT re-derived here (the code.bin
-					// was not re-extracted), so the mapping rests on the console split sign
-					// plus the rig's ch0 = 3DS-LEFT labeling (rig-verified to +/-53 dB);
-					// flagged for a one-probe re-confirm.
-					double panFrac = static_cast<double>(panPos) / 127.0;
-					mgL = v.gainL * volAmp * static_cast<float>(sqrt(panFrac));
-					mgR = v.gainR * volAmp * static_cast<float>(sqrt(1.0 - panFrac));
+					// A stereo wave keeps its BALANCE routing (chan0 -> lane 0 only,
+					// chan1 -> lane 1 only), the engine's Voice+0x2C == 1 mode. The
+					// engine's DUAL mode (each channel panned to p -/+ 1 over both
+					// lanes) exists too, but which mode a sequence voice gets is not
+					// traced, so the existing routing stands.
+					mgL = v.gainL * volAmp * panCurveGain(panPos);
+					mgR = v.gainR * volAmp * panCurveGain(-panPos);
 
 					effStep = (semis != 0.0) ? v.step * pow(2.0, semis / 12.0) : v.step;
 

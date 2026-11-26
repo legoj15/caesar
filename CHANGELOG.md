@@ -506,6 +506,30 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — pan byte 0 is hard left again, through the engine's own pan
+  table.** The disassembly (MiiPlaza and System Settings, byte-identical) shows
+  the engine turning a pan byte into a position `(byte − 64) / 63`, clamped to
+  ±1, and reading both output gains from a 257-step table of `sqrt(1 − i/256)`:
+  left = `T[(p+1)·128]`, right = `T[(1−p)·128]`, with no negation between the
+  sequence command and the DSP's left lane. The console's own DSP gains, read
+  back while it played a pan sweep, match to five decimals (byte 32: left
+  0.86828, right 0.49608 of the note's level). The pan law stays constant-power
+  sqrt, but the direction set by the earlier pan fix (`9769a96`, byte 0 → right)
+  is reversed: that fix rested on the analog capture rig's channel labelling and
+  on a misread routine that turned out to be the low-pass filter. That the
+  loud lane at byte 0 is the left speaker is not in the binary; it rests on
+  the engine's stereo-wave routing and on the sound designers: in every pair
+  the corpus has, a sound named LEFT pans below 64 and its RIGHT twin above
+  (Majora's Mask 3D's window-scroll pair is 0 and 127). No capture confirms
+  the side yet. The centre
+  moves from 63.5 to byte 64, the curve is quantised as the console's is, and a
+  track pan is clamped to ±1 before the note and initial pan are added, as the
+  engine does. Changes every sequence `caesar-play` render (panned voices swap
+  sides; centred voices move by under 0.04 dB per side); `--render-note` and
+  converter outputs identical. The battery check (`check_prediction_v2.py`) and
+  analyser (`analyze_capture_v2.py`) in `tools/capture-cartridge` now expect
+  this direction and use the same table.
+
 - **`caesar-play` no longer re-parses an unbuildable bank on every note.** A
   bank that a mid-sequence `0xB6` switch selects but that is external, or that
   fails to parse, is now remembered as such, so it is looked up once per
