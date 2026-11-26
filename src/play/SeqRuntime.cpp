@@ -229,6 +229,7 @@ namespace play
 			{
 				uint32_t gate = UINT32_MAX;
 				uint32_t end = 0;
+				size_t shape = 0;   // pitch-curve segment count the end was computed against
 				bool known = false;
 			};
 
@@ -628,9 +629,64 @@ namespace play
 			t.channels.clear();
 		}
 
+		// The live modulation one note's voice follows: its track's timeline and the
+		// master-volume curve (pointers into the Runtime), anchored at the note's own
+		// sample position, plus its sweep/portamento offsets and tie region pitch
+		// curve. During the sequencer phase (channelEnd) it is built per call and used
+		// within it only -- rt.tieRegions still grows there, so nothing holding these
+		// pointers may survive the call. renderSequence builds it once per voice after
+		// the VM has finished, when the timelines and tie regions are frozen for the
+		// rest of the render, and keeps it on the PoolVoice.
+		VoiceMod eventMod(const Runtime& rt, const NoteEvent& ev)
+		{
+			VoiceMod mod;
+			mod.track = &rt.tracks[ev.track].timeline;
+			mod.master = &rt.masterVolume;
+			mod.noteOnSample = ev.startSample;
+			mod.sweepFromSemis = ev.sweepFromSemis;
+			mod.sweepDurSamples = ev.sweepDurSamples;
+			mod.portaFromSemis = ev.portaFromSemis;
+			mod.portaDurSamples = ev.portaDurSamples;
+
+			if (ev.tieRegion >= 0)
+			{
+				mod.voicePitch = &rt.tieRegions[static_cast<size_t>(ev.tieRegion)].pitch;
+			}
+
+			return mod;
+		}
+
+		// How many ramp segments every curve a modulated voice's per-frame semitone sum
+		// reads (modulatedSemis in Dsp.cpp) currently carries: the track's bend / bend
+		// range / transpose / LFO block, and the event's tie retune curve. While a
+		// track runs the counts only grow -- each parameter command appends one
+		// segment, a tie retune appends one step -- and a re-open resets the track and
+		// releases its channels, so no event of the old incarnation is checked again.
+		// An equal count therefore means the curves are exactly the shape a cached end
+		// was computed against; a `_t` ramp or retune added since grows the count,
+		// which forces the recompute a modulated one-shot's end needs (that end
+		// depends on the timeline, which the still-running sequence keeps extending).
+		size_t pitchShape(const Runtime& rt, const NoteEvent& ev)
+		{
+			const TrackTimeline& tl = rt.tracks[ev.track].timeline;
+
+			size_t n = tl.bend.segs.size() + tl.bendRange.segs.size() + tl.transpose.segs.size()
+				+ tl.lfoDepth.segs.size() + tl.lfoRate.segs.size() + tl.lfoRange.segs.size()
+				+ tl.lfoTarget.segs.size() + tl.lfoDelayMs.segs.size();
+
+			if (ev.tieRegion >= 0 && static_cast<size_t>(ev.tieRegion) < rt.tieRegions.size())
+			{
+				n += rt.tieRegions[static_cast<size_t>(ev.tieRegion)].pitch.segs.size();
+			}
+
+			return n;
+		}
+
 		// The sample at which event `idx`'s channel stops for gate `gate`, as the render
-		// computes it (voiceEndSample over the resolved voice). A note that does not
-		// resolve has no channel and ends at its start. Cached per effective gate,
+		// computes it (voiceEndSample over the resolved voice, following the same live
+		// pitch modulation the render applies, so a parked track waits out a modulated
+		// one-shot's real retuned length). A note that does not resolve has no channel
+		// and ends at its start. Cached per effective gate AND pitch-curve shape,
 		// because a parked track re-checks every tick.
 		uint32_t channelEnd(Runtime& rt, size_t idx, uint32_t gate)
 		{
@@ -642,9 +698,10 @@ namespace play
 				rt.endCache.resize(rt.events.size());
 			}
 
+			size_t shape = pitchShape(rt, ev);
 			Runtime::EndCache& c = rt.endCache[idx];
 
-			if (c.known && c.gate == eff)
+			if (c.known && c.gate == eff && c.shape == shape)
 			{
 				return c.end;
 			}
@@ -654,10 +711,13 @@ namespace play
 
 			if (rt.arch && resolveEventVoice(*rt.arch, ev, v, nullptr))
 			{
-				end = voiceEndSample(v, ev.startSample, eff, rt.renderCap);
+				VoiceMod mod = eventMod(rt, ev);
+
+				end = voiceEndSample(v, ev.startSample, eff, rt.renderCap, &mod);
 			}
 
 			c.gate = eff;
+			c.shape = shape;
 			c.end = end;
 			c.known = true;
 
@@ -1764,7 +1824,10 @@ namespace play
 						if (newGate < prev.gate)
 						{
 							prev.gate = newGate;
-							prev.naturalEnd = voiceEndSample(prev.v, prev.start, newGate, capSample);
+							// Recomputed with the voice's own riding modulation (the
+							// VoiceMod carried on the PoolVoice), like the original
+							// naturalEnd, so the shortened tail is the modulated one.
+							prev.naturalEnd = voiceEndSample(prev.v, prev.start, newGate, capSample, &prev.mod);
 							++stats.monoRetriggers;
 
 							if (prev.effectiveEnd() <= t)
@@ -2002,25 +2065,21 @@ namespace play
 			p.v = v;
 			p.start = ev.startSample;
 			p.gate = gate;
-			p.naturalEnd = voiceEndSample(v, ev.startSample, gate, renderCap);
+			p.mod = eventMod(rt, ev);
+			p.naturalEnd = voiceEndSample(v, ev.startSample, gate, renderCap, &p.mod);
 			p.priority = ev.priority;
 			p.track = ev.track;
 			p.mono = ev.mono;
 			p.stopAt = ev.stopSample;   // 0xDD mode 3; the pool may still steal it earlier
-
-			// C8 pitch modifiers (sweep / portamento / tie region), for the VoiceMod.
-			p.sweepFromSemis = ev.sweepFromSemis;
-			p.sweepDurSamples = ev.sweepDurSamples;
-			p.portaFromSemis = ev.portaFromSemis;
-			p.portaDurSamples = ev.portaDurSamples;
-			p.tieRegion = ev.tieRegion;
 
 			voices.push_back(p);
 		}
 
 		allocateVoicePool(voices, renderCap, stats);
 
-		// Render the surviving voices in event order (deterministic accumulation).
+		// Render the surviving voices in event order (deterministic accumulation),
+		// each through the VoiceMod built above: the sequencer phase is over, so the
+		// timeline and tie-region pointers in it are stable to the end of the render.
 		for (const PoolVoice& p : voices)
 		{
 			if (!p.sounds)
@@ -2028,17 +2087,7 @@ namespace play
 				continue;
 			}
 
-			VoiceMod mod;
-			mod.track = &rt.tracks[p.track].timeline;
-			mod.master = &rt.masterVolume;
-			mod.noteOnSample = p.start;
-			mod.sweepFromSemis = p.sweepFromSemis;
-			mod.sweepDurSamples = p.sweepDurSamples;
-			mod.portaFromSemis = p.portaFromSemis;
-			mod.portaDurSamples = p.portaDurSamples;
-			if (p.tieRegion >= 0) { mod.voicePitch = &rt.tieRegions[static_cast<size_t>(p.tieRegion)].pitch; }
-
-			renderVoice(bus, p.v, p.start, p.gate, (p.stopAt < renderCap) ? p.stopAt : renderCap, &mod);
+			renderVoice(bus, p.v, p.start, p.gate, (p.stopAt < renderCap) ? p.stopAt : renderCap, &p.mod);
 		}
 
 		// Stats.

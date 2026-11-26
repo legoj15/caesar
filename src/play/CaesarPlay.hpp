@@ -510,11 +510,18 @@ namespace play
 		uint32_t stopSample = UINT32_MAX, const VoiceMod* mod = nullptr);
 
 	// The absolute sample at which this voice falls silent (note-on at `startSample`,
-	// note-off at `startSample + gateSamples`): the max of its envelope release tail
-	// and its one-shot sample exhaustion, clamped to `capSample`. Frame-quantised.
+	// note-off at `startSample + gateSamples`): the earlier of its envelope release
+	// tail and its one-shot sample exhaustion, clamped to `capSample`. Frame-quantised.
 	// The C5 voice allocator uses this to know when a pool slot frees; renderVoice
-	// uses it to size the bus. Pure function of the VoiceSpec envelope + loop.
-	uint32_t voiceEndSample(const VoiceSpec& v, uint32_t startSample, uint32_t gateSamples, uint32_t capSample);
+	// uses it to size the bus. `mod` (optional) makes a one-shot's exhaustion follow
+	// the voice's per-frame pitch modulation: the PCM end is walked with the SAME
+	// effective step renderVoice advances by (see modulatedSemis in Dsp.cpp), so a
+	// voice pitched below its base ends later (the wave plays longer) and one pitched
+	// above ends sooner. A voice whose per-frame offset is never nonzero, and any
+	// call with no `mod`, keeps the static closed form over `v.step` -- bit-identical
+	// to the unmodulated player. A looped voice never exhausts and ignores `mod`.
+	uint32_t voiceEndSample(const VoiceSpec& v, uint32_t startSample, uint32_t gateSamples, uint32_t capSample,
+		const VoiceMod* mod = nullptr);
 
 	// One final band-limited resample of the native-rate bus to `outRate`, then
 	// clamp + round to interleaved 16-bit stereo PCM (ready for writeWavPcm).
@@ -597,13 +604,15 @@ namespace play
 		bool mono = false;
 		bool sounds = true;
 
-		// C8 per-note pitch modifiers carried to the render's VoiceMod (the allocator
-		// ignores them). tieRegion >= 0 selects the region pitch curve.
-		float sweepFromSemis = 0.0f;
-		uint32_t sweepDurSamples = 0;
-		float portaFromSemis = 0.0f;
-		uint32_t portaDurSamples = 0;
-		int tieRegion = -1;
+		// C7+C8 live modulation: the track timeline and master-volume curve the voice
+		// follows per frame, plus its own sweep/portamento offsets and tie region
+		// pitch curve, built once from the note event (renderSequence's eventMod).
+		// The SAME object sizes naturalEnd, the allocator's mono re-trigger recompute
+		// of it, and the render, so all three agree on the voice's modulated length.
+		// It points into the Runtime's tracks/tieRegions, so it is valid only while
+		// those are frozen -- after the sequencer phase ends. The allocator itself
+		// ignores it.
+		VoiceMod mod;
 
 		uint32_t effectiveEnd() const { return (stopAt < naturalEnd) ? stopAt : naturalEnd; }
 	};

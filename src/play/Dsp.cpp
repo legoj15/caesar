@@ -357,52 +357,6 @@ namespace play
 		};
 	}
 
-	uint32_t voiceEndSample(const VoiceSpec& v, uint32_t startSample, uint32_t gateSamples, uint32_t capSample)
-	{
-		// The envelope release tail (frame-stepped, coarse). Runs the same EnvGen the
-		// render uses, counting frames until Done.
-		EnvGen env(v.envAttack, v.envHold, v.envDecay, v.envSustain, v.envRelease);
-
-		uint32_t s = 0;
-		uint32_t budget = (capSample > startSample) ? (capSample - startSample) : 0;
-
-		while (s < budget)
-		{
-			if (s >= gateSamples)
-			{
-				env.noteOff();
-			}
-
-			env.advance(kMsPerFrame);
-			s += kFrameSamples;
-
-			if (env.done())
-			{
-				// The frame whose advance reached Done IS the final declick ramp
-				// (renderVoice ramps gPrev -> gNext=0 across it), so it counts as part
-				// of the voice's life. Excluding it dropped the whole sustain->0 ramp
-				// for release byte 127 (instant), cutting every such note-off dead at
-				// sustain gain (the 2026-07-14 first-listen diagnosis).
-				break;
-			}
-		}
-
-		uint32_t envEnd = (s < budget) ? s : budget;
-
-		// One-shot sample exhaustion: a non-looped voice cannot sound past its PCM.
-		uint32_t audioEnd = budget;
-
-		if (!v.looped && v.step > 0.0)
-		{
-			double samples = static_cast<double>(v.sampleCount) / v.step;
-			audioEnd = static_cast<uint32_t>(samples < static_cast<double>(budget) ? samples + 1.0 : static_cast<double>(budget));
-		}
-
-		uint32_t end = min(envEnd, audioEnd);
-
-		return startSample + end;
-	}
-
 	float volumeByteToAmp(int byte)
 	{
 		int b = byte < 0 ? 0 : (byte > 127 ? 127 : byte);
@@ -776,6 +730,133 @@ namespace play
 		return fromSemis * (1.0f - static_cast<float>(elapsed) / static_cast<float>(durSamples));
 	}
 
+	// The per-frame additive semitone sum a modulated voice plays at absolute sample
+	// `absPos`, on top of its static base step: the track's bend x bend range +
+	// transpose, the pitch LFO (target 0), the tie region's retune curve, then the
+	// sweep and portamento glides -- in the render's own order. ONE function, shared
+	// by renderVoice's frame step and voiceEndSample's PCM walk, so the end a voice
+	// is sized by cannot drift from the end it renders to. The volume/pan LFO
+	// targets are NOT here: they shape gain, not pitch.
+	double modulatedSemis(const VoiceMod& mod, uint32_t absPos)
+	{
+		double semis = 0.0;
+
+		if (mod.track)
+		{
+			const TrackTimeline& tl = *mod.track;
+
+			semis = (tl.bend.valueAt(absPos) / 128.0) * tl.bendRange.valueAt(absPos)
+				+ tl.transpose.valueAt(absPos);
+
+			int lfoTarget = 0;
+			float lfo = lfoValue(tl, mod.noteOnSample, absPos, lfoTarget);
+
+			if (lfo != 0.0f && lfoTarget == 0)
+			{
+				semis += lfo;   // pitch vibrato (semitones)
+			}
+		}
+
+		if (mod.voicePitch)
+		{
+			semis += mod.voicePitch->valueAt(absPos);
+		}
+
+		semis += glideOffset(mod.sweepFromSemis, mod.sweepDurSamples, mod.noteOnSample, absPos);
+		semis += glideOffset(mod.portaFromSemis, mod.portaDurSamples, mod.noteOnSample, absPos);
+
+		return semis;
+	}
+
+	uint32_t voiceEndSample(const VoiceSpec& v, uint32_t startSample, uint32_t gateSamples, uint32_t capSample,
+		const VoiceMod* mod)
+	{
+		// The envelope release tail (frame-stepped, coarse). Runs the same EnvGen the
+		// render uses, counting frames until Done.
+		EnvGen env(v.envAttack, v.envHold, v.envDecay, v.envSustain, v.envRelease);
+
+		uint32_t s = 0;
+		uint32_t budget = (capSample > startSample) ? (capSample - startSample) : 0;
+
+		while (s < budget)
+		{
+			if (s >= gateSamples)
+			{
+				env.noteOff();
+			}
+
+			env.advance(kMsPerFrame);
+			s += kFrameSamples;
+
+			if (env.done())
+			{
+				// The frame whose advance reached Done IS the final declick ramp
+				// (renderVoice ramps gPrev -> gNext=0 across it), so it counts as part
+				// of the voice's life. Excluding it dropped the whole sustain->0 ramp
+				// for release byte 127 (instant), cutting every such note-off dead at
+				// sustain gain (the 2026-07-14 first-listen diagnosis).
+				break;
+			}
+		}
+
+		uint32_t envEnd = (s < budget) ? s : budget;
+
+		// One-shot sample exhaustion: a non-looped voice cannot sound past its PCM.
+		uint32_t audioEnd = budget;
+
+		if (!v.looped && v.step > 0.0)
+		{
+			double samples = static_cast<double>(v.sampleCount) / v.step;
+			uint32_t closedEnd = static_cast<uint32_t>(samples < static_cast<double>(budget) ? samples + 1.0 : static_cast<double>(budget));
+
+			audioEnd = closedEnd;
+
+			// A modulated voice does not advance by v.step: renderVoice scales the step
+			// by 2^(semis/12) each frame, so a voice pitched below its base reads the
+			// PCM slower (the wave lasts LONGER than the closed form says) and one
+			// pitched above runs out sooner. Walk the position exactly as the render
+			// loop does -- the frame's effective step is set at its first sample, then
+			// one += per rendered sample -- and count the samples until the position
+			// reaches the PCM end. The walk never needs to look past envEnd: beyond it
+			// the exhaustion cannot shorten the voice any further.
+			if (mod)
+			{
+				double pos = 0.0;
+				double effStep = v.step;
+				bool bent = false;
+				uint32_t n = 0;
+
+				while (n < envEnd && pos < static_cast<double>(v.sampleCount))
+				{
+					if (n % kFrameSamples == 0)
+					{
+						double semis = modulatedSemis(*mod, startSample + n);
+
+						bent = bent || (semis != 0.0);
+						effStep = (semis != 0.0) ? v.step * pow(2.0, semis / 12.0) : v.step;
+					}
+
+					pos += effStep;
+					++n;
+				}
+
+				// Repeated addition of v.step is not the closed form above, so a voice
+				// whose pitch never leaves its base keeps the closed-form count -- the
+				// unmodulated player stays bit-identical -- and only a frame with a
+				// nonzero offset swaps in the walked count, which is the position
+				// renderVoice's own accumulation really reaches.
+				if (bent)
+				{
+					audioEnd = n;
+				}
+			}
+		}
+
+		uint32_t end = min(envEnd, audioEnd);
+
+		return startSample + end;
+	}
+
 	void renderVoice(StereoBus& bus, const VoiceSpec& v, uint32_t startSample, uint32_t gateSamples,
 		uint32_t stopSample, const VoiceMod* mod)
 	{
@@ -789,7 +870,7 @@ namespace play
 		// EnvGen forward to find that length; an early `stopSample` (a C5 steal /
 		// mono re-trigger / render cap) cuts it shorter.
 		uint32_t cap = (stopSample == UINT32_MAX) ? UINT32_MAX : stopSample;
-		uint32_t endSample = voiceEndSample(v, startSample, gateSamples, cap);
+		uint32_t endSample = voiceEndSample(v, startSample, gateSamples, cap, mod);
 
 		if (endSample <= startSample)
 		{
@@ -875,7 +956,6 @@ namespace play
 					// pan (ch+0x104; how the two compose is not traced, so they add).
 					float volAmp = 1.0f;
 					float panPos = (static_cast<float>(v.notePan) - 64.0f) / 63.0f;
-					double semis = 0.0;
 
 					if (mod->track)
 					{
@@ -889,19 +969,16 @@ namespace play
 
 						panPos += trackPan + (tl.initPan.valueAt(absPos) - 64.0f) / 63.0f;
 
-						semis = (tl.bend.valueAt(absPos) / 128.0) * tl.bendRange.valueAt(absPos)
-							+ tl.transpose.valueAt(absPos);
-
 						// The persistent track LFO (C9), routed to its live target. The
 						// single param block persists across a retarget (the curves hold
 						// their values), so a value commanded on any target survives it.
+						// The pitch target rides inside modulatedSemis below.
 						int lfoTarget = 0;
 						float lfo = lfoValue(tl, mod->noteOnSample, absPos, lfoTarget);
 
 						if (lfo != 0.0f)
 						{
-							if (lfoTarget == 0)      { semis += lfo; }   // pitch vibrato (semitones)
-							else if (lfoTarget == 1)                     // tremolo: volume delta in dB units
+							if (lfoTarget == 1)                          // tremolo: volume delta in dB units
 							{
 								volAmp *= decibelSquareAmp(127.0f + lfo) / decibelSquareAmp(127.0f);
 							}
@@ -914,16 +991,11 @@ namespace play
 						volAmp *= decibelSquareAmp(mod->master->valueAt(absPos));
 					}
 
-					// Per-note pitch modifiers (C8): tie retune (a stepped offset), then
-					// sweep + portamento glides, all additive semitones on top of the
-					// track bend/transpose.
-					if (mod->voicePitch)
-					{
-						semis += mod->voicePitch->valueAt(absPos);
-					}
-
-					semis += glideOffset(mod->sweepFromSemis, mod->sweepDurSamples, mod->noteOnSample, absPos);
-					semis += glideOffset(mod->portaFromSemis, mod->portaDurSamples, mod->noteOnSample, absPos);
+					// Per-frame pitch (C7/C8): track bend x bend range + transpose, the
+					// pitch LFO, the tie retune, and the sweep + portamento glides -- ONE
+					// sum (modulatedSemis), the same one voiceEndSample walks a one-shot's
+					// PCM end with, so the render reaches exactly the end it was sized by.
+					double semis = modulatedSemis(*mod, absPos);
 
 					// Constant-power PAN through the engine's quantised sqrt table
 					// (panCurveGain; Session 8 Q3): left = lane 0 = Curve(p), right =

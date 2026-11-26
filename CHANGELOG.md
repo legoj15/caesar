@@ -514,6 +514,18 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — a one-shot wave under pitch modulation plays to its real
+  end.** The player sized a voice from the note's base pitch and rendered it at
+  the modulated pitch (bend, sweep, portamento, vibrato, a tie retune). A wave
+  pitched down was cut off before its end; a wave pitched up left silence
+  behind it, kept its voice-pool slot, and kept a track that was waiting on it
+  parked for too long. The end is now found with the same per-frame pitch the
+  render uses. Changes `caesar-play` renders of sounds whose one-shot waves are
+  pitch-modulated: most lose trailing silence only, a wave pitched down gains
+  the tail it was missing, and a sound that waits on such a wave moves on at
+  the right time. Voices with no pitch modulation are bit-identical; converter
+  outputs identical.
+
 - **`caesar-play` — a track releases its notes where the console does, and
   track mute has its four modes.** Read from the Mii Plaza binary: closing a
   track (`Fin`, or another track re-opening it with `0x88`), either edge of a
