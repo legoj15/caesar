@@ -506,6 +506,13 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — pitch vibrato is no longer 28% too deep.** The pitch LFO's
+  peak deviation is (depth / 128) × range semitones; the player used
+  depth × range cents. The console's own DSP pitch, read back while it played
+  the battery's two vibrato probes (depth 64, range 1), swings exactly ±50.00
+  cents at both LFO rates, where the player rendered 64. Changes `caesar-play`
+  renders of sequences with pitch vibrato; converter outputs identical.
+
 - **A damaged archive whose records point past the file or string table no
   longer crashes caesar.** A wave-archive, bank, sequence or group record's
   file id and symbol index were used as table subscripts unchecked: a large

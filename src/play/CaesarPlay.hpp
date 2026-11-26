@@ -365,7 +365,7 @@ namespace play
 		// via `lfoTarget` (0 = pitch, 1 = volume, 2 = pan). depth 0xCA / rate 0xCB /
 		// range 0xCD / delay 0xE0 (5 ms units). Retargeting preserves the block, so a
 		// value commanded on any target survives a target switch (the converter's
-		// wire/shadow model). Pitch LFO cents = depth x range.
+		// wire/shadow model). Pitch LFO cents = depth x range x 100/128 (depth/128 of a semitone).
 		ParamCurve lfoDepth;    // 0xCA (0..127)
 		ParamCurve lfoRate;     // 0xCB
 		ParamCurve lfoRange;    // 0xCD

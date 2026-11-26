@@ -30,10 +30,10 @@ namespace play
 		// 32728 Hz, so Hz/unit = kNativeRate / (512 * kFrameSamples) = 32728/81920 =
 		// 0.39951 (predicts 19.176/38.35 Hz at byte 48/96, <= 0.04% error). A continuous
 		// four-quadrant sine stands in for NW4R's 32-step quarter-sine table (inaudible
-		// quantisation; still flagged). Pitch cents = depth x range (the vibrato-gating
-		// memory), clamped to +/-1 octave defensively.
+		// quantisation; still flagged). Pitch cents = depth x range x 100/128 (console DSP
+		// read-back, see lfoValue), clamped to +/-1 octave defensively.
 		constexpr float kLfoRateHz = static_cast<float>(kNativeRate) / (512.0f * static_cast<float>(kFrameSamples));  // Hz/unit; byte/512 cycle per frame (console battery v2)
-		constexpr float kLfoMaxCents = 1200.0f;        // defensive clamp on depth x range
+		constexpr float kLfoMaxCents = 1200.0f;        // defensive clamp on the pitch LFO's peak deviation
 
 		// --- The voice low-pass filter (C10, 0xD8 / 0xB4 / 0xB5) ------------------
 		//
@@ -710,8 +710,11 @@ namespace play
 
 		if (target == 0)
 		{
-			// Pitch: peak deviation cents = depth x range (memory), clamped defensively.
-			float cents = depth * tl.lfoRange.valueAt(absPos);
+			// Pitch: peak deviation = (depth / 128) x range semitones, clamped
+			// defensively. Read off the console's DSP pitch through the tap
+			// (battery v2 track B, 2026-11-26): depth 64 at range 1 swings the
+			// rate multiplier by exactly +/-50.00 cents at both LFO rates.
+			float cents = depth * tl.lfoRange.valueAt(absPos) * (100.0f / 128.0f);
 			cents = cents > kLfoMaxCents ? kLfoMaxCents : cents;
 
 			return sine * cents / 100.0f;   // -> semitones
@@ -727,7 +730,7 @@ namespace play
 	// clamps p to [-1, 1], maps it to idx = (int)((p + 1) / 2 * 256 + 0.5) (f32, truncating
 	// convert) and reads T[idx] from a 257-entry table T[i] = sqrt(1 - i/256). The DSP's
 	// lane 0 (gain[0][0], left) is Curve(p) and lane 1 (gain[0][1], right) is Curve(-p),
-	// so byte 0 is hard LEFT. The table lookup, not a continuous sqrt, is what the console
+	// so byte 0 is hard LEFT (see renderVoice for what "left" rests on). The table lookup, not a continuous sqrt, is what the console
 	// writes: battery DSP read-back at byte 32 gave 0.86828 / 0.49608 = T[63] / T[193].
 	float panCurveGain(float p)
 	{
@@ -902,7 +905,7 @@ namespace play
 							{
 								volAmp *= decibelSquareAmp(127.0f + lfo) / decibelSquareAmp(127.0f);
 							}
-							else if (lfoTarget == 2) { panPos += lfo / 63.0f; } // auto-pan: a control-byte delta, in position units
+							else if (lfoTarget == 2) { panPos += lfo / 63.0f; } // auto-pan: a control-byte delta, in position units (the engine's scale is not traced)
 						}
 					}
 
@@ -925,13 +928,16 @@ namespace play
 					// Constant-power PAN through the engine's quantised sqrt table
 					// (panCurveGain; Session 8 Q3): left = lane 0 = Curve(p), right =
 					// lane 1 = Curve(-p). Byte 0 is hard LEFT, byte 64 is 0.70711 both
-					// sides, byte 127 hard RIGHT. Two witnesses: the binary (no negation
-					// anywhere from the 0xC0 arm to the gain[0][*] write) and the console's
-					// own DSP gains read back while the battery played (byte 32 ->
-					// lane 0 = 0.86828, lane 1 = 0.49608 of the voice amplitude). The
-					// earlier "byte 0 -> RIGHT" (9769a96) rested on the analog rig's
-					// channel labelling and on Session 7, which had read the one-pole LPF
-					// routine (0x14AFB8) as the pan routine.
+					// sides, byte 127 hard RIGHT. That low bytes drive lane 0 is in the
+					// binary (no negation anywhere from the 0xC0 arm to the gain[0][*]
+					// write) and in the console's own DSP gains, read back while the
+					// battery played (byte 32 -> lane 0 = 0.86828, lane 1 = 0.49608 of the
+					// voice amplitude). That lane 0 is the left speaker is not in the
+					// binary; it rests on the stereo-wave routing (channel 0 -> lane 0)
+					// and on what sound designers wrote: across four retail archives every
+					// sound named LEFT pans below 64 and its RIGHT twin above (Majora's
+					// NA_SE_SY_WIN_SCROLL_LEFT/RIGHT are 0 and 127). No capture confirms
+					// it yet.
 					//
 					// A stereo wave keeps its BALANCE routing (chan0 -> lane 0 only,
 					// chan1 -> lane 1 only), the engine's Voice+0x2C == 1 mode. The

@@ -80,7 +80,7 @@ STEAL_COUNT = 30             # > 24-voice pool -> 6 forced steals
 STEAL_KEY0 = 48
 STEAL_VEL = 64
 LFO_RATES = (48, 96)         # -> 3.75 / 7.5 Hz (player 5/64 Hz per unit)
-LFO_DEPTH = 64               # x range 1 = 64 cents peak deviation
+LFO_DEPTH = 64               # x range 1 = 50 cents peak deviation (depth/128 semitone; tap-measured)
 
 
 # -------------------------------------------------------------- battery model
@@ -256,7 +256,7 @@ def assemble_b(loop_target):
     # the vibrato moves with the rate byte).
     bat.prg(PITCH_PROG)       # clean single-cycle C4 tone for FM demodulation
     bat.cc(0xCC, 0)           # LFO target = pitch
-    bat.cc(0xCD, 1)           # range = 1 (depth x range = cents)
+    bat.cc(0xCD, 1)           # range = 1 (depth/128 x range = semitones)
     bat.cc(0xCA, LFO_DEPTH)   # depth
     bat.lfo_delay0()
     for rate in LFO_RATES:
