@@ -6177,6 +6177,119 @@ The three later commits are player-only; each was checked against the eight
 goldens (byte-identical), and the converter binary has not changed since that
 gate.
 
+### Note lengths on the tick grid, and the tool that measured it
+
+The item "found, and handed on" above, done the same evening (`deb5011`).
+
+The player fixed a timed note's gate at note-on, as its length times the
+samples per tick at the tempo of that moment. The engine keeps the length in
+ticks on the channel; `UpdateChannelLength` (`0x191B54`) counts it down once
+per sequencer tick, before that tick's commands are parsed, and while the
+damper is down a spent counter stays at 0 until a tick finds the pedal up. The
+brief went to the first implementation tier (GLM-5.3 in the container), which
+returned a one-file patch in 32 minutes: every track gets the length update on
+every tick, a timed note is open until the grid stamps its gate, a track's own
+releases stamp whatever is still open, and the player's own stops and the end
+of the sequencer phase finish an open note from the ticks it has left. The
+damper look-ahead, the forced-release flag and the "due on this tick" rule all
+went. The orchestrator added one thing, a per-track list of the notes still
+counting, because the patch walked a track's whole channel history every tick
+(a long render was 40% slower; with the list it is not, and the output is
+byte-for-byte the same).
+
+**What it changes, measured.** `--trace` with the build before and after, four
+archives, 276,370 notes:
+
+| archive | notes | every other column | gate equal | within a frame | beyond a frame |
+|---|---|---|---|---|---|
+| Mii Plaza `MeetSound` | 90,233 | identical | 864 | 89,276 | 93 (6 sounds) |
+| Kirby: Planet Robobot `Torte` | 15,553 | identical | 2,828 | 12,566 | 159 (112 sounds) |
+| WarioWare Gold `SoundData1` | 170,133 | identical | 3,818 | 166,279 | 36 (7 sounds) |
+| Kid Icarus: Uprising `us/02.snd` | 451 | identical | 318 | 120 | 13 (3 sounds) |
+
+No note-on moved. A frame is 160 samples, 4.889 ms; a note end inside it is the
+tick grid's own quantisation. The 301 beyond it are what the change is for:
+
+- **Tempo under a held note.** `BGM_DEN_EMPTY_LANDSCAPE` track 3 holds long
+  notes across its tempo changes: one written at 7.81 s lasts 4.73 s, others
+  written at 5.52 s and 4.75 s last 7.35 s and 5.53 s. `SEQ_M_MINI_PYORO_GAMEOVER1`
+  slows down and its notes grow by up to 0.31 s. Dozens of Kirby sounds start a
+  note at tick 0 and set their tempo after it: `SE_Zako_MetalJimen` 0.798 s
+  written, 0.240 s on the grid.
+- **The damper, read on ticks.** `SE_MBoss_GlrTornade` presses the damper at
+  tick 0, plays a one-tick note and lifts the damper 600 ticks later. The
+  look-ahead had released the note after its one tick (10 ms); the engine's
+  update finds the pedal down at every tick until the lift, and the note now
+  lasts 6.26 s. The converted `.mid` shows the same CC64 pair around it.
+- **The first tick.** The Kid Icarus rows are all notes at tick 0 that end 5
+  to 7 ms early: the tick clock banks a fraction of a tick at the default
+  tempo before the sequence sets its own, so the first tick is short.
+
+Eighteen one-tick notes, in `BGM_DEN_Battle_01`, `JINGLE_DEN2_SARAWARERU` and
+`SEQ_S_REVERSE_FAILED1`, now start and end inside one audio frame (their tick
+is 4.0 ms, shorter than a frame) and render silent. That is the engine's
+behaviour as read: the release is set before the channel's first envelope
+update, and a channel in release at the floor is stopped. It rests on the
+player's tick clock having the console's phase, which no capture has checked
+at that resolution.
+
+**Against the console.** The console-tolerance net passes on both captures and
+fits more closely than before: envelope residual 2.15 → 1.69 dB on
+`BGM_MAIN_Mii_Only_One`, 1.90 → 1.85 dB on `EMPTY_LANDSCAPE` (the piece in the
+first bullet). Six of the eight render goldens move and were re-pinned;
+`tie-warpstar` and `note-caravel` do not.
+
+**The tool.** The before/after comparisons of this pass were throwaway scripts
+until here. They are now `tools/play-compare`: `trace_compare.py` (did notes
+move, or only end elsewhere, and by how much) and `render_compare.py` (is the
+audio identical, the same with more silence, the same with more tail, or
+different). Its README says how to read each.
+
+**Review of the four later commits** (`cbeef85`, `828bb46`, `1119c96`,
+`deb5011`). Two of them were written by GLM, so the second opinions came from
+other families. Haiku, on its third pass over this code: pass, with each of
+the six areas it was pointed at traced. Qwen (shop26): approve. DeepSeek flash:
+comments only. Both third-party reviewers built their own harnesses in the
+container: DeepSeek ran 300 randomised cases of the one-shot walk against what
+`renderVoice` writes (no disagreement), Qwen drove the sequencer end to end
+over a hand-built command map and checked the tick rule, the damper read, the
+releases and the mono re-trigger. They then found the same two things
+independently, neither blocking, both fixed in the commit after: the damper
+look-ahead in `finishOpenNote` could never find a lift (every damper segment
+is written at or before the sample it was asked about), so a note left open at
+one of the player's own stops with the pedal down rang to the render cap; and
+the one-shot walk ran for every voice, bent or not. That commit changes no
+output: all 276,370 trace rows and all 333 Kid Icarus renders are identical
+before and after.
+
+**Gate.** Full pass on `deb5011` (report `20261126-174830`), converter output
+byte-identical against the last pushed commit over 274,598 files.
+
+### #22: the plaza's announcement cards, cleared by looking
+
+The cards the issue had been waiting for showed up on a fresh plaza launch
+(one "new stock" card). Three frames were taken, and two small regions of the
+top screen separate the three states:
+
+| region `(x, y, w, h)` | title card | announcement card | walkable plaza |
+|---|---|---|---|
+| name label `(126, 221, 24, 14)` | (2, 46, 16) | (38, 81, 53) | (254, 255, 254) |
+| card margin `(30, 40, 40, 150)` | (19, 45, 22) | (254, 254, 254) | (89, 185, 102) |
+
+A navigation step can now be closed-loop (`NavStep.repeat_until_max`): it
+checks the screen first and repeats its taps only until the expected screen is
+there, so the card step presses A as many times as there are overlays and no
+more. The brief carried the numbers, not the frames (which show a console's
+screen and stay in the ignored `captures/` folder); GLM-5.3 wrote the change
+and seven tests on synthetic frames, 59 of 59 pass on this machine, and the
+predicate was then run on the three real frames: it accepts only the walkable
+plaza (`870ac63`).
+
+Two limits, both in the README. The loop has not met a real card boundary: the
+cards were gone after the first visit. And a relaunch in the same session
+opens straight into the quick plaza, which the predicate does not recognise,
+so the step fails at its bound there instead of navigating blind.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6259,3 +6372,29 @@ gate.
 - Not yet reviewed by a second family at the time of writing: `cbeef85`,
   `828bb46`, `1119c96` (the tie, one-shot end and mono commits). They go to
   review together with the tick-grid change, which touches the same file.
+- `implement_single` glm-5.3, note lengths on the tick grid: delivered in 32
+  minutes, one file, with a scratch harness of its own (constant tempo, a tempo
+  drop, the damper, the player's stops, the cap). Built clean under MSVC first
+  time, and every property the brief asked for held on the corpus. It walked a
+  track's whole channel list every tick; the orchestrator added the list of
+  notes still counting (a review-sized edit on a change in hand).
+- `implement_single` glm-5.3 `no_build`, the plaza card loop (#22): delivered
+  in about 40 minutes with seven tests written first. It could run 44 of the
+  59 tests in its container and named the 15 it could not; all 59 pass on this
+  machine, with no existing test touched. It made three judgement calls beyond
+  the brief (refuse a predicate-less loop before any tap, stop pressing when
+  the eye errors, a `repeats` key on every checkpoint) and listed them.
+- `reviewer` (Haiku), third pass, on the four later player commits: pass. It
+  applies a rule of its own on a third review and reports only fail-level
+  items, so it withheld whatever nits it had ("comment leftovers exist") and
+  did not name them. A grep for the removed model's names found none in code.
+- `review_fast` on the same four commits, told GLM wrote two of them (shop26
+  qwen3.8-27b + deepseek-flash): approve and comment. Both built harnesses in
+  the container and agreed on the two lows fixed in `7afbff2`. Two families
+  agreeing, and neither is the implementer's.
+- Orchestrator: the fix for those two lows (dead damper look-ahead removed, a
+  per-frame scan before the per-sample walk), and `tools/play-compare`.
+- Gate on `deb5011` (report `20261126-174830`, `-AbBaseline 6e4267e` because a
+  clean tree against HEAD is refused as a vacuous comparison): full pass.
+  `7afbff2` after it is output-identical by the comparison tool and the eight
+  goldens; it has not had a gate run or a second-family review of its own.
