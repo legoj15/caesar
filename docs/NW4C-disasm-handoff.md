@@ -936,6 +936,27 @@ tails), so a looped sample with length 0 and note-wait on parks the track foreve
 no wait, the note rings as above while the track continues. Confidence: confirmed (eShop/Camera/System
 Settings carry the same `cmp/mvnle/movgt` triplet at `0x379C5C` / `0x30BEB4` / `0x240524`).
 
+**Added 2026-11-26, re-read after a reviewer asked: the rest of `ParseNextTick`, and what `Fin` does.**
+```
+0x19197c  ldr r0,[track,#0x44] ; cmp r0,#0 ; ble parse     ; wait <= 0: no decrement
+0x191988  sub r0,r0,#1 ; str ; cmp r0,#0 ; bgt return_1     ; wait > 0: count down, parse when it hits 0
+0x1919a8  ... blx [vtable+8]   ; cmp r0,#1 ; beq return_-1  ; Parse(); a result of 1 ends the track
+0x1919c4  ldr r0,[track,#0x44] ; cmp r0,#0 ; ldrbeq r0,[track,#0x4a] ; cmpeq r0,#0 ; beq 0x1919a8
+```
+The loop is `while (wait == 0 && noteFinishWait == 0) Parse()`. So a length-0 note under note-wait
+ends that tick's parsing (the flag is set, the loop exits) and the track is looked at again from the
+next tick: one tick at least. A **negative** length, which only a variable or random argument can
+produce, is stored in the wait counter as it is (`0x2E3D74`), and a negative wait is neither counted
+down nor equal to 0, so that track never parses again. caesar-play plays a negative length as 0.
+
+The player loop `0x193508..0x193584` runs the tracks in index order, each `UpdateChannelLength
+(0x191B54)` then `ParseNextTick`; on −1 it calls `SeqTrack::Close @ 0x201B68`, which calls
+`0x201DF8` on every active channel of the list (it sets envelope state 4, release, unless the
+channel is already there), detaches each (`0x2021CC`), and clears the list and the track's active
+byte. **A note still sounding when its track reaches `Fin` is released there**, whatever length it
+has left. `0xC8` and `0xB2`-on reach the same release through `0x191A84` (ReleaseAllChannel) and
+`0x1919E8` (FreeAllChannel).
+
 ### Q3 — the pan law, exactly (and what Session 7 actually read)
 
 **Session 7's routine and tables are the one-pole low-pass filter, not pan.** Evidence:

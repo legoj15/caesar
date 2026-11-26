@@ -475,9 +475,11 @@ namespace play
 			}
 		}
 
-		// Close a track's open tie region (C8): finalise its ONE continuous voice's
-		// gate to end at `endSample`. Called on 0xC8 (both edges), Fin, and track end.
-		void closeTie(Runtime& rt, TrackState& t, uint32_t endSample)
+		// Close a track's open tie region (C8): its ONE continuous voice is released at
+		// `endSample`, or cut there when `stopNow` (0xDD mode 3). Every close is a
+		// release the track makes itself (releaseChannels), so the damper does not
+		// hold the voice past it.
+		void closeTie(Runtime& rt, TrackState& t, uint32_t endSample, bool stopNow)
 		{
 			if (t.tieRegion < 0)
 			{
@@ -486,6 +488,13 @@ namespace play
 
 			NoteEvent& ev = rt.events[rt.tieRegions[static_cast<size_t>(t.tieRegion)].eventIndex];
 			ev.gateSamples = (endSample > ev.startSample) ? (endSample - ev.startSample) : 0;
+			ev.forcedRelease = true;
+
+			if (stopNow && endSample < ev.stopSample)
+			{
+				ev.stopSample = endSample;
+			}
+
 			t.tieRegion = -1;
 		}
 
@@ -578,7 +587,7 @@ namespace play
 		// track volume and pan to a detached tail; here the tail keeps following them.
 		void releaseChannels(Runtime& rt, TrackState& t, uint32_t sample, Release how)
 		{
-			closeTie(rt, t, sample);
+			closeTie(rt, t, sample, how == Release::Stop);
 
 			for (size_t idx : t.channels)
 			{
@@ -594,9 +603,12 @@ namespace play
 				if (gate < effectiveGate(rt, ev, ev.gateSamples))
 				{
 					// A note whose own length runs out on this very tick is not cut
-					// short: `sample` sits on the frame-quantised tick grid and the
-					// written gate does not, so it can land a few samples before it.
-					// Such a note keeps its written gate and only loses the damper.
+					// short. `sample` is where the tick grid puts this tick; the note's
+					// written gate is its length at the tempo of its note-on, which the
+					// grid matches only to within a frame, and not at all once the tempo
+					// has changed under the note. Until gates are stamped on the tick
+					// grid themselves, such a note keeps its written gate and only
+					// leaves the damper's hold.
 					bool dueNow = !ev.lengthZero && ev.offTick <= rt.currentTick && ev.gateSamples >= gate;
 
 					if (!dueNow)
@@ -654,10 +666,12 @@ namespace play
 
 		// Whether any channel the track owns is still sounding at `now` -- the engine's
 		// "channel list empty?" test that holds a track in noteFinishWait (Session 8
-		// Q2, ParseNextTick 0x191960). Stopped channels are pruned (a gate only ever
-		// shrinks, so a stopped channel cannot come back), except mono notes, which
-		// stay as the cut point for the track's earlier voices: a mono note releases
-		// them at its note-on, as the voice pool does. What the voice pool does to a
+		// Q2, ParseNextTick 0x191960). Stopped channels are pruned (nothing restarts a
+		// stopped voice), except mono notes, which stay as the cut point for the
+		// track's earlier voices: a mono note releases them at its note-on, as the
+		// voice pool does. The open tie region's voice has no gate until the region
+		// closes, so it is measured as held to the render cap: it stops only when its
+		// one-shot wave runs out. What the voice pool does to a
 		// note is not known yet at this point (the pool runs after the VM), so a voice
 		// it later steals, or refuses outright, is counted to its natural end.
 		bool trackHasChannels(Runtime& rt, TrackState& t, uint32_t now)
@@ -671,6 +685,11 @@ namespace play
 				size_t idx = t.channels[k];
 				const NoteEvent& ev = rt.events[idx];
 				uint32_t gate = ev.gateSamples;
+
+				if (t.tieRegion >= 0 && rt.tieRegions[static_cast<size_t>(t.tieRegion)].eventIndex == idx)
+				{
+					gate = (rt.renderCap > ev.startSample) ? (rt.renderCap - ev.startSample) : 0;
+				}
 
 				if (laterMonoStart != UINT32_MAX)
 				{

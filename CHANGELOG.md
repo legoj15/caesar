@@ -524,12 +524,11 @@ House rules:
   sequence that ended with the damper down rang to the `--max-seconds` cap.
   Track mute (`0xDD`) is a mode, not a switch: 0 unmutes, 1 mutes new notes, 2
   mutes and releases the sounding ones, 3 mutes and cuts them at once, 4 and
-  above do nothing; the player treated every non-zero value as mode 1. Measured
-  on four archives: 8 notes in 5 Mii Plaza sounds, 14 in 14 Kirby: Planet
-  Robobot sounds, 55 in 37 WarioWare Gold sounds and 12 in 4 Kid Icarus:
-  Uprising sounds now release earlier, none later. Changes `caesar-play`
-  renders and `--trace` gates of those sounds; the eight render goldens are
-  byte-identical; converter outputs identical.
+  above do nothing; the player treated every non-zero value as mode 1. A tie's
+  one voice is released the same way and no longer waits for the damper.
+  Changes `caesar-play` renders and `--trace` gates of sounds that close a
+  track, switch tie or mono, or mute while notes are still sounding: those
+  notes release earlier, never later. Converter outputs identical.
 
 - **`caesar-play` — pitch vibrato is no longer 28% too deep.** The pitch LFO's
   peak deviation is (depth / 128) × range semitones; the player used
