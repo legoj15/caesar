@@ -289,10 +289,32 @@ namespace play
 			arch.switchBanks.resize(csar.CbnkRecords.size());
 		}
 
-		// Already built (or already found to have no in-archive data -> stays null).
-		if (arch.switchBanks[bankIndex])
+		// The vector is not resized again below, so this reference stays valid.
+		LoadedArchive::SwitchBank& slot = arch.switchBanks[bankIndex];
+
+		// Already built.
+		if (slot.bank)
 		{
-			return arch.switchBanks[bankIndex].get();
+			return slot.bank.get();
+		}
+
+		// A failure is cached too: a bank that is external or does not parse gives the
+		// same answer on every later note, so it is located and parsed only once.
+		auto fail = [&](DropReason reason) -> Cbnk*
+		{
+			slot.failed = reason;
+
+			if (why)
+			{
+				*why = reason;
+			}
+
+			return nullptr;
+		};
+
+		if (slot.failed != DropReason::None)
+		{
+			return fail(slot.failed);
 		}
 
 		try
@@ -305,38 +327,23 @@ namespace play
 
 			if (!locateChild(csar, bankRec.Id, bankData, bankLen))
 			{
-				if (why)
-				{
-					*why = DropReason::BankExternal;
-				}
-
-				return nullptr;   // external bank: no in-archive data
+				return fail(DropReason::BankExternal);   // external bank: no in-archive data
 			}
 
 			auto bank = make_unique<Cbnk>(bankRec.FileName + ".bcbnk", bankData, bankLen, &csar.Cwars, csar.Opts, *arch.ctx);
 
 			if (!bank->Parse())
 			{
-				if (why)
-				{
-					*why = DropReason::BankParseFailed;
-				}
-
-				return nullptr;
+				return fail(DropReason::BankParseFailed);
 			}
 
-			arch.switchBanks[bankIndex] = std::move(bank);
+			slot.bank = std::move(bank);
 
-			return arch.switchBanks[bankIndex].get();
+			return slot.bank.get();
 		}
 		catch (const exception&)
 		{
-			if (why)
-			{
-				*why = DropReason::BankParseFailed;
-			}
-
-			return nullptr;   // a malformed switch target must not abort the render
+			return fail(DropReason::BankParseFailed);   // a malformed switch target must not abort the render
 		}
 	}
 }

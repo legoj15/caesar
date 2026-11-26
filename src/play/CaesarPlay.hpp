@@ -187,10 +187,18 @@ namespace play
 		uint32_t bankIndex = 0;      // the sequence's default bank (index into CbnkRecords)
 
 		// C10: additional banks a 0xB6 mid-sequence switch selects, built on demand and
-		// cached by CbnkRecords index (null = not built / not in-archive). Declared
-		// after `seq` so it destructs BEFORE ~Csar frees the wave archives these banks
+		// cached by CbnkRecords index. A slot holds the built bank, or the reason the
+		// bank cannot be built (external, or it failed to parse), so that is found out
+		// once and not again on every note. Both empty = not tried yet. Declared after
+		// `seq` so it destructs BEFORE ~Csar frees the wave archives these banks
 		// resolve against (the same ordered-teardown rule the members above follow).
-		std::vector<std::unique_ptr<Cbnk>> switchBanks;
+		struct SwitchBank
+		{
+			std::unique_ptr<Cbnk> bank;
+			DropReason failed = DropReason::None;
+		};
+
+		std::vector<SwitchBank> switchBanks;
 
 		uint32_t startOffset = 0;    // the chosen entry's start offset
 		uint8_t seqVolume = 127;     // the chosen sound's INFO volume byte (linear vol/127)

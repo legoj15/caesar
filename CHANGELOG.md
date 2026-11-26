@@ -137,6 +137,14 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` no longer re-parses an unbuildable bank on every note.** A
+  bank that a mid-sequence `0xB6` switch selects but that is external, or that
+  fails to parse, is now remembered as such, so it is looked up once per
+  sequence instead of once per note. Renders and the `--trace`/`--zones` tables
+  are identical: the same notes drop for the same reason. The one visible
+  difference is on stderr, where a bank that fails to parse now prints its
+  error block once per sequence, not once per note.
+
 - **Builds again with GCC 15.** The Linux CI job had been failing since the
   hosted runners moved to Ubuntu 26.04, because neither vendored library
   compiled there: libsmfc's header defines `bool` with a typedef, which C23

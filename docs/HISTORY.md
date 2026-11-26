@@ -5853,3 +5853,20 @@ Windows the change relinks nothing but the player (see the gate below).
 `.mcp.json` and `.claude/` (machine-local agent tooling: an absolute path and a
 LAN address) are now in `.gitignore`. Both outside reviewers of the next change
 flagged them, because an untracked file rides along in every review snapshot.
+
+### #36: `getBank` re-parsed a bank it already knew it could not build
+
+`play::getBank` cached a built bank and nothing else, so a `0xB6` switch to a
+bank that is external or does not parse ran the locate and the parse again on
+every note. `LoadedArchive::switchBanks` is now a vector of
+`{bank, failed}` slots: a slot holds the built bank or the reason it cannot be
+built, and a remembered failure answers at once. Renders, `--trace` and
+`--zones` are unchanged; the one visible difference is stderr, where a bank that
+fails to parse prints its error block once per sequence instead of once per
+note (all three reviewers pointed at the first wording of the changelog line,
+which said output-identical without that caveat).
+
+Gate, 2026-11-26, on the final tree (this fix plus the CMake change), baseline
+a14ef4d: **full pass**. diag-goldens, play-goldens, console-tolerance and
+roundtrip-verify pass; ab-verify is byte-identical and console-identical over
+93 archives and 274,598 files.
