@@ -506,6 +506,22 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — a note written with length 0 now rings instead of being cut
+  at once.** The disassembly shows the engine turning a length of 0 into −1, a
+  length its note-off counter never reaches: the note sounds until its one-shot
+  wave runs out, its track ends, or something releases it (a tie on/off, mono
+  switched on, the track being re-opened, the voice pool). With note-wait on, the
+  track then reads nothing more until every voice it owns has stopped, which is
+  how a sequence waits out a ringing wave. Kid Icarus: Uprising's shared archive,
+  sequence 286, now holds its five length-0 boom notes for 2.3 to 3.6 s, the
+  wave lengths a CD master shows, where they were silent before. A length-0 note
+  on a looped wave under note-wait holds its track until the render's
+  `--max-seconds` cap, as the console would hold it until the game stops the
+  sound. Changes `caesar-play` renders and the `--trace` `gate_s` column of
+  sequences with length-0 notes (and the timing of any track that waits on one);
+  converter outputs identical (the converter still writes such a note as a
+  zero-length MIDI note).
+
 - **`caesar-play` — pan byte 0 is hard left again, through the engine's own pan
   table.** The disassembly (MiiPlaza and System Settings, byte-identical) shows
   the engine turning a pan byte into a position `(byte − 64) / 63`, clamped to

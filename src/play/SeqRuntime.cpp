@@ -66,6 +66,13 @@ namespace play
 			// instrument against this bank, so a mid-sequence switch re-points it.
 			uint32_t bankIndex = 0;
 
+			// A written length of 0 (disasm Session 8 Q2: Parse turns length <= 0 into -1,
+			// and UpdateChannelLength never counts -1 down to a release). Such a note has
+			// no timed note-off: gateSamples starts at the render cap and is cut short only
+			// when something releases it (releaseOpenNotes). The damper, which acts only
+			// on a timed note-off, does not apply to it.
+			bool lengthZero = false;
+
 			// Trace-only: where the note came from (command offset, tick, track mix state).
 			// Filled only when a trace was requested; never read by the render.
 			NoteOrigin origin;
@@ -84,6 +91,16 @@ namespace play
 			uint32_t waitTicks = 0;
 			bool noteWait = true;
 			uint32_t program = 0;
+
+			// Length-0 notes (Session 8 Q2). finishWait is the engine's noteFinishWait
+			// (track+0x4A): set by a length-0 note while note-wait is on, it parks the
+			// track until every channel it owns has stopped. openNotes indexes this
+			// track's length-0 events not yet released; channels indexes every event
+			// still attached to the track (its channel list, track+0xC4), pruned as
+			// they stop.
+			bool finishWait = false;
+			vector<size_t> openNotes;
+			vector<size_t> channels;
 
 			// Per-track ADSHR envelope overrides (0xB1 hold, 0xD0 attack, 0xD1 decay,
 			// 0xD2 sustain, 0xD3 release; 0xFB resets all). -1 = no override (use the
@@ -190,6 +207,21 @@ namespace play
 			vector<NoteEvent> events;
 			RenderStats* stats = nullptr;
 			set<uint32_t> skipped;   // safe-skipped opcodes (for the report)
+
+			// The note-wait channel check (Session 8 Q2) needs each note's voice end while
+			// the VM runs: the archive to resolve it against, the render cap that bounds
+			// it, and a cache of (effective gate -> end sample) per event.
+			LoadedArchive* arch = nullptr;
+			uint32_t renderCap = UINT32_MAX;
+
+			struct EndCache
+			{
+				uint32_t gate = UINT32_MAX;
+				uint32_t end = 0;
+				bool known = false;
+			};
+
+			vector<EndCache> endCache;
 
 			// Trace-only: capture each note's NoteOrigin (and the send opcodes' arguments).
 			// currentTick is the 0-based index of the sequencer tick being stepped.
@@ -471,6 +503,162 @@ namespace play
 			return (cap > start) ? (cap - start) : gate;   // never lifts: hold to the cap
 		}
 
+		// Resolve a scheduled note to its voice: the track's bank at note-on, the zone,
+		// then the track's ADSHR overrides captured at note-on (order: attack, hold,
+		// decay, sustain, release). Shared by the render and by the note-wait channel
+		// check so both see the same voice. On a bank failure the bank's reason lands
+		// in zoneTrace (when given).
+		bool resolveEventVoice(LoadedArchive& arch, const NoteEvent& ev, VoiceSpec& v, VoiceTrace* zoneTrace)
+		{
+			DropReason bankReason = DropReason::None;
+			Cbnk* bank = getBank(arch, ev.bankIndex, zoneTrace ? &bankReason : nullptr);
+
+			if (!bank)
+			{
+				if (zoneTrace)
+				{
+					zoneTrace->reason = bankReason;
+				}
+
+				return false;
+			}
+
+			if (!resolveVoice(*bank, ev.program, ev.key, ev.velocity, v, zoneTrace))
+			{
+				return false;
+			}
+
+			if (ev.envOverride[0] >= 0) v.envAttack = static_cast<uint8_t>(ev.envOverride[0]);
+			if (ev.envOverride[1] >= 0) v.envHold = static_cast<uint8_t>(ev.envOverride[1]);
+			if (ev.envOverride[2] >= 0) v.envDecay = static_cast<uint8_t>(ev.envOverride[2]);
+			if (ev.envOverride[3] >= 0) v.envSustain = static_cast<uint8_t>(ev.envOverride[3]);
+			if (ev.envOverride[4] >= 0) v.envRelease = static_cast<uint8_t>(ev.envOverride[4]);
+
+			return true;
+		}
+
+		// The gate a note's voice actually releases at: its written gate, deferred by a
+		// held damper -- except a length-0 note, which has no timed note-off for the
+		// damper to hold (Session 8 Q5: the damper is read only in UpdateChannelLength).
+		uint32_t effectiveGate(const Runtime& rt, const NoteEvent& ev, uint32_t gate)
+		{
+			if (ev.lengthZero)
+			{
+				return gate;
+			}
+
+			return damperGate(rt.tracks[ev.track].timeline.damper, ev.startSample, gate, rt.renderCap);
+		}
+
+		// Release a track's open length-0 notes at `sample`: their gate ends here. The
+		// engine does this through SeqTrack::Close (Fin / track end, re-opening the
+		// track with 0x88) and through ReleaseAllChannel (0xC8 tie on/off, 0xB2 mono on).
+		void releaseOpenNotes(Runtime& rt, TrackState& t, uint32_t sample)
+		{
+			for (size_t idx : t.openNotes)
+			{
+				NoteEvent& ev = rt.events[idx];
+				uint32_t gate = (sample > ev.startSample) ? (sample - ev.startSample) : 0;
+
+				if (gate < ev.gateSamples)
+				{
+					ev.gateSamples = gate;
+				}
+			}
+
+			t.openNotes.clear();
+		}
+
+		// Everything a track's end (or a release-all command) does to its notes: close
+		// the tie region and release the open length-0 notes.
+		void releaseTrackNotes(Runtime& rt, TrackState& t, uint32_t sample)
+		{
+			closeTie(rt, t, sample);
+			releaseOpenNotes(rt, t, sample);
+		}
+
+		// The sample at which event `idx`'s channel stops for gate `gate`, as the render
+		// computes it (voiceEndSample over the resolved voice). A note that does not
+		// resolve has no channel and ends at its start. Cached per effective gate,
+		// because a parked track re-checks every tick.
+		uint32_t channelEnd(Runtime& rt, size_t idx, uint32_t gate)
+		{
+			const NoteEvent& ev = rt.events[idx];
+			uint32_t eff = effectiveGate(rt, ev, gate);
+
+			if (rt.endCache.size() < rt.events.size())
+			{
+				rt.endCache.resize(rt.events.size());
+			}
+
+			Runtime::EndCache& c = rt.endCache[idx];
+
+			if (c.known && c.gate == eff)
+			{
+				return c.end;
+			}
+
+			VoiceSpec v;
+			uint32_t end = ev.startSample;
+
+			if (rt.arch && resolveEventVoice(*rt.arch, ev, v, nullptr))
+			{
+				end = voiceEndSample(v, ev.startSample, eff, rt.renderCap);
+			}
+
+			c.gate = eff;
+			c.end = end;
+			c.known = true;
+
+			return end;
+		}
+
+		// Whether any channel the track owns is still sounding at `now` -- the engine's
+		// "channel list empty?" test that holds a track in noteFinishWait (Session 8
+		// Q2, ParseNextTick 0x191960). Stopped channels are pruned (a gate only ever
+		// shrinks, so a stopped channel cannot come back), except mono notes, which
+		// stay as the cut point for the track's earlier voices: a mono note releases
+		// them at its note-on, as the voice pool does. Voice steals by other tracks are
+		// not known yet at this point (the pool runs after the VM), so a stolen voice
+		// is counted to its natural end.
+		bool trackHasChannels(Runtime& rt, TrackState& t, uint32_t now)
+		{
+			bool live = false;
+			uint32_t laterMonoStart = UINT32_MAX;
+			vector<size_t> keep;
+
+			for (size_t k = t.channels.size(); k-- > 0;)
+			{
+				size_t idx = t.channels[k];
+				const NoteEvent& ev = rt.events[idx];
+				uint32_t gate = ev.gateSamples;
+
+				if (laterMonoStart != UINT32_MAX)
+				{
+					uint32_t cut = (laterMonoStart > ev.startSample) ? (laterMonoStart - ev.startSample) : 0;
+					gate = (cut < gate) ? cut : gate;
+				}
+
+				bool sounding = channelEnd(rt, idx, gate) > now;
+				live = live || sounding;
+
+				if (sounding || ev.mono)
+				{
+					keep.push_back(idx);
+				}
+
+				if (ev.mono)
+				{
+					laterMonoStart = ev.startSample;
+				}
+			}
+
+			reverse(keep.begin(), keep.end());
+			t.channels = std::move(keep);
+
+			return live;
+		}
+
 		// Portamento rate anchor: time byte 48 glides at 2.841 st/s (0.352 s/semitone,
 		// R^2=0.99998; console battery 2026-07-14 KEY_FLY, re-confirmed battery v2).
 		constexpr double kPortaRateByte = 48.0;
@@ -610,7 +798,9 @@ namespace play
 		}
 
 		// Activate a track at `offset` with fresh per-track state (SeqTrack::InitParam).
-		void openTrack(Runtime& rt, int idx, uint32_t offset)
+		// Re-opening a track closes it first (Session 8 Q1, 0x2E3804 SeqTrack::Close),
+		// which releases its open length-0 notes at `currentSample`.
+		void openTrack(Runtime& rt, int idx, uint32_t offset, uint32_t currentSample)
 		{
 			auto it = rt.commands.find(offset);
 
@@ -620,6 +810,7 @@ namespace play
 			}
 
 			TrackState& t = rt.tracks[idx];
+			releaseOpenNotes(rt, t, currentSample);
 			t = TrackState{};
 			t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
 			t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
@@ -634,18 +825,32 @@ namespace play
 		{
 			TrackState& t = rt.tracks[track];
 
+			// noteFinishWait (Session 8 Q2, ParseNextTick 0x191960): after a length-0
+			// note under note-wait the track reads nothing more until every channel it
+			// owns has stopped -- including earlier notes' release tails. A looped wave
+			// never stops on its own, so such a track stays parked until the render cap.
+			if (t.active && t.finishWait)
+			{
+				if (trackHasChannels(rt, t, currentSample))
+				{
+					return;
+				}
+
+				t.finishWait = false;
+			}
+
 			while (t.active)
 			{
 				if (++t.execs > kTrackExecBudget)
 				{
-					closeTie(rt, t, currentSample);
+					releaseTrackNotes(rt, t, currentSample);
 					t.active = false;
 					return;
 				}
 
 				if (t.cursor == rt.commands.end())
 				{
-					closeTie(rt, t, currentSample);
+					releaseTrackNotes(rt, t, currentSample);
 					t.active = false;   // ran off the end of the bank
 					return;
 				}
@@ -691,6 +896,10 @@ namespace play
 					{
 						len = 0;
 					}
+
+					// Parse (0x2E3D34): length <= 0 becomes -1, a note the length
+					// counter never releases (Session 8 Q2).
+					const bool lengthZero = (len == 0);
 
 					int rawVel = cmd.Args.empty() ? 0 : cmd.Args[0];
 
@@ -751,6 +960,19 @@ namespace play
 							ev.track = track;
 							ev.mono = t.mono;
 							ev.bankIndex = t.bankIndex;   // C10: resolve against the current bank
+
+							// A length-0 note sounds until released (track end, 0xC8,
+							// 0xB2 on, re-open), its one-shot wave runs out, or the pool
+							// stops it. Until then its gate reaches the render cap. A tie
+							// region's opening note keeps the tie's own gate handling.
+							if (lengthZero && !t.tieOn)
+							{
+								ev.lengthZero = true;
+								ev.gateSamples = (capEnd > currentSample) ? static_cast<uint32_t>(capEnd - currentSample) : 0;
+								t.openNotes.push_back(rt.events.size());
+							}
+
+							t.channels.push_back(rt.events.size());
 
 							if (rt.captureOrigin)
 							{
@@ -838,6 +1060,14 @@ namespace play
 						{
 							return;
 						}
+
+						// Length 0 under note-wait sets noteFinishWait (0x2E3D78) whether
+						// or not a note sounded (a muted track skips only the NoteOn). The
+						// parse loop stops for this tick (0x1919C4: it runs only while
+						// wait == 0 and the flag is clear); from the next tick the track
+						// waits for its channels (the check at the top of this function).
+						t.finishWait = true;
+						return;
 					}
 
 					continue;
@@ -891,7 +1121,7 @@ namespace play
 				{
 					if (cmd.Args.size() >= 2 && cmd.Args[0] >= 0 && cmd.Args[0] < 16)
 					{
-						openTrack(rt, cmd.Args[0], static_cast<uint32_t>(cmd.Args[1]));
+						openTrack(rt, cmd.Args[0], static_cast<uint32_t>(cmd.Args[1]), currentSample);
 					}
 
 					++t.cursor;
@@ -948,7 +1178,7 @@ namespace play
 							rt.stats->loopDetected = true;
 						}
 
-						closeTie(rt, t, currentSample);
+						releaseTrackNotes(rt, t, currentSample);
 						t.active = false;
 						return;
 					}
@@ -998,7 +1228,7 @@ namespace play
 						}
 					}
 
-					closeTie(rt, t, currentSample);
+					releaseTrackNotes(rt, t, currentSample);
 					t.active = false;   // stray Return: end track (as Cseq::Export does)
 					return;
 				}
@@ -1006,7 +1236,7 @@ namespace play
 				// Fin.
 				if (c == 0xFF)
 				{
-					closeTie(rt, t, currentSample);
+					releaseTrackNotes(rt, t, currentSample);
 					t.active = false;
 					return;
 				}
@@ -1124,6 +1354,16 @@ namespace play
 					if (!drop)
 					{
 						t.mono = (val != 0);
+
+						// Mono ON runs ReleaseAllChannel + FreeAllChannel (Session 8 Q2,
+						// 0x2E372C/0x2E3738): an open length-0 note is released and every
+						// channel leaves the track's list. (Already-sounding timed notes
+						// keep their gates here, as before.)
+						if (t.mono)
+						{
+							releaseOpenNotes(rt, t, currentSample);
+							t.channels.clear();
+						}
 					}
 
 					++t.cursor;
@@ -1140,7 +1380,10 @@ namespace play
 
 					if (!drop)
 					{
-						closeTie(rt, t, currentSample);
+						// Both edges also run ReleaseAllChannel + FreeAllChannel (Session
+						// 8 Q2): open length-0 notes release, channels leave the list.
+						releaseTrackNotes(rt, t, currentSample);
+						t.channels.clear();
 						t.tieOn = (v != 0);
 					}
 
@@ -1560,6 +1803,14 @@ namespace play
 
 		const uint32_t maxSamples = maxSeconds * kNativeRate;
 
+		// A hard cap bounds each voice's envelope release tail (a release byte 0 is a
+		// ~19-minute tail) so the bus cannot grow unbounded past the render window.
+		// The VM needs it too: the note-wait channel check computes voice ends.
+		const uint32_t renderCap = maxSamples + 2u * kNativeRate;
+
+		rt.arch = &arch;
+		rt.renderCap = renderCap;
+
 		// Phase A: run the concurrent tick VM to produce note events.
 		uint64_t frame = 0;
 		double tickAccum = 0.0;
@@ -1594,11 +1845,7 @@ namespace play
 
 		// Phase B: resolve each note to a voice, run the 24-voice priority pool over
 		// the note-ons in time order (they are pushed in non-decreasing startSample),
-		// then render the surviving voices. A hard cap bounds each voice's envelope
-		// release tail (a release byte 0 is a ~19-minute tail) so the bus cannot grow
-		// unbounded past the render window.
-		const uint32_t renderCap = maxSamples + 2u * kNativeRate;
-
+		// then render the surviving voices, each bounded by renderCap.
 		vector<PoolVoice> voices;
 		voices.reserve(rt.events.size());
 
@@ -1609,36 +1856,21 @@ namespace play
 			// Diagnostics only (--trace): the zone facts and the drop reason, filled through
 			// optional out-parameters; null in a normal render, which never reads them.
 			VoiceTrace zoneTrace;
-			DropReason bankReason = DropReason::None;
 
 			// C10: resolve against the track's CURRENT bank (a 0xB6 switch may have
-			// re-pointed it), built + cached on demand.
-			Cbnk* bank = getBank(arch, ev.bankIndex, trace ? &bankReason : nullptr);
-
-			if (!bank || !resolveVoice(*bank, ev.program, ev.key, ev.velocity, v, trace ? &zoneTrace : nullptr))
+			// re-pointed it), built + cached on demand; then the track's ADSHR overrides
+			// (captured at note-on) on top of the note's own envelope bytes.
+			if (!resolveEventVoice(arch, ev, v, trace ? &zoneTrace : nullptr))
 			{
 				++stats.notesDropped;
 
 				if (trace)
 				{
-					if (!bank)
-					{
-						zoneTrace.reason = bankReason;
-					}
-
 					trace->notes.push_back(makeTraceRow(ev, zoneTrace, nullptr));
 				}
 
 				continue;
 			}
-
-			// Apply the track's ADSHR overrides (captured at note-on) on top of the
-			// note's own envelope bytes. Order: attack, hold, decay, sustain, release.
-			if (ev.envOverride[0] >= 0) v.envAttack = static_cast<uint8_t>(ev.envOverride[0]);
-			if (ev.envOverride[1] >= 0) v.envHold = static_cast<uint8_t>(ev.envOverride[1]);
-			if (ev.envOverride[2] >= 0) v.envDecay = static_cast<uint8_t>(ev.envOverride[2]);
-			if (ev.envOverride[3] >= 0) v.envSustain = static_cast<uint8_t>(ev.envOverride[3]);
-			if (ev.envOverride[4] >= 0) v.envRelease = static_cast<uint8_t>(ev.envOverride[4]);
 
 			// A trace stops here: the note resolved to a voice. It leaves `voices` empty, so
 			// the pool and the mixer below run over nothing and `bus` stays silent.
@@ -1666,9 +1898,9 @@ namespace play
 			// loop). The VoiceSpec keeps only the note's static base (velocity x zone
 			// volume, note pan, key/root/tune step).
 
-			// C10 damper: defer the note-off while the pedal is held.
-			uint32_t gate = damperGate(rt.tracks[ev.track].timeline.damper,
-				ev.startSample, ev.gateSamples, renderCap);
+			// C10 damper: defer the note-off while the pedal is held (not for a
+			// length-0 note, which has no timed note-off; see effectiveGate).
+			uint32_t gate = effectiveGate(rt, ev, ev.gateSamples);
 
 			PoolVoice p;
 			p.v = v;

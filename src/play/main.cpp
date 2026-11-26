@@ -37,9 +37,11 @@
 //            bend, sweep and portamento, printed beside them, ride on top); the
 //            track values are the timeline's value at the note's start.
 //            gate_s is the gate as the sequence wrote it: a damper (0xDF) held
-//            past the note-off makes the voice sound longer in --render, and a
-//            written length of 0 prints as 0 (hardware plays such a note's wave
-//            to its end; see docs/ROADMAP.md, known bugs).
+//            past the note-off makes the voice sound longer in --render. A
+//            written length of 0 has no timed note-off on hardware, so its gate_s
+//            runs to whatever releases it (its track's end, 0xC8, 0xB2 on, the
+//            track being re-opened) or to the render cap; a one-shot wave still
+//            stops at its own end, which gate_s does not show.
 //   --wave   keeps only the zones / notes whose zone resolves to that wave-archive
 //            file id and wave index.
 
