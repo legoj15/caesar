@@ -315,6 +315,38 @@ bool Csar::Parse()
 
 	uint32_t cwarCount = Ctx.ReadFixLen(pos, 4);
 
+	// An INFO record names its file by index into the file table and its symbol
+	// by index into the string table. Both words come straight from the archive
+	// and both are used as vector subscripts (here, and for the file id again in
+	// Export), so both are checked before use. Unchecked, an out-of-range value
+	// was an access violation with no message, or, for a small overshoot, a read
+	// of whatever sat past the table and a run that "succeeded".
+	auto fileIdInRange = [&](uint8_t* at, uint32_t id) -> bool
+	{
+		if (id < Files.size())
+		{
+			return true;
+		}
+
+		Ctx.Error(at, "A file index below the file count", id);
+
+		return false;
+	};
+
+	auto symbolAt = [&](uint8_t* at, uint32_t index, string& symbol) -> bool
+	{
+		if (index >= Strgs.size())
+		{
+			Ctx.Error(at, "A string index below the string count", index);
+
+			return false;
+		}
+
+		symbol = Strgs[index].String;
+
+		return true;
+	};
+
 	vector<uint32_t> cwarOffsets;
 
 	for (uint32_t i = 0; i < cwarCount; ++i)
@@ -332,12 +364,26 @@ bool Csar::Parse()
 		pos = Data + cwar.Offset;
 
 		cwar.Id = Ctx.ReadFixLen(pos, 4);
+
+		if (!fileIdInRange(pos - 4, cwar.Id)) { return false; }
+
 		cwar.Word04 = Ctx.ReadFixLen(pos, 4);
 
 		uint32_t hasFileName = Ctx.ReadFixLen(pos, 4);
 		cwar.HasFileName = hasFileName != 0;
 
-		cwar.FileName = TypedName(hasFileName && (strgOffset != 0xFFFFFFFF) ? Strgs[Ctx.ReadFixLen(pos, 4)].String : to_string(cwar.Id), "WARC");
+		// The symbol word is read only when the record says it has a name and the
+		// archive has a string table, exactly as before.
+		string cwarSymbol = to_string(cwar.Id);
+
+		if (hasFileName && (strgOffset != 0xFFFFFFFF))
+		{
+			uint32_t symbolIndex = Ctx.ReadFixLen(pos, 4);
+
+			if (!symbolAt(pos - 4, symbolIndex, cwarSymbol)) { return false; }
+		}
+
+		cwar.FileName = TypedName(cwarSymbol, "WARC");
 
 		NamesById[cwar.Id] = cwar.FileName;
 
@@ -365,11 +411,23 @@ bool Csar::Parse()
 		pos = Data + cbnk.Offset;
 
 		cbnk.Id = Ctx.ReadFixLen(pos, 4);
+
+		if (!fileIdInRange(pos - 4, cbnk.Id)) { return false; }
+
 		cbnk.Word04 = Ctx.ReadFixLen(pos, 4);
 		cbnk.Word08 = Ctx.ReadFixLen(pos, 4);
 		cbnk.Word0C = Ctx.ReadFixLen(pos, 4);
 
-		cbnk.FileName = TypedName(strgOffset != 0xFFFFFFFF ? Strgs[Ctx.ReadFixLen(pos, 4)].String : to_string(cbnk.Id), "BANK");
+		string cbnkSymbol = to_string(cbnk.Id);
+
+		if (strgOffset != 0xFFFFFFFF)
+		{
+			uint32_t symbolIndex = Ctx.ReadFixLen(pos, 4);
+
+			if (!symbolAt(pos - 4, symbolIndex, cbnkSymbol)) { return false; }
+		}
+
+		cbnk.FileName = TypedName(cbnkSymbol, "BANK");
 
 		NamesById[cbnk.Id] = cbnk.FileName;
 
@@ -412,7 +470,11 @@ bool Csar::Parse()
 		// every archive seen) and every sequence bound to bank position 1.
 		uint32_t symbolIndex = Ctx.ReadFixLen(pos, 4);
 
-		cseq.FileName = TypedName(strgOffset != 0xFFFFFFFF ? Strgs[symbolIndex].String : to_string(cseq.Id), "SEQ");
+		string cseqSymbol = to_string(cseq.Id);
+
+		if (strgOffset != 0xFFFFFFFF && !symbolAt(pos - 4, symbolIndex, cseqSymbol)) { return false; }
+
+		cseq.FileName = TypedName(cseqSymbol, "SEQ");
 
 		NamesById[cseq.Id] = cseq.FileName;
 
@@ -433,6 +495,11 @@ bool Csar::Parse()
 
 			case 0x2203:
 			{
+				// Only a sequence record's id is used as a file index (here and
+				// in Export), so only it is checked: a stream or wave-sound
+				// record is skipped whatever its id says.
+				if (!fileIdInRange(Data + cseq.Offset, cseq.Id)) { return false; }
+
 				if (Files[cseq.Id].Internal)
 				{
 					cseq.Convertible = true;
@@ -542,9 +609,20 @@ bool Csar::Parse()
 
 		cgrp.Valid = true;
 
+		if (!fileIdInRange(pos - 4, cgrp.Id)) { return false; }
+
 		if (!Ctx.Assert(pos, 0x1, Ctx.ReadFixLen(pos, 4))) { return false; }
 
-		cgrp.FileName = TypedName(strgOffset != 0xFFFFFFFF ? Strgs[Ctx.ReadFixLen(pos, 4)].String : to_string(cgrp.Id), "GROUP");
+		string cgrpSymbol = to_string(cgrp.Id);
+
+		if (strgOffset != 0xFFFFFFFF)
+		{
+			uint32_t symbolIndex = Ctx.ReadFixLen(pos, 4);
+
+			if (!symbolAt(pos - 4, symbolIndex, cgrpSymbol)) { return false; }
+		}
+
+		cgrp.FileName = TypedName(cgrpSymbol, "GROUP");
 
 		CgrpRecords.push_back(cgrp);
 	}

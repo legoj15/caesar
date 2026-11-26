@@ -506,6 +506,15 @@ House rules:
 
 ### Fixed
 
+- **A damaged archive whose records point past the file or string table no
+  longer crashes caesar.** A wave-archive, bank, sequence or group record's
+  file id and symbol index were used as table subscripts unchecked: a large
+  value was an access violation with no message, and a small overshoot read
+  whatever sat past the table and could let the run "succeed". Both are now
+  checked while parsing and reported as an ordinary parse error (exit 1), and
+  `tools/diag-smoke` has a fixture for each. Output-identical on valid
+  archives.
+
 - **`caesar-play` — only the tracks a sound allocates can be opened, and a track
   opening itself does nothing.** The engine creates a track object only for each
   bit set in the sound's track allocation mask, which an archive-started sound

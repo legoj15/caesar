@@ -129,6 +129,8 @@ def build_archive(bank=False, file_with_embedded=False):
     for table_id in INFO_TABLE_IDS:
         if table_id == INFO_FILE_ID:
             layout["file_record"] = info_off + 8 + cursor + 12
+        if table_id == INFO_CBNK_ID:
+            layout["bank_record"] = info_off + 8 + cursor + 12
         refs += u32(table_id) + u32(cursor)
         body += tables[table_id]
         cursor += len(tables[table_id])
@@ -276,6 +278,27 @@ def build_unknown_file_record_type():
     return data
 
 
+def build_bank_file_id_out_of_range():
+    # Csar::Parse, the bank-record loop: the record's file id (its first word)
+    # is past the one-entry file table, so the file-index check fires
+    # (ParseContext::Error, "A file index below the file count"). Until that
+    # check existed the id was an unchecked vector subscript: an access
+    # violation, found while this harness was being written.
+    data, layout = build_archive(bank=True, file_with_embedded=True)
+    put32(data, layout["bank_record"], 999)
+    return data
+
+
+def build_bank_symbol_index_out_of_range():
+    # Csar::Parse, the bank-record loop: the record's symbol index (its fifth
+    # word, read because the archive has a string table) is past the one-entry
+    # string table, so the string-index check fires (ParseContext::Error,
+    # "A string index below the string count"). Same history as above.
+    data, layout = build_archive(bank=True, file_with_embedded=True)
+    put32(data, layout["bank_record"] + 16, 999)
+    return data
+
+
 def build_empty_file():
     # The Csar constructor: ParseContext::RequireOpen rejects a zero-length file
     # (the other half is the missing-file case below).
@@ -326,6 +349,10 @@ CASES = [
          build_unknown_info_chunk_id, 1, r"EXPECTED\s+A valid chunk type", None),
     Case("unknown-file-record-type", "file record type no case handles",
          build_unknown_file_record_type, 1, r"EXPECTED\s+A valid file type", None),
+    Case("bank-file-id-out-of-range", "bank record names a file past the file table",
+         build_bank_file_id_out_of_range, 1, r"EXPECTED\s+A file index", None),
+    Case("bank-symbol-index-out-of-range", "bank record names a string past the string table",
+         build_bank_symbol_index_out_of_range, 1, r"EXPECTED\s+A string index", None),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
