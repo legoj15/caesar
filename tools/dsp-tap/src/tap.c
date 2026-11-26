@@ -34,8 +34,10 @@
  * second bank). The counter is a PLAIN u16, written directly (not u32_dsp). */
 static inline uint16_t read_counter(int region1) {
     uint32_t w = region1 ? dsp_region1_word(DSP_WORD_FRAME_COUNTER) : DSP_WORD_FRAME_COUNTER;
-    volatile uint8_t* p = dsp_word_ptr(w);
-    return (uint16_t)(p[0] | ((uint16_t)p[1] << 8));
+    /* One 16-bit load: two byte loads could straddle a bump across a 256
+     * boundary and read a counter that never existed. */
+    volatile uint16_t* p = (volatile uint16_t*)(void*)dsp_word_ptr(w);
+    return *p;
 }
 
 /* Signed-wrap "is a strictly newer than b" for a 16-bit frame counter. */
@@ -46,23 +48,51 @@ static inline int counter_newer(uint16_t a, uint16_t b) {
 /* memcpy from a fixed DSP data word address (byte-exact, endianness preserved). */
 static void copy_region(uint8_t* dst, uint32_t region0_word, int region1, uint32_t nbytes) {
     uint32_t w = region1 ? dsp_region1_word(region0_word) : region0_word;
-    volatile uint8_t* src = dsp_word_ptr(w);
-    /* Plain byte copy; the payload is opaque to the tap. */
-    for (uint32_t i = 0; i < nbytes; ++i) dst[i] = src[i];
+    /* The region is word-addressed and every section is an even number of
+     * bytes at an even offset, so copy 16 bits at a time: half the accesses of
+     * a byte loop, on a thread that runs above the game. Little-endian on both
+     * sides, so the bytes land exactly as they are in the shared memory. */
+    volatile uint16_t* src = (volatile uint16_t*)(void*)dsp_word_ptr(w);
+    for (uint32_t i = 0; i < nbytes / 2u; ++i) {
+        uint16_t v = src[i];
+        dst[2u * i]      = (uint8_t)(v & 0xFFu);
+        dst[2u * i + 1u] = (uint8_t)(v >> 8);
+    }
 }
 
-int tap_probe(void) {
-    uint16_t c0 = read_counter(0), c1 = read_counter(1);
-    uint16_t start_hi = counter_newer(c0, c1) ? c0 : c1;
-    /* Watch ~30 ms (about 6 audio frames). If neither counter moves, this is not
-     * the live audio region or the title is not producing audio. */
-    for (int i = 0; i < 30; ++i) {
-        svcSleepThread(1 * 1000 * 1000LL); /* 1 ms */
-        uint16_t n0 = read_counter(0), n1 = read_counter(1);
-        uint16_t hi = counter_newer(n0, n1) ? n0 : n1;
-        if (hi != start_hi) return 1;
+void tap_probe_read(TapProbeInfo* info) {
+    info->first_c0 = read_counter(0);
+    info->first_c1 = read_counter(1);
+    info->last_c0  = info->first_c0;
+    info->last_c1  = info->first_c1;
+    info->waited_ms = 0;
+}
+
+int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms) {
+    /* The plugin starts at process entry, before the game has loaded the DSP
+     * firmware — the counters legitimately stand still for seconds. Wait for
+     * the NEWER counter to move from its first value instead of the old 30 ms
+     * give-up, up to timeout_ms (default 180 s), polling every 5 ms. */
+    uint16_t start_hi = counter_newer(info->first_c0, info->first_c1)
+                            ? info->first_c0 : info->first_c1;
+    const uint64_t t0 = svcGetSystemTick();
+    uint32_t waited = 0;
+    for (;;) {
+        svcSleepThread(5 * 1000 * 1000LL); /* 5 ms */
+        /* Measured, not counted: a sleep can overrun. 268111856 ticks/s. */
+        waited = (uint32_t)((svcGetSystemTick() - t0) / 268112ull);
+        info->last_c0 = read_counter(0);
+        info->last_c1 = read_counter(1);
+        uint16_t hi = counter_newer(info->last_c0, info->last_c1)
+                          ? info->last_c0 : info->last_c1;
+        if (hi != start_hi) { info->waited_ms = waited; return 1; }
+        if (waited >= timeout_ms) { info->waited_ms = waited; return 0; }
     }
-    return 0;
+}
+
+uint16_t tap_current_counter(void) {
+    uint16_t c0 = read_counter(0), c1 = read_counter(1);
+    return counter_newer(c1, c0) ? c1 : c0;
 }
 
 int tap_snapshot(uint8_t* out, uint16_t section_flags,
@@ -73,7 +103,12 @@ int tap_snapshot(uint8_t* out, uint16_t section_flags,
     int other = cur ^ 1;                            /* DSP-output bank */
     uint16_t cur_counter = cur ? c1 : c0;
 
-    if (!counter_newer(cur_counter, last_counter)) {
+    /* Any CHANGE is a new frame. Not "newer than": the game restarts its
+     * counter when it re-initialises sound, and when the old value is in the
+     * lower half of the range (2991 -> 0 on the console) a signed compare sees
+     * the new one as "older" and would record nothing until the new counter
+     * climbed back past the old. */
+    if (cur_counter == last_counter) {
         return 0; /* nothing new since the caller last recorded */
     }
 
@@ -81,9 +116,17 @@ int tap_snapshot(uint8_t* out, uint16_t section_flags,
     uint8_t* body = out + sizeof(DspTapFrameRecord);
     uint8_t status = 0;
 
+    /* What the bytes in `out` actually are: the bank and counter of the copy
+     * just made, which is what the header must name even when the retries run
+     * out (the re-pick after the last copy describes a bank never read). */
+    int copied_bank = cur;
+    uint16_t copied_counter = cur_counter;
+
     int attempt;
     for (attempt = 0; attempt < 4; ++attempt) {
         uint32_t off = 0;
+        copied_bank = cur;
+        copied_counter = cur_counter;
 
         if (section_flags & DSPTAP_SECT_SOURCE_CONFIG) {
             copy_region(body + off, DSP_WORD_SOURCE_CONFIG, cur, DSPTAP_SOURCE_CONFIG_BYTES);
@@ -118,10 +161,10 @@ int tap_snapshot(uint8_t* out, uint16_t section_flags,
     if (attempt == 4) status |= DSPTAP_REC_TORN;
 
     hdr->frame_index = frame_index;
-    hdr->dsp_frame_counter = cur_counter;
-    hdr->region_parity = (uint8_t)cur;
+    hdr->dsp_frame_counter = copied_counter;
+    hdr->region_parity = (uint8_t)copied_bank;
     hdr->status = status;
     hdr->tick = svcGetSystemTick();
 
-    return (status & DSPTAP_REC_TORN) ? -1 : (int)cur_counter;
+    return (status & DSPTAP_REC_TORN) ? -1 : 1;
 }

@@ -6,6 +6,12 @@
  * must call svcExitThread, never return). libctru's allocating helpers are
  * deliberately not used.
  *
+ * FS discipline: while a capture runs, the WRITER thread is the only thread
+ * touching the fs:USER session (record writes, periodic flushes, the arm-file
+ * watch). The sampler must make no FS or other blocking IPC call while
+ * sampling — a blocked sampler loses frames — so disarm is published as a
+ * volatile flag it can poll for free.
+ *
  * caesar (GPLv3).
  */
 #include "ring.h"
@@ -14,7 +20,7 @@
 #include <stdint.h>
 #include <string.h>
 
-#include <3ds.h> /* LightEvent, svc*, FS_Archive, FSFILE_* */
+#include <3ds.h> /* svc*, FS_Archive, FSFILE_* */
 
 /* The static pool. 4 MiB of .bss is free at load time: the loader zero-fills
  * the whole memblock (file_loader.c clears it once after allocation) and
@@ -24,6 +30,27 @@ static DspTapRing           g_ring;
 static uint8_t              g_ring_buf[DSPTAP_RING_CAPACITY_BYTES] __attribute__((aligned(32)));
 #define RING_STACK_BYTES    (32u * 1024u)
 static uint8_t              g_writer_stack[RING_STACK_BYTES] __attribute__((aligned(8)));
+
+/* ARM11 tick rate (libctru os.h SYSCLOCK_ARM11). svcGetSystemTick() runs at
+ * exactly this; all writer timing below derives from it. */
+#define TICKS_PER_SEC       268111856ull
+
+/* Writer batching (issue #25): one flushed SD write per 2 ms drain was ~200
+ * flushes/s. Now a write goes out only when >=64 KiB is readable, or when data
+ * has been aging for 100 ms, and the card is flushed about once a second. */
+#define WRITER_BATCH_BYTES  (64u * 1024u)
+#define WRITER_MAX_CHUNK    (256u * 1024u)
+#define WRITER_COALESCE_MS  100u
+#define WRITER_FLUSH_SEC    1u
+/* Arm-file watch cadence (also runs on the writer thread; see FS discipline). */
+#define ARM_POLL_MS         250u
+/* Sleep when there is nothing to do yet — keeps the tick-driven rules
+ * above responsive without spinning. */
+#define WRITER_WAKE_NS      (2ll * 1000ll * 1000ll)
+
+static inline uint64_t ms_to_ticks(uint64_t ms) {
+    return ms * TICKS_PER_SEC / 1000u;
+}
 
 struct DspTapRing {
     uint8_t*  buf;
@@ -37,16 +64,19 @@ struct DspTapRing {
     volatile uint32_t tail;
 
     volatile uint64_t drops;      /* bytes the producer could not enqueue */
+    volatile uint32_t peak_used;  /* largest fill (bytes) seen at push time */
     volatile int      stop;       /* writer exits after draining when set */
+    volatile int      disarm;     /* writer saw the arm file disappear */
 
     Handle     writer;            /* raw kernel thread (not libctru Thread) */
-    LightEvent data_evt;          /* producer signals the writer that data is ready */
 
     /* SD file handle (libctru FS). */
-    FS_Archive archive;
+    FS_Archive archive;           /* owned by main.c for the whole run */
     Handle     file;
     uint64_t   file_off;          /* next write offset in the file */
-    int        io_error;
+    volatile int io_error;        /* set by the writer, read by the sampler */
+
+    const char* arm_watch;        /* NULL => autostart capture: never disarm */
 };
 
 /* DMB — make prior stores visible before publishing an index. On ARMv6K a
@@ -62,9 +92,24 @@ static size_t ring_readable(DspTapRing* r) {
     return (size_t)(h - r->tail);
 }
 
-static int ring_file_write(DspTapRing* r, const void* p, size_t n) {
+/* Exists? A plain open-for-read probe; the caller closes on success. VERIFY on
+ * console: FSUSER_OpenFile on a missing path must return an error promptly. */
+static int path_exists(FS_Archive archive, const char* path) {
+    Handle fh;
+    if (R_FAILED(FSUSER_OpenFile(&fh, archive, fsMakePath(PATH_ASCII, path),
+                                 FS_OPEN_READ, 0)))
+        return 0;
+    FSFILE_Close(fh);
+    return 1;
+}
+
+static int ring_file_write(DspTapRing* r, const void* p, size_t n, u32 fs_flags) {
+    /* After a failed write nothing more is written: the next chunk would land
+     * at the failed offset and shift every later record. The ring is still
+     * drained by the callers so the producer never wedges. */
+    if (r->io_error) return 0;
     u32 written = 0;
-    Result rc = FSFILE_Write(r->file, &written, r->file_off, p, (u32)n, FS_WRITE_FLUSH);
+    Result rc = FSFILE_Write(r->file, &written, r->file_off, p, (u32)n, fs_flags);
     if (R_FAILED(rc) || written != n) {
         r->io_error = 1;
         return 0;
@@ -74,30 +119,63 @@ static int ring_file_write(DspTapRing* r, const void* p, size_t n) {
 }
 
 static void writer_main(DspTapRing* r) {
-    /* Drain in large chunks so SD writes are efficient (avoid per-record I/O). */
+    uint64_t last_write = svcGetSystemTick();
+    uint64_t last_flush = last_write;
+    uint64_t last_arm   = last_write;
+    int      arm_misses = 0; /* consecutive polls that could not open the arm file */
+
     for (;;) {
+        if (r->stop) break;
+
+        uint64_t now = svcGetSystemTick();
         size_t avail = ring_readable(r);
-        if (avail == 0) {
-            if (r->stop) break;
-            /* Wait for the producer, but wake periodically so we flush steadily. */
-            LightEvent_WaitTimeout(&r->data_evt, 2 * 1000 * 1000LL); /* 2 ms */
-            continue;
-        }
-        uint32_t t = r->tail;
-        size_t idx = (size_t)(t & r->mask);
-        size_t contiguous = r->cap - idx;
-        size_t chunk = avail < contiguous ? avail : contiguous;
-        if (ring_file_write(r, r->buf + idx, chunk)) {
+
+        /* Batch: write on a full 64 KiB burst, or on any data older than the
+         * 100 ms coalesce window. Chunk stays capped at 256 KiB and at the
+         * contiguous run to the buffer end, and is written WITHOUT
+         * FS_WRITE_FLUSH — the ~1/s FSFILE_Flush below replaces the old
+         * per-chunk flush (~200 flushes/s at the 2 ms cadence). */
+        if (avail >= WRITER_BATCH_BYTES ||
+            (avail != 0 && now - last_write >= ms_to_ticks(WRITER_COALESCE_MS))) {
+            uint32_t t = r->tail;
+            size_t idx = (size_t)(t & r->mask);
+            size_t contiguous = r->cap - idx;
+            size_t chunk = avail;
+            if (chunk > contiguous) chunk = contiguous;
+            if (chunk > WRITER_MAX_CHUNK) chunk = WRITER_MAX_CHUNK;
+            ring_file_write(r, r->buf + idx, chunk, 0);
             dsptap_dmb();
-            r->tail = t + (uint32_t)chunk;
+            r->tail = t + (uint32_t)chunk; /* on I/O error keep draining (see below) */
+            now = svcGetSystemTick(); /* the write blocked: time the windows from its end */
+            last_write = now;
+            if (now - last_flush >= WRITER_FLUSH_SEC * TICKS_PER_SEC) {
+                if (R_FAILED(FSFILE_Flush(r->file))) r->io_error = 1;
+                last_flush = svcGetSystemTick();
+            }
         } else {
-            /* On I/O error, keep draining the ring so the producer never wedges,
-             * but stop writing. The run summary reports io_error. */
-            dsptap_dmb();
-            r->tail = t + (uint32_t)chunk;
+            /* Nothing worth a write yet — wait for the producer, waking
+             * periodically so the tick-driven rules above stay live. */
+            svcSleepThread(WRITER_WAKE_NS);
+        }
+
+        /* Arm-file watchdog. The sampler may make NO FS call while capturing,
+         * so this thread — already the FS owner during a capture — is the only
+         * place the arm file can be watched; disappearance publishes r->disarm
+         * for the sampler's per-frame poll. */
+        if (r->arm_watch && now - last_arm >= ms_to_ticks(ARM_POLL_MS)) {
+            last_arm = now;
+            /* Two misses in a row (half a second) before calling it gone: an
+             * open can fail for a transient reason, and a false disarm ends
+             * the capture and parks the plugin in wait-release. */
+            if (path_exists(r->archive, r->arm_watch)) arm_misses = 0;
+            else if (++arm_misses >= 2) r->disarm = 1;
         }
     }
-    /* Final flush of anything left. */
+
+    /* Stop requested: drain everything left (the final FSFILE_Flush happens in
+     * ring_close, just before FSFILE_Close). On I/O error, keep draining the
+     * ring so the producer never wedges, but stop writing; the run summary
+     * reports io_error. */
     for (;;) {
         size_t avail = ring_readable(r);
         if (avail == 0) break;
@@ -105,7 +183,8 @@ static void writer_main(DspTapRing* r) {
         size_t idx = (size_t)(t & r->mask);
         size_t contiguous = r->cap - idx;
         size_t chunk = avail < contiguous ? avail : contiguous;
-        ring_file_write(r, r->buf + idx, chunk);
+        if (chunk > WRITER_MAX_CHUNK) chunk = WRITER_MAX_CHUNK;
+        ring_file_write(r, r->buf + idx, chunk, 0);
         dsptap_dmb();
         r->tail = t + (uint32_t)chunk;
     }
@@ -119,10 +198,15 @@ static void writer_thread_entry(void* arg) {
     svcExitThread();
 }
 
-DspTapRing* ring_open(const char* out_path,
+DspTapRing* ring_open(FS_Archive archive,
+                      const char* out_path, const char* arm_watch_path,
                       const void* file_header, size_t file_header_bytes,
-                      size_t capacity_bytes) {
+                      size_t capacity_bytes, int32_t writer_priority) {
     DspTapRing* r = &g_ring;
+    /* Fresh control state every capture: indices, drops, peak, flags.
+     * Safe because ring_close joined the previous writer before returning, so
+     * nothing references the old state (and the writer's static stack is dead
+     * and reusable). */
     memset(r, 0, sizeof(*r));
 
     if (capacity_bytes > DSPTAP_RING_CAPACITY_BYTES) capacity_bytes = DSPTAP_RING_CAPACITY_BYTES;
@@ -132,42 +216,41 @@ DspTapRing* ring_open(const char* out_path,
     r->cap  = cap;
     r->mask = cap - 1;
     r->buf  = g_ring_buf;
+    r->archive  = archive;      /* main.c owns its lifetime (whole run) */
+    r->arm_watch = arm_watch_path; /* NULL => autostart: stop on cap only */
 
-    /* Open sdmc:/ archive and (re)create the dump file. main.c has called
-     * srvInit()+fsInit() first, so this is our OWN fs:USER session — we never
-     * touch the game's handles. */
-    if (R_FAILED(FSUSER_OpenArchive(&r->archive, ARCHIVE_SDMC, fsMakePath(PATH_EMPTY, "")))) {
-        return NULL;
-    }
+    /* (Re)create the dump file — one file per capture. This runs on the sampler
+     * thread BEFORE the writer is spawned, so the FS session is still used by
+     * one thread at a time. */
     FS_Path path = fsMakePath(PATH_ASCII, out_path);
     FSUSER_DeleteFile(r->archive, path); /* truncate any prior dump; ignore "missing" */
     /* FS_OPEN_CREATE makes the file if absent; the delete above guarantees a fresh
      * zero-length file. The parent dir /luma/plugins/<TitleID>/ exists (the loader
      * created it to find the .3gx), so no directory creation needed. */
     if (R_FAILED(FSUSER_OpenFile(&r->file, r->archive, path, FS_OPEN_WRITE | FS_OPEN_CREATE, 0))) {
-        FSUSER_CloseArchive(r->archive);
         return NULL;
     }
+    /* FS_OPEN_CREATE does not truncate, and the delete above may have failed
+     * (its result is ignored on purpose: "missing" is the normal case). Cut
+     * the file to zero so an older, longer dump cannot leave its tail behind.
+     * A failure here is not fatal; the header below still starts at 0. */
+    FSFILE_SetSize(r->file, 0);
     r->file_off = 0;
-    if (!ring_file_write(r, file_header, file_header_bytes)) {
+    if (!ring_file_write(r, file_header, file_header_bytes, FS_WRITE_FLUSH)) {
         FSFILE_Close(r->file);
-        FSUSER_CloseArchive(r->archive);
+        r->file = 0;
         return NULL;
     }
 
-    LightEvent_Init(&r->data_evt, RESET_ONESHOT);
-
-    /* Writer thread: one priority step BELOW the sampler (higher number), any
-     * core — SD blocking must never starve the poll loop. Application threads
-     * live in the 0x30–0x3F priority band, so prio+1 stays legal; the console
-     * bring-up confirms the kernel agrees. */
-    s32 prio = 0x30;
-    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    /* Writer thread at the priority the caller chose (see ring.h): below the
+     * game's threads, so a slow SD card costs the ring some fill and never the
+     * game any time. It is NOT derived from the calling thread any more: the
+     * sampler that calls this now runs above the game (main.c). */
     if (R_FAILED(svcCreateThread(&r->writer, writer_thread_entry, 0,
                                  (u32*)(g_writer_stack + sizeof(g_writer_stack)),
-                                 prio + 1, -1))) {
+                                 writer_priority, -1))) {
         FSFILE_Close(r->file);
-        FSUSER_CloseArchive(r->archive);
+        r->file = 0;
         return NULL;
     }
     return r;
@@ -182,6 +265,8 @@ int ring_push(DspTapRing* r, const void* bytes, size_t n) {
         r->drops += n; /* record dropped — never block the audio-critical thread */
         return 0;
     }
+    uint32_t fill = (uint32_t)(used + n);
+    if (fill > r->peak_used) r->peak_used = fill; /* producer-owned stat */
     size_t idx = (size_t)(h & r->mask);
     size_t contiguous = r->cap - idx;
     if (n <= contiguous) {
@@ -192,18 +277,25 @@ int ring_push(DspTapRing* r, const void* bytes, size_t n) {
     }
     dsptap_dmb();
     r->head = h + (uint32_t)n;
-    LightEvent_Signal(&r->data_evt);
     return 1;
 }
 
-uint64_t ring_drops(const DspTapRing* r) { return r->drops; }
+uint64_t ring_drops(const DspTapRing* r)      { return r->drops; }
+uint32_t ring_peak_used(const DspTapRing* r)  { return r->peak_used; }
+int      ring_disarm_seen(const DspTapRing* r){ return r->disarm; }
+int      ring_io_error(const DspTapRing* r)   { return r->io_error; }
 
 void ring_close(DspTapRing* r) {
     if (!r) return;
     r->stop = 1;
-    LightEvent_Signal(&r->data_evt);
     svcWaitSynchronization(r->writer, U64_MAX);
     svcCloseHandle(r->writer);
+    r->writer = 0;
+    /* One flush before close so everything the writer drained is on the card
+     * even if the process dies right after. */
+    if (R_FAILED(FSFILE_Flush(r->file))) r->io_error = 1;
     FSFILE_Close(r->file);
-    FSUSER_CloseArchive(r->archive);
+    r->file = 0;
+    /* The archive is deliberately NOT closed: main.c owns it for the whole
+     * run, so the next ring_open reuses it without stacking sessions. */
 }

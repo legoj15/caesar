@@ -26,6 +26,17 @@ House rules:
 
 ### Added
 
+- **`tools/dsp-tap` runs on the console, and has a reader.** The Luma 3GX tap
+  that copies the console's per-voice DSP configuration every audio frame was
+  brought up on a New 3DS. It now writes a breadcrumb log, waits for the game's
+  DSP, stays idle until an arm file appears and stops when it goes (or after a
+  cap), batches its SD writes, and runs its sampler above the game's threads.
+  An armed capture of the battery cartridge recorded 17,105 of 17,105 frames,
+  and an analog recording made with the tap running matches one without it to
+  0.003 dB. `tools/dsp-tap/dsptap_inspect.py` validates a dump and, with
+  `--events`, decodes what each voice was told (every slot is a delta: only the
+  fields its dirty word flags are real). Tooling only; output-identical.
+
 - **`tools/diag-smoke` — a corpus-free CI check of malformed-input diagnostics.**
   `diag_smoke.py` writes small synthetic `.bcsar` files from scratch (bad magic
   and byte-order mark, wrong declared length, a section offset outside the

@@ -14,17 +14,46 @@
 extern "C" {
 #endif
 
-/* One-time sanity probe: watch the frame counter for a short window and confirm
- * it advances (i.e. these region addresses really are the live audio regions and
- * the game is producing audio). Returns 1 if audio is live, 0 otherwise. */
-int tap_probe(void);
+/* How long tap_probe_wait polls before giving up. The plugin starts at process
+ * entry, BEFORE the game has loaded the DSP firmware, so the wait must cover
+ * game boot + firmware load + first frames (default 180 s, Makefile override:
+ * -DDSPTAP_PROBE_TIMEOUT_MS=...). */
+#ifndef DSPTAP_PROBE_TIMEOUT_MS
+#define DSPTAP_PROBE_TIMEOUT_MS 180000u
+#endif
+
+/* Probe telemetry, for the breadcrumb log (diag.c): the counters as FIRST read
+ * (logged before the wait starts, so a hang mid-wait is visible as such), the
+ * last values seen, and how long the wait ran. */
+typedef struct TapProbeInfo {
+    uint16_t first_c0, first_c1; /* bank counters at the first read */
+    uint16_t last_c0, last_c1;   /* bank counters at the end of the wait */
+    uint32_t waited_ms;          /* accumulated poll interval (5 ms steps) */
+} TapProbeInfo;
+
+/* First read of both banks' frame counters. Call, log "probe wait", then call
+ * tap_probe_wait — splitting the read out is what gets the pre-wait breadcrumb
+ * onto the card before a potentially minutes-long wait. */
+void tap_probe_read(TapProbeInfo* info);
+
+/* Poll every 5 ms until the NEWER bank counter differs from its first value
+ * (i.e. the DSP is alive and producing frames), for at most timeout_ms.
+ * Fills info->last_* and info->waited_ms. Returns 1 on advance, 0 on timeout.
+ * Never touches the game beyond the shared-memory reads. */
+int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms);
+
+/* The newer bank's frame counter right now. Used to baseline a capture so the
+ * first recorded frame is simply the next one the game produces. */
+uint16_t tap_current_counter(void);
 
 /* Copy one consistent frame snapshot into `out` (record header + the sections
  * selected by `section_flags`, laid out exactly per dsptap_format.h). `out` must
  * be at least dsptap_record_bytes(section_flags) bytes.
  *
  * Returns:
- *   >0  the frame counter value that was captured (a NEW frame; monotonic),
+ *    1  a NEW frame was captured (its counter is in the record header; the
+ *       counter itself is not returned, because 0 is a valid counter value
+ *       once per 16-bit wrap),
  *    0  no new frame since `last_counter` (caller should sleep and retry),
  *   -1  seqlock retries exhausted (record still written, DSPTAP_REC_TORN set).
  *

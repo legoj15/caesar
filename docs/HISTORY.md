@@ -5870,3 +5870,120 @@ Gate, 2026-11-26, on the final tree (this fix plus the CMake change), baseline
 a14ef4d: **full pass**. diag-goldens, play-goldens, console-tolerance and
 roundtrip-verify pass; ab-verify is byte-identical and console-identical over
 93 archives and 274,598 files.
+
+### #25 and #27: the DSP tap on the console
+
+The New 3DS was on stock Luma (its `boot.firm` had been swapped back on
+2026-09-19 while chasing a boot problem that turned out to be unrelated), so
+the remote file service, the menu readout and remote reboot were gone. With the
+owner's go-ahead the fork build was put back over FTPD: staged, hash-checked,
+then swapped in, with `boot.firm.stock` left beside it.
+
+Six runs, each on a new build:
+
+| run | build | how | records | missed | notes |
+|---|---|---|---|---|---|
+| 1 | first devkitARM build (2026-09-09) | captured from process entry until the game was closed | 65,237 | 3,988 + 1,111 dropped | plaza took about 4.5 min to load; one counter restart |
+| 2 | GLM patch + sampler at priority 0x18 | armed, Part B cartridge | 18,410 | 2 | first clean capture |
+| 3 | same | armed, battery v2 track A | 17,105 | 0 | the validation of record |
+| 4 | review round 1 | armed, with an analog recording alongside | 18,410 | 0 | perturbation pair (#27) |
+| 5 | review round 2 | armed BEFORE launch, across the plaza load | 18,410 | 5, plus 1 rebase | counter-restart fix checked |
+| 6 | review round 3 (final) | armed, battery v2 track B, 120 s cap | 23,821 | 0 | reader reports it clean |
+
+What run 1 taught, in the order it was read off the dump:
+
+- The loader ABI and the no-crt0 runtime were right the first time: the game
+  booted and a structurally valid file appeared. The probe passed at process
+  entry, because the DSP's frame counters are already running before the game's
+  sound system starts.
+- Capturing from boot is the wrong mode. The first SD write stalled about 10 s
+  behind the game's own loading, the 4 MiB ring overflowed twice, and with a
+  flush on every chunk the plaza took minutes to load.
+- The sampler ran at the main thread's priority. With nothing loading it lost
+  nothing in 165 s; while the scene loaded it lost one frame in four, each after
+  10 ms or more without a poll: on the app core a thread is not preempted by its
+  equals.
+- The game restarts its frame counter when it re-initialises sound (52824 to 4
+  across 212 ms). The first reader counted that as 12,715 lost frames.
+- Every voice slot is a delta. The raw bytes of a silent voice flipped between
+  two unrelated images every 5 ms, because the two banks alternate and the game
+  writes only the fields it flags in the slot's dirty word. Decoded through the
+  dirty word, a 90-second capture of one held voice is 27 events.
+
+What was built in response is in `tools/dsp-tap/DSP-TAP-DESIGN.md` (sections
+3(c) to 3(e) and 6): the breadcrumb log, the waiting probe, the arm file in
+`/luma/staging/` (the one folder the file service can both write and delete
+in), batching, the priority ladder, and `dsptap_inspect.py`.
+
+Run 3 is the stage-2 validation: battery v2 track A, 17,105 frames with no gap,
+compared event by event with `caesar-play --trace` of the same sequence. All 19
+onsets agree within 4 ms, every gate within a frame, the pass length is
+36.059 s against 36.06, the octave-up probes read rate 2.0, and the velocity
+ladder is (v/127)^2 to five decimals at all eight steps. The one disagreement
+is the pan direction and the fine shape of the pan law, which the same day's
+disassembly (handoff Session 8) had also contradicted: the console writes pan
+byte 0 to DSP lane 0, and bytes 32 and 96 give 0.86828/0.49608, the 257-entry
+sqrt table at index 63, not a continuous curve over pan/127. Fix tracked in
+#29.
+
+Run 4 is #27. One battery pass was recorded through the analog rig with the
+tap capturing and one with it idle. Every probe matches within 0.003 dB except
+the two quietest (0.03 and 0.11 dB), which sit a few dB above the -66.5 dBFS
+floor, and the 20 ms envelopes correlate at 0.999998. The rig caveat: its
+Windows input was delivering one channel duplicated to both that day, so the
+pair proves the tap does not disturb the audio but says nothing about left and
+right. The captured input carried lane 0 at the tap's levels to 0.03 dB.
+
+Run 5 checks a defect found only in review: the sampler's "is this counter
+newer" test was a signed 16-bit compare, so a restart from a counter in the
+lower half of the range would have recorded nothing until the new counter
+climbed back (up to 160 s). Armed before launch, starting from counter 0x0AD0:
+18,410 records, 5 missed, 1 rebase, ring peak 14% of the pool, and the plaza
+loaded at its normal speed.
+
+Run 6 is the final code on the console: battery v2 track B (the LFO and
+portamento probes) for 116 s, 23,821 records, none missed, none torn, no drops,
+and `dsptap_inspect.py` exits 0. Its 6,705 decoded events (per-frame pitch and
+gain on two voices) have not been compared with the model yet. Both battery
+dumps and the two analog takes are kept in `tools/dsp-tap/captures/` on the dev
+machine (gitignored).
+
+Left on the console for the owner to know about: the plugin loader is enabled
+(it survived a reboot, so Luma saved it), the volume override is at the rig's
+65%, the battery v2 cartridge replaced the Part B one, and the plugin and its
+last dump are in `/luma/plugins/0004001000021800/`.
+
+### Delegation log (2026-11-26)
+
+- `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
+  Every claim came with file:line; several dropped items they could see were
+  closed later.
+- `scout` x1 as the merge step: failed. Handed 88 candidates, it returned 18 and
+  an empty drop list; about 45 real ones were neither merged nor listed, and
+  were recovered from the workflow journal.
+- Orchestrator: the CMake fix (config edit), the #36 fix (25 lines), the README
+  section, and the review fixes to the tap. Not started at `implement_single`
+  because each was under the 30-line bar or a fix for a finding on a change in
+  hand.
+- `implement_single` glm-5.3 `no_build`, the tap brief: delivered in 29 minutes.
+  All fifteen brief files read in full, nothing out of scope, compiled on
+  devkitARM first time with one warning. It split the probe into read and wait
+  so the log line lands before the wait, and said so.
+- `implement_single` glm-5.3, the diagnostics smoke check (#13): refused,
+  `sandbox_required` (the container host did not answer). Went to `impl`.
+- `impl` (Sonnet), #13: delivered, 13 of 13 fixtures, three vacuity runs, and it
+  found a real crash in caesar on the way (an unchecked string-table index).
+- `impl-opus`, disassembly Session 8: all eleven questions answered from the
+  binary with a second witness in sibling apps, and it found that Session 7 had
+  read the low-pass filter as the pan law.
+- `reviewer` (Haiku) on #36: pass with nits, three folded. On the tap: fail, on a
+  real defect (an autostart capture could be overwritten by an armed one), plus
+  a medium and eight minors; all folded.
+- `review_fast` on #36: shop26 and glm-flash both approve; the changelog wording
+  they and the Haiku reviewer all flagged was corrected.
+- `review_fast` on the tap: no verdict (shop26 busy with another session's runs,
+  deepseek-flash timed out at 49 s). Replaced by `review_single` on dgx
+  (qwen3.8-flash): request-changes, one high (the counter-restart wedge) that no
+  other reviewer found, five mediums, seven lows. The high and four mediums
+  were fixed and the high re-tested on the console; the light-primitive finding
+  was right for a different reason than it gave (no leak, but no arbiter).

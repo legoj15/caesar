@@ -30,6 +30,14 @@ TITLE_ID    := 0004001000021800   # StreetPass Mii Plaza (host title)
 # firmware populates it). Build with `make FINAL_SAMPLES=1` to enable.
 FINAL_SAMPLES ?= 0
 
+# Capture caps + probe patience (issue #25; see README "Running a capture"):
+#   MAX_SECONDS        armed capture record cap (DSPTAP_MAX_SECONDS)
+#   AUTOSTART_SECONDS  cap of the one-shot dsptap.autostart capture
+#   PROBE_TIMEOUT_MS   how long the probe waits for the game's DSP firmware
+MAX_SECONDS        ?= 90
+AUTOSTART_SECONDS  ?= 20
+PROBE_TIMEOUT_MS   ?= 180000
+
 # --- toolchain detection --------------------------------------------------
 ifeq ($(strip $(DEVKITARM)),)
   ifneq ($(strip $(DEVKITPRO)),)
@@ -81,12 +89,15 @@ CFLAGS  := $(ARCH) -Os -Wall -Wextra -ffunction-sections -fdata-sections \
            -fomit-frame-pointer -fno-strict-aliasing \
            -fno-unwind-tables -fno-asynchronous-unwind-tables \
            -I$(INCLUDE) -I$(DEVKITPRO)/libctru/include \
-           -DDSPTAP_CAPTURE_FINAL_SAMPLES=$(FINAL_SAMPLES) -std=gnu11
+           -DDSPTAP_CAPTURE_FINAL_SAMPLES=$(FINAL_SAMPLES) \
+           -DDSPTAP_MAX_SECONDS=$(MAX_SECONDS) \
+           -DDSPTAP_AUTOSTART_SECONDS=$(AUTOSTART_SECONDS) \
+           -DDSPTAP_PROBE_TIMEOUT_MS=$(PROBE_TIMEOUT_MS) -std=gnu11
 LDFLAGS := $(ARCH) -T 3gx.ld -nostartfiles -Wl,--gc-sections \
            -L$(DEVKITPRO)/libctru/lib
 LIBS    := -lctru
 
-SRCS    := $(SRCDIR)/main.c $(SRCDIR)/tap.c $(SRCDIR)/ring.c
+SRCS    := $(SRCDIR)/main.c $(SRCDIR)/tap.c $(SRCDIR)/ring.c $(SRCDIR)/diag.c
 OBJS    := $(patsubst $(SRCDIR)/%.c,$(BUILD)/%.o,$(SRCS))
 
 # The .plgInfo (author/title/targets) drives 3gxtool. See dsp-tap.plgInfo.

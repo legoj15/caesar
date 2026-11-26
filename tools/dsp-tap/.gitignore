@@ -3,3 +3,6 @@ build/
 *.3gx
 *.elf
 *.o
+
+# Console captures: large and machine-specific; kept local, never committed
+captures/

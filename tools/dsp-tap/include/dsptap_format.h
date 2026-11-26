@@ -77,6 +77,8 @@ enum {
 enum {
     DSPTAP_REC_TORN       = 1u << 0, /* seqlock retries exhausted; config MAY be inconsistent */
     DSPTAP_REC_DROP_BEFORE = 1u << 1, /* >=1 frame was dropped (ring full) just before this one */
+    DSPTAP_REC_REBASE      = 1u << 2, /* the game restarted its frame counter before this record:
+                                         the step from the previous counter is not a frame count */
 };
 
 /* ------------------------------------------------------------------------- */
