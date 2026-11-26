@@ -506,6 +506,20 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — only the tracks a sound allocates can be opened, and a track
+  opening itself does nothing.** The engine creates a track object only for each
+  bit set in the sound's track allocation mask, which an archive-started sound
+  takes from its INFO record (the word 8 bytes before the entry's start offset;
+  it matches the `0xFE` command before the start in all 14,485 sounds that have
+  one, give or take track 0's bit). An open-track command (`0x88`) to a track
+  whose bit is clear, or to the track running it, returns without effect.
+  `caesar-play` opened any track 0–15, and a self-open restarted the running
+  track and skipped the first command at its target. Over the 93-archive A/B
+  corpus (34,994 sequences) 78 sounds open a track their mask does not allocate (those tracks now stay
+  silent, as on the console) and 1,360 open their own track (now a no-op).
+  Changes `caesar-play` renders of those sounds only; converter outputs
+  identical (the converter still opens every `0x88` target).
+
 - **`caesar-play` — a note written with length 0 now rings instead of being cut
   at once.** The disassembly shows the engine turning a length of 0 into −1, a
   length its note-off counter never reaches: the note sounds until its one-shot

@@ -184,6 +184,11 @@ namespace play
 
 			uint32_t defaultBankIndex = 0;   // the sequence's bound bank (0xB6 default)
 
+			// Which track objects exist (Session 8 Q1): SeqPlayer::Setup (0x14C14C)
+			// allocates a track only for each set bit, so a 0x88 to a clear bit finds no
+			// track (GetPlayerTrack 0x14BE8C returns NULL) and does nothing.
+			uint32_t allocMask = 1;
+
 			ParamCurve masterVolume;   // 0xC2, sequence-wide, live (C7)
 
 			int16_t globalVars[32] = { 0 };      // slots 0-31 (shared)
@@ -1119,7 +1124,11 @@ namespace play
 				// OpenTrack.
 				if (c == 0x88)
 				{
-					if (cmd.Args.size() >= 2 && cmd.Args[0] >= 0 && cmd.Args[0] < 16)
+					// The OpenTrack arm (0x2E37E4) returns without effect when the target
+					// track was never allocated (its mask bit is clear, or N > 15) and when
+					// a track opens itself (0x2E37FC cmp r5, r8).
+					if (cmd.Args.size() >= 2 && cmd.Args[0] >= 0 && cmd.Args[0] < 16
+						&& (rt.allocMask & (1u << cmd.Args[0])) != 0 && cmd.Args[0] != track)
 					{
 						openTrack(rt, cmd.Args[0], static_cast<uint32_t>(cmd.Args[1]), currentSample);
 					}
@@ -1286,7 +1295,10 @@ namespace play
 					continue;
 				}
 
-				// AllocTrack mask -- consumed, no scheduling effect (OpenTrack activates).
+				// AllocTrack mask -- consumed and ignored. An INFO-started sound takes its
+				// mask from the INFO record (Runtime::allocMask); the engine reads a 0xFE
+				// only when a sound is started from a label, and Parse ignores one met
+				// mid-stream (Session 4).
 				if (c == 0xFE)
 				{
 					++t.cursor;
@@ -1779,6 +1791,12 @@ namespace play
 		rt.stats = &stats;
 		rt.captureOrigin = (trace != nullptr);
 		rt.defaultBankIndex = arch.bankIndex;   // C10: the bank 0xB6 switches away from
+
+		// The INFO allocateTrackFlags word. Track 0 is always kept: the sequence starts
+		// by opening track 0, and eShop SDK 11.2 forces bit 0 on (0x2DB76C orr r1, #1);
+		// the older MiiPlaza SDK would leave such a sound silent. No corpus sound has a
+		// mask without bit 0, so the choice changes no render.
+		rt.allocMask = arch.allocMask | 1u;
 
 		// Start the conductor track at the entry's start offset (fall back to the
 		// top if it is not a command boundary, as Cseq::Export does).

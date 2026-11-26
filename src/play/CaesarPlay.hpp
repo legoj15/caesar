@@ -39,6 +39,7 @@ namespace play
 		std::string name;          // the INFO symbol name
 		uint32_t bankIndex = 0;    // index into Csar::CbnkRecords: the bank this seq binds to
 		uint32_t startOffset = 0;  // entry start within the shared sequence bank (DATA+8-relative)
+		uint32_t allocMask = 1;    // the INFO track allocation mask (bit i = track i exists)
 		uint32_t recordIndex = 0;  // index into Csar::CseqRecords
 		uint8_t volume = 127;      // the INFO per-sound volume byte (linear vol/127; >127 = boost)
 	};
@@ -201,6 +202,7 @@ namespace play
 		std::vector<SwitchBank> switchBanks;
 
 		uint32_t startOffset = 0;    // the chosen entry's start offset
+		uint32_t allocMask = 1;      // the chosen sound's track allocation mask (INFO)
 		uint8_t seqVolume = 127;     // the chosen sound's INFO volume byte (linear vol/127)
 
 		LoadedArchive();

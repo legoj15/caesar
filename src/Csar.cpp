@@ -452,6 +452,13 @@ bool Csar::Parse()
 					uint8_t* startPos = Data + cseq.Offset + cseq.CbnkOffset + 0x10;
 					cseq.StartOffset = Ctx.ReadFixLen(startPos, 4);
 
+					// The allocateTrackFlags word sits 8 bytes earlier, after the
+					// bank-table reference and before the option flags. Corpus check:
+					// wherever a 0xFE command immediately precedes the start offset,
+					// this word equals its mask, or that mask with bit 0 added.
+					uint8_t* maskPos = Data + cseq.Offset + cseq.CbnkOffset + 0x8;
+					cseq.AllocateTrackFlags = Ctx.ReadFixLen(maskPos, 4);
+
 					pos += cseq.CbnkOffset;
 					cseq.BankIndex = Ctx.ReadFixLen(pos, 2);
 

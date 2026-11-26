@@ -110,6 +110,13 @@ struct CsarCseq
 	// record's own Files[Id] data span for the stage-1 copy-through.
 	bool Convertible = false;
 	uint32_t StartOffset = 0;    // entry start within DATA+8 (bank-shared sequence entry)
+
+	// The sound's track allocation mask (SequenceSoundInfo allocateTrackFlags, the
+	// word 8 bytes before StartOffset): bit i = track i exists. The engine's
+	// sequence start loads it from here for an INFO-started sound (MiiPlaza
+	// 0x18F95C); the 0xFE command in the data is read only when a sound is started
+	// from a label. Read for caesar-play; the converter does not use it yet.
+	uint32_t AllocateTrackFlags = 1;
 	uint32_t BankIndex = 0;      // index into CbnkRecords whose directory hosts the .bcseq
 };
 

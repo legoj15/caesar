@@ -167,6 +167,7 @@ namespace play
 			info.name = rec.FileName;
 			info.bankIndex = rec.BankIndex;
 			info.startOffset = rec.StartOffset;
+			info.allocMask = rec.AllocateTrackFlags;
 			info.recordIndex = static_cast<uint32_t>(r);
 			info.volume = rec.Volume;
 
@@ -232,6 +233,7 @@ namespace play
 			}
 
 			arch.startOffset = info.startOffset;
+			arch.allocMask = info.allocMask;
 			arch.bankIndex = info.bankIndex;
 			arch.seqVolume = info.volume;
 			arch.switchBanks.resize(csar.CbnkRecords.size());
