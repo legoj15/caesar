@@ -26,6 +26,16 @@ House rules:
 
 ### Added
 
+- **`tools/diag-smoke` — a corpus-free CI check of malformed-input diagnostics.**
+  `diag_smoke.py` writes small synthetic `.bcsar` files from scratch (bad magic
+  and byte-order mark, wrong declared length, a section offset outside the
+  file, a header/block length mismatch, string and embedded-file length
+  overruns, unknown INFO chunk id and file-record type, empty and missing file)
+  and asserts `caesar` exits 1 with each mechanism's error-family marker; it now
+  runs after the usage smoke step on all three CI operating systems, so public CI
+  covers the failure paths that `tools/diag-goldens` pins only locally. Tooling
+  and CI only; output-identical.
+
 - **`caesar-play --zones` and `--trace` — two read-only diagnostics.** They
   answer which bank zones and which sequence notes play a given wave, and at
   what pitch, level and envelope. `--zones <archive> [--wave <warFileId>:<waveIndex>]`

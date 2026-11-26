@@ -2,7 +2,7 @@ name: CI
 
 # Build the caesar executable on every hosted OS on each push/PR to master.
 # Correctness bar is "if it builds, it builds", plus a no-input usage/liveness
-# smoke check. There are no external/system dependencies (sf2cute and libsmfc are
+# smoke check and a corpus-free malformed-input diagnostics check. There are no external/system dependencies (sf2cute and libsmfc are
 # vendored and built from source), so git + CMake + a C++17 compiler — all of
 # which ship on the hosted images — are everything the build needs.
 
@@ -69,3 +69,17 @@ jobs:
           printf '%s\n' "$output"
           printf '%s\n' "$output" | grep -qE 'USAGE|OVERVIEW: Caesar' \
             || { echo "::error::caesar did not print its usage banner (crash?)"; exit 1; }
+
+      # Malformed-input diagnostics (issue #13). The corpus-backed diag-goldens
+      # harness cannot run here (copyrighted data stays on the dev machine), so
+      # this writes small synthetic .bcsar files from scratch and asserts only the
+      # exit code (1, never a crash) and the error-family marker per failure
+      # mechanism. Python 3 ships on every hosted image; Git Bash on Windows
+      # exposes it as `python`, not `python3`.
+      - name: Smoke test (malformed-input diagnostics)
+        shell: bash
+        env:
+          CAESAR_BIN: ${{ matrix.bin }}
+        run: |
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=python; else PY=python3; fi
+          "$PY" tools/diag-smoke/diag_smoke.py --caesar "$CAESAR_BIN"
