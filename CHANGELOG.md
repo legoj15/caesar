@@ -26,6 +26,14 @@ House rules:
 
 ### Added
 
+- **`tools/play-compare` — compare two `caesar-play` builds on whole
+  archives.** `trace_compare.py` pairs the two builds' `--trace` rows and says
+  whether any note moved or changed, and how far note ends moved (equal, within
+  one audio frame, beyond it). `render_compare.py` renders every sequence with
+  both and sorts each pair into identical, silence-only, tail, or differs. The
+  render goldens say whether eight renders moved; these say which notes and
+  which sounds across an archive. Tooling only; no output changes.
+
 - **`tools/dsp-tap` runs on the console, and has a reader.** The Luma 3GX tap
   that copies the console's per-voice DSP configuration every audio frame was
   brought up on a New 3DS. It now writes a breadcrumb log, waits for the game's
