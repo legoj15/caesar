@@ -5953,6 +5953,230 @@ Left on the console for the owner to know about: the plugin loader is enabled
 65%, the battery v2 cartridge replaced the Part B one, and the plugin and its
 last dump are in `/luma/plugins/0004001000021800/`.
 
+### #29, #33, #39: three player fixes with the engine behind them, and what reviewing them turned up
+
+Disassembly Session 8 (handoff document) and the tap's battery captures (above)
+between them settled what three open issues had been guessing at. The player
+fixes were written from those two sources (impl-opus, one patch per issue,
+each gated on its own), reviewed by three readers, and extended where two of
+them found the same gap.
+
+**#29, the pan law.** `p = clamp((pan − 64) / 63, −1, 1)`; left =
+`T[(int)((p+1)·128 + 0.5)]`, right = `T[(int)((1−p)·128 + 0.5)]`,
+`T[i] = sqrt(1 − i/256)`; the track pan is clamped before the note pan and the
+init pan are added. Pan byte 0 is hard left. The table reproduces the console's
+gains at bytes 0/32/64/96/127 to five decimals. This reverses the direction
+shipped in `9769a96`, which had rested on the analog rig's channel labelling
+and on Session 7's misread routine. The console-tolerance net still passes
+(its two captures are near-centre music: left/right balance moved from −0.11 /
+−0.19 dB on the console to +0.00 / −0.10 in the render), so no capture needed
+relabelling. Seven of the eight render goldens move, as they must: every
+sequence voice goes through the pan path, panned voices swap sides, and the
+centre moves from 0.70988/0.70432 to 0.70711/0.70711. `note-caravel`
+(`--render-note`, which skips the pan path) is unchanged. All seven were
+re-pinned on 2026-11-26.
+
+*What "left" rests on.* The binary says pan byte 0 drives the DSP's first lane
+at full gain; it does not say that lane is the left speaker, and the Haiku
+reviewer was right to object to code comments that said "two witnesses" as if
+it did. Two things carry the last step. The engine routes a stereo wave's
+channel 0 to that lane. And the sound designers named their sounds: in every
+LEFT/RIGHT pair the corpus has that carries a pan command, LEFT is below 64
+and RIGHT above. Majora's Mask 3D `NA_SE_SY_WIN_SCROLL_LEFT` / `_RIGHT`: 0 and
+127. Ocarina of Time 3D, same names: 24 and 104. Mii Plaza
+`SE_MEET3_MOVE_MII_LEFT` / `_RIGHT`: 32 and 96; `SE_JOURNEY_PICTRUE_LEFT` /
+`_RIGHT`: 34 and 94. WarioWare Gold `SEQ_S_BOSS_DANCING_LEFT1` / `RIGHT1`: 17
+and 117. Five pairs, four archives, no counter-example. (Animal Crossing's
+`SE_ENV_TRAIN_ARRIVE_*_L` / `_R` fit too, 0→64 and 127→64, but `_L` there
+could mean the side or the heading.) Found by searching the gate's extracted
+tree for names and reading CC10 from the `.mid` files. A capture on a
+two-channel rig is still owed: the analog rig's Windows input records
+dual-mono (ch0 − ch1 = 0.00 dB), so it cannot show a side at all today.
+
+**#33, length-0 notes.** The engine gives such a note length −1: it is never
+released on a timer. It sounds until its wave ends, its track ends, or a
+release reaches it; with note-wait on, the track parks until every channel it
+owns has stopped, one tick at least. A held damper does not extend it. Kid
+Icarus: Uprising `us/02.snd` sequence 286, the case that opened the issue: the
+wave-35 boom notes now ring 2.28, 3.42, 3.63, 3.05 and 3.42 s (the CD master
+holds them 2.3 to 3.6 s) and the render runs 5.79 s instead of 2.38. No golden
+contains a length-0 note, so none moved. The one-tick park was questioned in
+review (the handoff quotes only the entry check); the loop is at `0x1919C4`
+and reads `while (wait == 0 && noteFinishWait == 0) Parse()`, so a length-0
+note under note-wait does end that tick's parsing.
+
+**#39, the track allocation mask: player half.** The first correction is to the
+issue itself and to Session 8's Q1: on normal playback the mask does not come
+from the 0xFE command. A sound started from the archive takes it from its INFO
+record (`AllocateTrackFlags`, now read by `Csar::Parse`), and its start offset
+points past the 0xFE, which the engine reads only when a sound starts from a
+label. Measured over the corpus's 34,994 sequences: 14,485 have a 0xFE just
+before the start offset, and its mask equals the INFO word in all of them, give
+or take track 0's bit (the INFO word adds it in 11,009); the other 20,509 have
+no 0xFE there and an INFO mask of 0x0001. With that rule, **78 sounds open a
+track their mask does not allocate** (37 in Luigi's Mansion 2's GreenCube, 24
+in Majora's JokerSound, the rest scattered), and **1,360 open their own track**
+(1,305 in the Pokémon Sun/Ultra Sun archives), which the engine ignores and
+caesar-play had been treating as a restart that skipped a command. Both are now
+no-ops in the player. Examples: `SE_MUTEKI` goes from 50 events on tracks 0 to
+3 to 14 on track 0; `SD_MII_HAPPY4` from 388 events (an unallocated track kept
+restarting another until 299 s) to 5.
+
+The converter half is deliberately not done. Dropping those tracks from `.mid`
+output changes 78 sounds' files, and the same rule would make 1,360 self-opens
+no-ops there too. That is an output change the owner should see first; #39
+stays open for it.
+
+**Releases: the gap two reviewers found.** The length-0 fix released length-0
+notes on the engine's release paths and left timed notes ringing, with a
+comment saying so; and it left `0xDD` as an on/off switch. Haiku failed the
+change for the mute half, GLM flash listed the timed-note half. Re-read in the
+binary before changing anything:
+
+- `SeqTrack::Close @ 0x201B68` walks the channel list (track `+0xC4`), calls
+  `0x201DF8` on every active channel (it sets envelope state 4, release), then
+  detaches them all and clears the track's active byte. The player loop (`0x193508..0x193584`: per track,
+  `UpdateChannelLength` then `ParseNextTick`, tracks in index order) calls it
+  when the parse returns −1, which is `Fin`.
+- `0xC8` and `0xB2`-on reach `0x191A84` (ReleaseAllChannel(−1): the same call
+  on every active channel) and then `0x1919E8` (FreeAllChannel).
+- `SetMute @ 0x191EF8` is as Session 8 Q4 has it: 0, 1, 2 (release all), 3
+  (stop all), 4 and above no-op.
+
+So one helper now serves `Fin`, re-open, `0xC8`, `0xB2`-on and mute modes 2 and
+3: every channel on the track's list is released at that sample (or stopped,
+for mode 3, through the voice pool's stop path), leaves the damper's hold, and
+the list is emptied. The player's own stops, which the engine does not have
+(the loop point, the exec budget, a stray return, the end of the bank), keep
+the old rule: only what would never end is released.
+
+The first build of it moved four goldens, each by one or two notes and by 0.3
+to 4 ms: the last note of a track, whose length runs out on the very tick of
+`Fin`, was being "released early" because the tick grid is frame-quantised and
+the written gate (`len × samplesPerTick`) is not. That is a rounding artefact,
+not a release, so a note that is due on the release's own tick keeps its
+written gate. With that rule all eight goldens are byte-identical.
+
+What really changes, measured by diffing `--trace` before and after over four
+whole archives (`gate_s` is the only column that differs, always shorter):
+
+| archive | notes released earlier | sounds |
+|---|---|---|
+| Mii Plaza `MeetSound` | 8 of 90,233 | 5 |
+| Kirby: Planet Robobot `Torte` | 14 of 15,553 | 14 |
+| WarioWare Gold `SoundData1` | 55 of 170,133 | 37 |
+| Kid Icarus: Uprising `us/02.snd` | 12 of 451 | 4 |
+
+The largest is a 600-tick note in `SEQ_S_GHOSTSTREET_V_SURPRISE1` whose track
+ends 1.3 s in. Seven Kirby sounds share one shape (a 150-tick note on track 1,
+the track finishing about five ticks later), so on the console those notes are
+their release tails. `SE_WAITING` in Mii Plaza has a note that is released the
+tick it starts: its conductor re-opens that track for another routine.
+
+Also from review, small: a bad `0x88` offset now still releases the target
+track (the engine closes before it looks at the offset); a negative runtime
+note length is documented as played as 0 (the engine would stall the track
+for good; nothing in the corpus is known to do it).
+
+**Vibrato depth (found by the tap, no issue).** Battery track B's two vibrato
+probes (depth 64, range 1) swing the console's pitch exactly ±50.00 cents:
+(depth / 128) × range semitones. The player used depth × range cents, 28% too
+deep. One line in `lfoValue`. No golden exercises pitch vibrato (which is what
+#30 says about its supposed witness), so it was checked on a render of the
+battery sequence itself: 0.786 of the old swing, against 100/128 = 0.781.
+
+**A crash on damaged archives (found by the smoke check, no issue).** An INFO
+record's file id and symbol index were used as vector subscripts unchecked, in
+all four record loops of `Csar::Parse` and again in `Export`. A large value was
+an access violation with no message; a small overshoot read past the table and
+could exit 0. Both are now checked while parsing (the file id only for records
+that use it as an index: a stream or wave-sound record is skipped whatever its
+id says). Two smoke-check fixtures were written first and failed with
+0xC0000005 before the fix; the suite is 15 of 15 after. All 93 corpus archives
+still parse.
+
+**The gate's stale-binary guards.** Every net watched the whole of `src/`, so
+a player-only edit made the converter and round-trip nets refuse binaries that
+were current; the way past, `-AllowStaleExe`, also disables the guard for real
+staleness. Each guard now ignores the other front ends' sources. It was needed
+within the hour: the release fix above rebuilt only `caesar-play.exe`, and the
+full gate then ran with no override.
+
+Also confirmed by track B, with nothing to change: portamento (glides settle
+after 1056.0 and 4223.0 ms against the model's 1.0560 and 4.2239 s, and the
+long one covers 6.39 semitones in its 9 s gate, exactly 9/16.8955 of 12) and
+the LFO rate (19.177 and 38.394 Hz against 19.176 and 38.35).
+
+**The second review of the release change.** Haiku passed it with nits and two
+of them were real. A tie's one voice could escape a release: closing a tie set
+its gate but left it under the damper (so a tie closed with the pedal down rang
+on), and an open tie's voice has no gate until the region closes, so the
+note-wait parking check read it as ended and dropped it from the track's
+channel list, out of reach of the next release. Both fixed (`cbeef85`); in the
+four archives one note was caught, Kid Icarus `us/02.snd` SEQ_12, held 11.13 s
+where its tie closes at 3.13 s. The Qwen reviewer on the slow lab lane then
+found, with a compiled test of the pool, that a mode-3 stop handed to the pool
+in advance switched off the mono re-trigger for that voice (`1119c96`).
+
+**A one-shot's end at the pitch it is rendered at (`828bb46`).** The first Haiku
+review had noticed that `voiceEndSample` sizes a one-shot from the note's base
+pitch while the render advances by the modulated pitch. That is older than this
+session, and length-0 notes made it matter, because their end *is* the wave's
+end. Given to the first implementation tier (GLM-5.3 in the container) with a
+brief; the patch came back in 14 minutes, applied, built clean under MSVC and
+left the eight goldens byte-identical. It is not a small effect. Every sound of
+three archives rendered with the build before and after:
+
+| archive | sounds | identical | differ | longer / shorter / same length |
+|---|---|---|---|---|
+| Kirby: Planet Robobot `Torte` | 2,201 | 1,865 | 336 | 74 / 179 / 83 |
+| Mii Plaza `MeetSound` | 256 | 241 | 15 | 5 / 7 / 3 |
+| Kid Icarus: Uprising `us/02.snd` | 333 | 315 | 18 | 1 / 16 / 1 |
+
+Thirteen of the shorter ones were opened and compared sample by sample: the
+common part is identical and what the old file had beyond it is exact silence
+(a wave pitched up runs out early; the player had kept the voice "sounding").
+The longer ones contain wave that was being cut: `SE_Sub_CfBossOtakebi` differs
+from 2.37 s on, where the old render stopped the pitched-down roar. Same-length
+differences are a voice inside the sound, or a track that now leaves its
+note-wait at the right moment.
+
+**Found, and handed on: note lengths are not on the tick grid.** Reviewing the
+"due on this tick" rule above, Haiku showed it keeps a wrong gate when the
+tempo changes under a note. The cause is older than the rule: a timed note's
+gate is fixed at note-on as `len × samplesPerTick` at the tempo of that moment,
+where the engine counts the length down in ticks (`UpdateChannelLength`), so
+the note ends on the tick grid whatever the tempo does. A trial build that
+trusted the tick grid at `Fin` shortened 32 notes in 28 Kirby sounds, each a
+note started at tick 0 before the sound sets its tempo (`SE_Zako_MetalJimen`:
+0.798 s written, 0.562 s on the grid). The fix is to stamp every note-off on
+the tick grid, which also replaces the damper look-ahead and the rule itself.
+It moves every golden by up to a frame, so it is its own change; the brief went
+to the first implementation tier at the end of this pass.
+
+**Left open, on purpose.**
+- The envelope's starting level: the engine starts an attack at −90.4 dB
+  (Session 8 Q8), the player at −200. Raised by the Qwen reviewer. It moves
+  every golden with a slow attack, so it wants a capture beside it (noted on
+  #28 as a battery probe).
+- The converter half of #39, what the converter should write for a length-0
+  note (today a zero-length MIDI note), and the converter's version of "a note
+  still sounding at `Fin` is released there" (noted on #3).
+- A released tail keeps following its track's volume and pan; the engine
+  detaches it. Mono notes are never pruned from a track's channel list (CPU
+  only, on a parked mono track).
+- The A/B harness (`tools/ab-verify`) is ignored by git, so the tracked gate
+  has a fifth net a fresh clone does not have, and that harness lists only
+  `*.bcsar`, which leaves Kid Icarus's 521 `.snd` archives outside the A/B.
+
+**Gates.** Combined tree before the review fixes: full pass, converter output
+byte-identical over 274,598 files. After the release change (report
+`20261126-161101`): full pass, the eight goldens byte-identical, with
+`caesar.exe` and `caesar-roundtrip.exe` not rebuilt and no override passed.
+The three later commits are player-only; each was checked against the eight
+goldens (byte-identical), and the converter binary has not changed since that
+gate.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -5987,3 +6211,51 @@ last dump are in `/luma/plugins/0004001000021800/`.
   other reviewer found, five mediums, seven lows. The high and four mediums
   were fixed and the high re-tested on the console; the light-primitive finding
   was right for a different reason than it gave (no leak, but no arbiter).
+- `impl-opus`, the three player fixes (#29, #33, the player half of #39):
+  delivered as three patches, each gated on its own, with the corpus
+  measurement behind the mask fix and a correction to the issue and to its own
+  Session 8 (the mask comes from the INFO record, not from 0xFE). Started at
+  `impl-opus` because the work was writing player code from a disassembly it
+  had just produced. One gap: on the engine's release paths it released only
+  length-0 notes and left a comment saying timed notes "keep their gates, as
+  before", and it left `0xDD` as a switch although the brief listed the modes.
+- `reviewer` (Haiku) on the five fixes: fail, on the mute modes, plus eleven
+  more findings. One was refuted by reading the binary (the one-tick park is
+  real), four were comments that overclaimed and were rewritten, one is a real
+  older defect (a one-shot's end is computed from its base pitch). Its
+  objection to "two witnesses" is what sent the orchestrator looking for the
+  LEFT/RIGHT sound names.
+- `review_fast` on the five fixes (shop26 qwen3.8-27b + glm-flash, written by
+  another family): both approve. glm-flash's five lows included the same
+  timed-note gap the Haiku reviewer found, so two families agreed on it;
+  shop26's one low is the envelope floor (−904 against −2000), left open.
+- Orchestrator: the record-index checks in `Csar::Parse` (the fix for the crash
+  three reviewers of #13 reproduced), the one-line vibrato depth, the release
+  helper and mute modes (the fix for the two reviewers' finding), the tie and
+  mono follow-ups, and the gate guards (one-line filters). None started at
+  `implement_single`: each was a fix for a finding on a change in hand, or a
+  config-sized edit.
+- `reviewer` (Haiku) on the release change: pass with nits. Two were real (a
+  tie's voice escaping a release, in two ways) and one opened the tick-grid
+  finding. It also asked whether a stray return ends a track in the engine;
+  left as the player has it, unverified.
+- `review_fast` on the release change: no verdict. shop26 was full with another
+  session's reviews, the glm-flash run was killed while compiling (exit 137 in
+  a 1 GiB container), and the paid stand-in was at its daily cap. Replaced by
+  `review_single` on dgx (qwen3.8-flash, 28 minutes): request-changes, one
+  medium proved with a compiled test (the mono re-trigger), one low (stale
+  READMEs). Both fixed.
+- `implement_single` glm-5.3, the one-shot end: delivered in 14 minutes. All
+  four brief files read in full, nothing out of scope (one comment correction,
+  declared), a synthetic harness of its own. Applied, built clean under MSVC
+  and matched the goldens first time. Its report said which claims it could
+  not verify; the corpus render comparison then verified them.
+- Gate, combined tree before the review fixes: full pass, converter output
+  byte-identical over 274,598 files, 15 of 15 smoke fixtures.
+- Gate, after the release change (report `20261126-161101`): full pass, all
+  eight render goldens byte-identical, converter output byte-identical.
+  `caesar.exe` and `caesar-roundtrip.exe` were not rebuilt for it and no
+  override was passed: the scoped guards at work.
+- Not yet reviewed by a second family at the time of writing: `cbeef85`,
+  `828bb46`, `1119c96` (the tie, one-shot end and mono commits). They go to
+  review together with the tick-grid change, which touches the same file.
