@@ -141,7 +141,7 @@ All vaddrs assume load base `0x00100000`; file offset = vaddr − 0x100000.
 | `attackTable[128]` (`f32`) | `0x328944` | head `0.9992175f`, tail `…0.0f` |
 | decay-rate converter (`CalcRelease` form) | `0x201D60` | leaf; writes rate → obj `+0x8` |
 | release-rate converter (`CalcRelease` form) | `0x201E3C` | leaf; writes rate → obj `+0xC` |
-| EnvGenerator `Init`/reset | `0x201CD0` | zeroes byte params `+0xC..+0x10`, sets float fields `+0x14..+0x3C` |
+| EnvGenerator `Init`/reset | `0x201CD0` | zeroes byte params `+0xC..+0x10`, sets float fields `+0x14..+0x3C`. **Session 8: not the envelope init** (the sequence player's init calls it too); the envelope init is `0x190564`, and the envelope sits at Channel `+0x90` with decay at `+0x8` and release at `+0xC` |
 | sustain / decibel-square calc | `0x14AFC8` | uses `DecibelSquareTable`; `vsqrt`-based |
 | `DecibelSquareTable` load site | `0x14B10C` | `LDR r3, =0x328844` |
 | `attackTable` load sites | `0x19051C`, `0x201DD8` | `LDR r1/r2, =0x328944` |
@@ -177,7 +177,7 @@ at `0x00100000` (ARMv6K, little-endian) reproduces the loader's view.
 
 ---
 
-## Recommended caesar change (needs user sign-off — reverses a committed change)
+## Recommended caesar change (shipped 2026-07-09 as `6186d28`; kept for the reasoning)
 
 `Cbnk.cpp::ConvertRelease` currently special-cases `release == 127 → ConvertTime(3.5)`.
 Ground truth says `127` is the *fastest* rate (instant). The faithful fix:
@@ -346,7 +346,7 @@ pool-full test, not a stray constant.
 
 One recon agent reported note priority collapsing to a 0..2 class (the `cmp #2 / movgt` at
 `0x192364`). I re-disassembled it: that value is loaded from `[sp,#0x14]`, clamped to ≤2, and passed
-as AllocVoice's **r1 = `numChannels`** (mono/stereo/≤3 channels per note) — *not* r2 = priority. The
+as AllocVoice's **r1 = `numChannels`** (mono/stereo/≤3 channels per note; Session 8 read the clamp: it is 2, one DSP voice per wave channel) — *not* r2 = priority. The
 real priority threads separately (note-on `r5` → wrapper `0x193E0C` arg1 → AllocVoice r2) and is
 masked to 0..255. **The player must model the full 0..255 priority**, sourced per the crib as
 `playerPriority + trackPriority` (`DEFAULT_PRIORITY = 64`, released notes dropped to
@@ -708,6 +708,15 @@ tails.
 
 ## Session 7 (2026-07-16) — the pan-lane verdict: **pan 0 → RIGHT (CONFIRMED), and the pan LAW is NOT sqrt**
 
+> **Superseded by Session 8 (2026-11-26). Do not act on this section.** The routine it
+> reads as the pan law (`0x14AFB8`, reached through `0x14B174`) is the one-pole low-pass
+> filter, and its two tables are a sine/cosine table and a table of cutoff frequencies in
+> Hz. Its "linear crossfade" law and its "pan 0 → right" verdict have no support in the
+> binary. The real pan path, the real law (a 257-entry sqrt table, `/63` centre) and the
+> direction (pan byte 0 → DSP lane 0, the left output) are in Session 8, Q3, and were
+> confirmed the same day by reading the live DSP gains off the console through the DSP
+> tap (HISTORY, 2026-11-26). The text below is kept as the record of what was believed.
+
 Settled the open direction question behind caesar's shipped pan fix (`src/play/Dsp.cpp`, commit
 `9769a96`): does pan value 0 route to the front-LEFT or front-RIGHT DSP lane? **Front-RIGHT.**
 The lane assignment is established **purely from the binary** (independent of the capture rig's
@@ -774,6 +783,437 @@ commit `0x14D474`; **gain writer `0x145E38` → `slot+0x3c`=FL / `slot+0x3e`=FR*
 `0x145E98` → `slot+0x40..0x48`; quad-matrix path `0x14C48C`/`0x14DEF4`.
 
 ---
+
+## Session 8 (2026-11-26) — track mask, length-0 notes, the real pan law, mute/damper/porta, ramps, envelope, dropped arms
+
+Read-only capstone session on MiiPlaza `code.bin` (ARM mode, load base `0x00100000`, VA = file
+offset + `0x100000`; SDK 5.2 MeetSound build, same binary as Sessions 1–7). Every address below was
+re-disassembled from the raw bytes this session (scripts `re8/d.py`, `re8/xr.py`, `re8/scan.py`,
+`pan_law.py`, `re8/wit.py`). **Second witness:** System Settings `code.bin` carries byte-identical
+copies of `CommandProc` (at its `0x23FAC4`), `ParseAllocTrack` (`0x1EAB50`), `SetMute` (`0x1E8510`), the
+note-length path (`0x24051C`) and the pan-curve function (`0x1BB138`); eShop (SDK 11.2) and Camera
+have recompiled but structurally identical `ParseAllocTrack` / `SetMute` / length-0 code; the three
+pan-curve tables, the sin/cos table and the LPF Hz table are present byte-identical in all five apps.
+"NW4R" below means precedent from the Wii decomp; everything else is read from this binary.
+
+| Q | Verdict | Confidence |
+|---|---|---|
+| Q1 `0xFE` / `0x88` | Mask allocates the track objects; `0x88` on a track whose bit is clear is a **no-op**; no `0xFE` ⇒ mask = 1 (track 0 only) | confirmed (+ System Settings, eShop) |
+| Q2 length 0 | NoteOn gets length **−1 = never auto-released**; with note-wait on, the track also **waits until all its channels have ended** | confirmed |
+| Q3 pan law | Constant-power **sqrt** table law (257-entry `sqrt(1−i/256)`); Session 7's tables/routine were the **one-pole LPF**; pan byte 0 drives DSP lane `gain[0][0]` full | confirmed (law); lane→speaker = Azahar precedent, conflicts with the capture rig |
+| Q4 `0xDD` mute | 0 off / 1 mute new notes / 2 mute + **release** sounding + detach / 3 mute + **stop** sounding; ≥4 no-op; mute keeps note-wait timing | confirmed (+ eShop) |
+| Q5 `0xDF` / `0xCE` | damper = `(arg & 0xFF) >= 64`; porta switch = `arg != 0` | confirmed |
+| Q6 `0xC9` | stores key = transpose + arg **and** sets porta on; flag is **sticky** (cleared only by `0xCE 0` / init); origin := last note key after every note | confirmed |
+| Q7 ramps | Linear in the **stored control byte**, integer-quantized, advanced **once per sequence tick**; volume then becomes amplitude `(vol·expr·mainVol/127³)²` — no dB table | confirmed |
+| Q8 envelope attack | start **−904** (0.1 dB units = −90.4 dB), attack ends when value > −1/32 (same units), updated with **5 ms per Channel::Update**, attack multiplied once per ms inside | confirmed |
+| Q9 envelope layout | env at Channel `+0x90`: **decay rate `+0x8`, release rate `+0xC`** (proved by Update's decay/release states) | confirmed |
+| Q10 dropped arms | `0xB3` vel range (`vel·r/127`), `0xFB` reset ADSR+hold overrides to 0xFF, `0xDB` main send, `0xDE` **no-op**, `0xB4/0xB5` biquad type / `arg/127`, `0xC6` track priority | confirmed |
+| Q11 voices | 1 DSP source per wave channel, clamped to **[1,2]**; `0x7FFF` never-steal exists only in the lower layer and is unreachable from sequence priorities | confirmed |
+
+### Q0 — the dispatcher map (resolved first)
+
+`MmlParser::CommandProc @ 0x2E32D4` is ARM, no Thumb. Args: `r1` = SeqTrack, `r2` = command,
+`r3` = arg1 (`r7`), `[sp+0x20]` = arg2 (`r6`, the `_t` time), `r4 = track+0x1C` (so `[r4+N]` =
+track `+N+0x1C`), `r0 = arg & 0xFF`, `r1 = arg − 0x40` (both computed before the compare tree,
+`0x2E32FC`/`0x2E3304`). A compare tree splits on `0xCC/0xC0/0xB2/0x8A/…`, then three `ldrlo pc,[pc,rX,lsl#2]`
+jump tables, decoded from the words that follow each `ldrlo`:
+
+| table @ | ops | arms |
+|---|---|---|
+| `0x2E33C8` (`r2−0xC1 < 11`) | `0xC1..0xCB` | C1 `0x2E3540`, C2 `0x2E3598`, C3 `0x2E35A0`, C4 `0x2E35A8`, C5 `0x2E35C8`, C6 `0x2E363C`, C7 `0x2E3644`, C8 `0x2E36F8`, C9 `0x2E373C`, CA `0x2E3660`, CB `0x2E3678` |
+| `0x2E3418` (`r2−0xCD < 12`) | `0xCD..0xD8` | CD `0x2E3690`, CE `0x2E3754`, CF `0x2E3658`, D0–D3 `0x2E3698..0x2E36B0`, D4 `0x2E3878`, D5 `0x2E3590`, D6 `0x2E37A4`, D7 `0x2E35F8`, D8 `0x2E3768` |
+| `0x2E346C` (`r2−0xDA < 6`) | `0xDA..0xDF` | DA `0x2E3794`, DB `0x2E379C`, DC `0x2E35F0`, DD `0x2E3530`, **DE `0x2E3368` (= the shared `pop {…,pc}` return)**, DF `0x2E36E4` |
+
+Direct compares: `0xCC` (`0x2E3308`), `0xC0` (`0x2E3318`), `0xB0/B1/B3/B4/B5/B6/BF`, `0xD9` (`0x2E33FC`),
+`0xE0/E1/E3/FB/FC/FD`, `0x81/0x88/0x89/0x8A`. Argument types come from `Parse @ 0x2E3B80` (high-nibble
+table at `0x2E3CB4`) and `ReadArg @ 0x1C7CCC` (type 1 u8, 2 u16 BE, 3 VLQ, 4 random, 5 variable):
+`0xB0–0xDF` read a **u8** (sign-extended only for `0xC3` and `0xC4`, `0x2E3F60`); `0xE0–0xEF` read a
+**s16**; `0xA3/0xA4/0xA5` select the type of the second (time) argument (s16 / random / variable).
+
+### Q1 — track allocation mask (`0xFE`) and OpenTrack (`0x88`)
+
+**`ParseAllocTrack @ 0x194488`** (one caller, the sequence-start path `0x18F9C4`):
+```
+0x194490  ldrb   r1, [r3, r0]!        ; first byte of the sequence at seqOffset
+0x194494  cmp    r1, #0xfe
+0x194498  movne  r1, #1               ; no 0xFE  -> mask = 1 (track 0 only)
+0x19449c  strne  r1, [r2]
+0x1944a0  bne    0x1944b8             ;            offset unchanged
+0x1944a4  ldrb   r1, [r3, #1]         ; 0xFE hi lo
+0x1944a8  ldrb   r3, [r3, #2]
+0x1944ac  add    r0, r0, #3           ; track 0 starts AFTER the 0xFE command
+0x1944b0  orr    r1, r3, r1, lsl #8   ; mask = big-endian u16
+0x1944b4  str    r1, [r2]
+```
+The mask travels in a driver command (type `0xC`, built at `0x190E54`, mask at `cmd+0x18`) to the
+command handler `0x1493A4`, which calls **`SeqPlayer::Setup @ 0x14C14C(player, allocator, mask, cb)`**:
+```
+0x14c170  tst   r0, #1 / addne r5,#1 / lsrs r0,#1   ; popcount(mask)
+0x14c18c  blx   allocator->vtable[4]                ; allocatable track count
+0x14c190  cmp   r5, r0 ; ble ok                     ; too many bits -> Setup aborts (sound never starts)
+0x14c1b8  tst   r4, #1 ; beq next                   ; for each SET bit only:
+0x14c1d0  blx   allocator->vtable[2]                ;   track = AllocTrack(player)
+0x14c1e8  str   r7, [player + i*4 + 0x88]           ;   player->tracks[i] = track
+0x14c1f0  strb  r1, [track, #4]                     ;   track->number = i
+0x14c1fc  lsrs  r4, r4, #1 ; add r5,#1 ; bne loop
+```
+Slots start NULL (player init loop `0x19343C..0x193458` stores 0 into all 16). **OpenTrack** arm
+`0x2E37E4` and `GetPlayerTrack @ 0x14BE8C`:
+```
+0x14be8c  cmp    r1, #0xf ; addle r0, r0, r1, lsl #2 ; movgt r0, #0 ; ldrle r0, [r0, #0x88] ; bx lr
+0x2e37e4  mov    r1, r7 ; mov r0, sb            ; (trackNo, player)
+0x2e37ec  bl     0x14be8c                       ; GetPlayerTrack
+0x2e37f0  movs   r5, r0
+0x2e37f8  beq    return                         ; bit not set (or N>15) -> NO-OP
+0x2e37fc  cmp    r5, r8 ; beq return            ; opening yourself -> no-op
+0x2e3804  bl     0x201b68                       ; SeqTrack::Close (release+detach its notes)
+0x2e3814  bl     0x14d8a0                       ; SetSeqData(base=[cur+0x1C], offset=arg2)
+0x2e3820  b      0x14d8b0                       ; Open: clears wait/flags, open=1 (track+5)
+```
+Answers: **a `0x88` to a track whose mask bit is clear finds no track object and does nothing.** A
+sequence with **no `0xFE` gets mask 1 → only track 0 exists**, and every `0x88` to tracks 1–15 is a
+no-op. Re-opening an already-open track first closes it (its sounding notes go to release). The
+sequence starts by opening track 0 only (`0x14BDAC`: `ldr r4,[player+0x88]; cmp r4,#0 … beq`): in this
+SDK a mask **without bit 0** leaves track 0 absent and the sequence silent.
+**SDK drift (eShop SDK 11.2, `0x2DB76C`):** the same routine adds `orr r1, r1, #1` after building the
+mask — later SDKs force track 0 on. Mid-stream `0xFE` is consumed and ignored by `Parse` (Session 4).
+Confidence: confirmed; System Settings byte-identical, eShop/Camera same shape.
+
+### Q2 — a note with length 0
+
+Note path in `Parse` (`0x2E3CD4..0x2E3D7C`):
+```
+0x2e3ce8  ldrb   sb, [r2]                ; velocity
+0x2e3d00  bl     0x1c7ccc                ; length = ReadArg(VLQ)   -> r7
+0x2e3d1c  usat   r2, #7, r0              ; key = clamp(note + transpose)
+0x2e3d18  ldrb   r1, [r4, #0x2c]         ; mute flag (track+0x48)  -> skip NoteOn if set
+0x2e3d34  cmp    r7, #0
+0x2e3d38  mvnle  r1, #0                  ; length <= 0  ->  -1
+0x2e3d3c  movgt  r1, r7                  ; else length
+0x2e3d30  ldrsb  r0, [r4, #0xa]          ; tie flag as 5th arg
+0x2e3d5c  blx    ip                      ; -> 0x2E3B44 -> SeqTrack::NoteOn 0x191BD0
+0x2e3d60  ldrb   r0, [r4, #9]            ; noteWait (track+0x25, default 1)
+0x2e3d68  beq    done
+0x2e3d74  str    r7, [r4, #0x28]         ; wait = length (0)
+0x2e3d6c  cmp r7,#0 ; moveq r0,#1
+0x2e3d78  strbeq r0, [r4, #0x2e]         ; length 0 -> noteFinishWait = 1 (track+0x4A)
+```
+So `length > 0 ? length : −1` exactly as NW4R. NoteOn puts it in the param block (`0x191CD8..0x191CE0`)
+and `Channel::Start @ 0x194048` stores it raw: `str r2, [ch, #0x120]`. The only automatic release is
+`UpdateChannelLength @ 0x191B54`, once per tick:
+```
+0x191b70  ldr   r0, [ch, #0x120] ; cmp r0,#0 ; subgt r0,#1 ; strgt   ; decrement only if > 0
+0x191b80  ldr   r1, [ch, #0x120] ; cmp r1,#0 ; bne skip              ; -1 never equals 0
+0x191b90  ldrb  r1, [ch, #0x90]  ; cmp r1,#4 ; beq skip              ; already releasing
+0x191b9c  ldrb  r1, [track,#0x4c]; cmp r1,#0 ; bleq 0x1940d4         ; damper off -> NoteOff
+```
+A length-0 note is therefore **never released by time**. What ends it:
+- **the voice stopping**: a one-shot wave reaching its end (Channel stop → the channel callback at
+  `ch+0x12C` unlinks it from the track list; the unlink routine is `0x191AD8`, NW4R
+  `ChannelCallbackFunc` shape) — the CD-master "rings the full wave" behaviour;
+- **the track ending**: `Fin` makes `ParseNextTick @ 0x1918E8` return −1 (`0x1919E0 mvn r0,#0`); the
+  player loop `0x19353C..0x19356C` then calls `SeqTrack::Close @ 0x201B68`, which **Releases** every
+  active channel (normal release rate, `0x201DF8`) and detaches them;
+- mute modes 2/3 (Q4), `0xC8` tie on/off or `0xB2` mono on (both call `ReleaseAllChannel(-1)` +
+  `FreeAllChannel` at `0x2E372C/0x2E3738`), re-opening the track with `0x88`, voice stealing;
+- **a later note on the same track only in mono mode** (`0xB2`: NoteOn reuses the list head and
+  overwrites its length, `0x191C68`) or tie mode, or when both channels carry the same non-zero
+  key-group byte `ch+0x128` (the old one is released with rate 126, `0x191D18..0x191D50`; field meaning
+  probable, not traced to the bank). Ordinary later notes are polyphonic and leave it ringing.
+A note that is not in release never stops on envelope level: the −90.4 dB stop test in
+`Channel::Update` (`0x149E7C..0x149EA0`) runs only when the envelope state is 4 (release).
+
+**Note-wait on + length 0:** the wait counter gets 0 and `noteFinishWait` is set; `ParseNextTick`
+then refuses to parse while the flag is set and the track's channel list is non-empty:
+```
+0x191960  ldrb  r0, [track, #0x4a] ; cmp r0,#0 ; beq go
+0x19196c  ldr   r0, [track, #0xc4] ; cmp r0,#0     ; channel list empty?
+0x191974  strbeq r0, [track, #0x4a]                ;   yes -> clear flag, continue
+0x191978  bne   return_1                           ;   no  -> track stays parked this tick
+```
+i.e. the track waits until **every** channel it owns has ended (including earlier notes' release
+tails), so a looped sample with length 0 and note-wait on parks the track forever. **Note-wait off:**
+no wait, the note rings as above while the track continues. Confidence: confirmed (eShop/Camera/System
+Settings carry the same `cmp/mvnle/movgt` triplet at `0x379C5C` / `0x30BEB4` / `0x240524`).
+
+### Q3 — the pan law, exactly (and what Session 7 actually read)
+
+**Session 7's routine and tables are the one-pole low-pass filter, not pan.** Evidence:
+- `0x14B174` converts the float at **Voice+0x38** into a value in **80..16000**: `<0.135614 → 80`,
+  `≥0.9 → 0x3E80 = 16000`, else `u16 table 0x325B90[(int)((x−0.135614)·30)]`. That table is
+  `80,100,128,160,200,256,320,400,500,640,800,1000,1280,1600,2000,2560,3200,4000,5120,6400,8000,
+  10240,12800,16000` (24 × u16, 1/3-octave cutoff frequencies in Hz, followed by `0`).
+- The per-frame sync `0x1499FC` (dirty bit `0x10`): if the Hz value ≥ 16000 it calls `0x14D668(src,0)`
+  (filter off), else `0x14D668(src,1)` then `0x14AFB8(src, hz)`.
+- `0x14AFB8` computes `t = cos(2π·hz/32000)`, `a = 2 − t`, `c = a − √(a²−1)` and stores
+  `b0 = (1−c)·32768`, `a1 = c·32768` — the textbook one-pole low-pass. At 80 Hz this gives
+  b0 = 0.0156, a1 = 0.984 — the "gainA≈0.016 at the low extreme" Session 7 reported.
+- `0x145E38` writes those two s16 to `slot+0x3C/+0x3E` and sets dirty `0x800000` = bit 23 =
+  Azahar's `simple_filter_dirty`; its sibling `0x145E98` writes five s16 to `slot+0x40..+0x48` with
+  dirty `0x1000000` = bit 24 `biquad_filter_dirty`. This matches the live partb dump (the "s16 @ +0x3C
+  lanes" were constant per voice because they are filter coefficients).
+- `0x31F95C` is a 256 × 16-byte table `{sin, cos, Δsin, Δcos}` of `2πk/256` (row 0 = `0, 1.0,
+  0.024541, −0.000301` — what the earlier reader saw); `0x211224` returns the interpolated cos column.
+- `Voice+0x38` is the LPF frequency (`0x14C398`, dirty `0x10`), **not** pan.
+
+**The real pan path** (all byte-traced this session):
+1. `0xC0` arm `0x2E35D0`: target `= (s8)(arg − 0x40)` into the pan MoveValue at track `+0x72`.
+2. `SeqTrack::UpdateChannelParam @ 0x201EB4`: current pan byte `v` (interpolated, `0x201FB4..0x201FCC`),
+   `p = clamp(v · (1/63), −1, 1)` (`0x201FD4..0x202000`, literal `0x3C820821` = 0.015873), then
+   `chPan = trackExtPan(+0x10) + playerPan(+0x1C) + p · trackPanRange(+0x18, init 1.0) ·
+   playerPanRange(+0x5C, init 1.0)` → `ch+0xD4` (`0x202124`).
+3. `Channel::Update` (`0x149FB8..0x14A0AC`): `voicePan = ch+0x104 (init/note pan) + ch+0xD4`
+   (+ LFO when the LFO target is 2) → **`Voice::SetPan @ 0x210970`** (`Voice+0x30`, dirty `8`).
+4. Dirty `8` → `0x14C48C` → per DSP source **`0x14DEF4`** builds a 3×4 f32 gain matrix → `0x14E944` /
+   `0x14E970` copy it in order to the DSP-source shadow → `0x145F0C` scales all 12 by the voice
+   volume, order preserved → **`0x1487B4`** copies them half-word by half-word to `slot+0x04..+0x33`
+   (`gain[3][4]`, Azahar layout) and sets dirty `0xE000000` (gain_0/1/2 dirty, bits 25–27).
+
+`0x14DEF4`, stereo output (`[0x40C778+1] == 1`), pan mode DUAL, one DSP source:
+```
+0x14df10  vldr   s20, [r5, #0x44]        ; main bus send, clamped [0,1]
+0x14df94  ldrb   r1, [r5, #0x2d]         ; pan CURVE (9-way table 0x14DFAC -> {type,0dB,clamp})
+0x14e068  ldrb   r7, [0x40c778, #1]      ; output mode 0 mono / 1 stereo / 2 surround
+0x14e0b4  vldr   s16, [r5, #0x30]        ; p = voice pan
+0x14e110  cmp r6,#0 ; vsubeq s16,s16,s23 ; ; 2-source DUAL: channel 0 gets p-1,
+0x14e11c  cmp r6,#1 ; vaddeq s16,s16,s23 ; ;                channel 1 gets p+1
+0x14e130  bl     0x2103a8                ; s17 = Curve(p)
+0x14e138  vldr   s0, [r8]                ; 0.0  (table 0x328B68 = {0.0, 0.0, 2.0})
+0x14e140  vsub.f32 s0, s0, s16
+0x14e144  bl     0x2103a8                ; s16 = Curve(0 - p)
+0x14e168  vldr   s0, [r8, #4] ; bl 0x210320   ; front = T[0]   = 1.0  (stereo)
+0x14e178  vldr   s0, [r8, #8] ; bl 0x210320   ; rear  = T[256] = 0.0  (stereo)
+0x14e1b8  vmul.f32 s0, s18, s17          ; front*Curve(p)
+0x14e1bc  vmul.f32 s1, s18, s16          ; front*Curve(-p)
+0x14e1cc  vmul.f32 s4, s0, s20           ; -> out[0] = gain[0][0]
+0x14e1d4  vmul.f32 s6, s1, s20           ; -> out[1] = gain[0][1]
+0x14e1fc  vstr s4,[r4] / 0x14e204 vstr s6,[r4,#4]
+```
+`Curve @ 0x2103A8`:
+```
+0x2103bc  clamp s0 to [-1, 1]
+0x2103e0  vadd.f32 s0, s0, s16 ; vmul s18, s0, 0.5      ; x = (p+1)/2
+0x210434  vmla.f32 s17, s18, s0                          ; 0.5 + x*256
+0x210444  ldreq r1,=0x362404 / ldrne r1,=0x3623f8        ; surround / stereo table set
+0x21044c  vcvt.s32.f32 s0, s17                           ; idx = (int)(x*256 + 0.5)
+0x210450  ldr r0, [r1, curveType, lsl #2]                ; table pointer by type
+0x210464  vldr s0, [r0 + idx*4]
+0x21046c  0dB flag: s0 /= T[128]  (vldr s3,[r0,#0x200])
+0x210478  clamp flag: [0,1], else [0,2]
+```
+Tables (all `.rodata`, 257 × f32, values read from the binary and checked numerically, max error
+3e-8):
+
+| set | type | addr | definition | first | T[64] | T[128] | T[192] | last |
+|---|---|---|---|---|---|---|---|---|
+| stereo (`0x3623F8`) | sqrt | `0x326F04` | `sqrt(1−i/256)` | 1.0, 0.99804, 0.99609 | 0.86603 | 0.70711 | 0.5 | 0.08839, 0.0625, 0.0 |
+| | sincos | `0x32770C` | `cos(π/2·i/256)` | 1.0, 0.99998, 0.99992 | 0.92388 | 0.70711 | 0.38268 | 0.01227, 0.00614, 0.0 |
+| | linear | `0x327F14` | `1−i/256` | 1.0, 0.99609, 0.99219 | 0.75 | 0.5 | 0.25 | 0.00781, 0.00391, 0.0 |
+| surround (`0x362404`) | sqrt / sincos / linear | `0x327308` / `0x327B10` / `0x328318` | front half rescaled to start at 0.8, back half as stereo | 0.8, 0.79927 | 0.75355 / 0.75355 / 0.65 | 0.70711 / 0.70711 / 0.5 | as stereo | as stereo |
+
+Pan-curve byte `Voice+0x2D` (jump table `0x14DFAC`): 0 SQRT, 1 SQRT_0dB, 2 SQRT_0dB_CLAMP, 3 SINCOS,
+4 SINCOS_0dB, 5 SINCOS_0dB_CLAMP, 6 LINEAR, 7 LINEAR_0dB, 8 LINEAR_0dB_CLAMP (NW4C `PanCurve` enum
+order). The writer of `Voice+0x2D` was not found (no direct `strb`; it is copied in from the sound's
+parameters) — the **SQRT** default is fixed by the console data, below.
+
+**(a) Formula** (stereo output, DUAL, mono wave, curve SQRT, no 0 dB flag):
+`p = clamp((pan − 64)/63, −1, 1)` (plus init/note/player pan, summed in the same −1..1 domain, then
+re-clamped inside Curve);
+`lane0 = gain[0][0] = T[(int)((p+1)·128 + 0.5)]`, `lane1 = gain[0][1] = T[(int)((1−p)·128 + 0.5)]`,
+`T[i] = sqrt(1 − i/256)`, times main send × voice volume. Constant power, quantized to 257 steps.
+Mono output: both lanes `T[128]` = 0.7071. Stereo waves (DUAL): channel 0 uses `p−1`, channel 1
+`p+1`. BALANCE (`Voice+0x2C == 1`): channel 0 gets only lane 0 = Curve(p), channel 1 only lane 1 =
+Curve(−p).
+
+**(b)** `pan_law.csv` (columns `pan,left,right`, **left := DSP lane 0 = `gain[0][0]`, right := lane
+1 = `gain[0][1]`**), generated by `pan_law.py` from the binary's own table bytes. Spot values:
+pan 0 → (1.0, 0.0); 1 → (1.0, 0.0) (clamp); 32 → (0.868278, 0.496078) = **+4.862 dB**;
+64 → (0.707107, 0.707107); 96 → (0.496078, 0.868278) = **−4.862 dB**; 127 → (0.0, 1.0).
+
+**Check against the console battery:** the measured ±4.83 / 4.82 dB at bytes 32 / 96 match SQRT
+(4.862 dB) and rule out SINCOS (7.807) and LINEAR (9.724). So caesar's sqrt shape is right; the
+residual differences are the engine's `/63` centre (caesar divides by 127, putting its centre at
+64/127) and the 257-step quantization.
+
+**Direction — read this before acting.** The binary sends pan byte 0 (`p = −1`) to **lane 0 =
+`gain[0][0]`** at full gain and lane 1 to zero; no negation exists anywhere on the path (checked:
+`0xC0` arm, UpdateChannelParam, `Channel::Update`, `0x14DEF4`, `0x145F0C`, `0x1487B4` all
+order-preserving). Whether lane 0 is the left speaker is not in this binary. Azahar's HLE mixer maps
+lane 0 to left (precedent), and the engine's own stereo handling agrees: a stereo wave's channel 0,
+and a stereo stream track's channel 0 (`0x192A38`/`0x192AEC`, pan byte 0 → −63/63), are pushed toward
+`p = −1`, i.e. toward lane 0, so lane 0 = left unless every stereo asset plays mirrored. **That says
+pan 0 = LEFT, the opposite of caesar's `9769a96` (pan 0 = right).** Session 7's "pan 0 → right" came
+from the LPF routine and has no binary support. The 2026-07-16 battery (byte 32 quieter on ch0,
+labelled 3DS-left) is the only evidence left for "right"; the rig was signed off as not reversed
+only on 2026-07-19. One listen settles it: a sequence with `0xC0 0` on headphones, or a capture of a
+known left-only stereo stream on the current rig. Confidence: law confirmed in this binary; lane-to-speaker
+mapping precedent only.
+
+Extra: `0xD7` is **span** (surround pan): `sxtb(arg)` (not `arg − 64`), ramped (MoveValue track
+`+0x78`), `/63` clamped to `[0, 2]` (`0x202054..0x20207C`) → `ch+0xD8` → `Voice+0x34` (`0x14C400`). In
+surround output mode it drives `front = Curve2(span)`, `rear = Curve2(2 − span)` (`0x14E18C..0x14E1B4`).
+
+### Q4 — track mute (`0xDD`)
+
+Arm `0x2E3530`: `and r1, r7, #0xff ; mov r0, r8 ; b 0x191ef8` → **`SeqTrack::SetMute @ 0x191EF8`**:
+```
+0x191efc  cmp   r1, #0 ; strbeq r6(=0), [r0, #0x48] ; beq ret   ; 0: mute flag off
+0x191f10  cmp   r1, #1 ; mov r7,#1 ; strbeq r7, [r0,#0x48] ; beq ret ; 1: flag on, notes untouched
+0x191f20  cmp   r1, #2 ; beq mode2
+0x191f28  cmp   r1, #3 ; bne ret                                ; >=4: no-op
+; mode 3:
+0x191f3c  bl    0x2021cc        ; detach channel callback (ch+0x12C/0x130 = 0)
+0x191f4c  bl    0x21ea5c        ; Channel::Stop: free the voice NOW (hard cut)
+0x191f50  ldr   r4, [r4, #0x138] ; loop over track list (head track+0xC4)
+; mode 2:
+0x191f64  bl    0x201eb4        ; UpdateChannelParam (last param push)
+0x191f74  ldrb  r0, [r4, #0xc6] ; if active:
+0x191f80  blne  0x201df8        ;   Channel::Release (state 4, its own release rate)
+0x191fa0  bl    0x2021cc        ; then detach every channel
+0x191fb0  str   r6, [r5, #0xc4] ; modes 2,3: channel list = NULL
+0x191fb4  strb  r7, [r5, #0x48] ; mute flag = 1
+```
+Mute flag = track `+0x48`. Its only reader in the parser is the note path (`0x2E3D18`): a muted
+track **skips NoteOn but still applies note-wait**, so timing is unchanged. Mode 1 leaves sounding
+notes alone (they keep receiving volume/pan updates). Mode 2 releases them with their normal release
+and detaches them, so later track volume/pan changes no longer reach the tails. Mode 3 cuts them at
+once. The code matches NW4R `SetMute`. Confidence: confirmed; eShop `0x2D41B4` same structure.
+
+### Q5 — damper (`0xDF`) and portamento switch (`0xCE`)
+
+```
+0x2e32fc  and    r0, r7, #0xff
+0x2e36e4  cmp    r0, #0x40 ; movhs r0,#1 ; movlo r0,#0 ; strb r0,[r4,#0x30]   ; 0xDF: (arg&0xFF) >= 64 -> track+0x4C
+0x2e3754  cmp    r7, #0    ; movne r0,#1 ; moveq r0,#0 ; strb r0,[r4,#0x2f]   ; 0xCE: arg != 0      -> track+0x4B
+```
+Damper effect (`UpdateChannelLength`, `0x191B9C`): a note whose length hits 0 is released only if the
+damper is off; because the length counter stays at 0, the next tick after damper-off releases the
+held notes. Confidence: confirmed (System Settings `0x23FED4` identical).
+
+### Q6 — portamento start key (`0xC9`)
+
+```
+0x2e373c  ldrb   r0, [r4, #0x6c]     ; transpose (track+0x88)
+0x2e3740  mov    r1, #1
+0x2e3744  strb   r1, [r4, #0x2f]     ; porta ON (track+0x4B)
+0x2e3748  add    r0, r0, r7
+0x2e374c  strb   r0, [r4, #0x6e]     ; portaKey (track+0x8A) = transpose + arg
+```
+NoteOn (`0x191DBC..0x191E50`): if porta on, `sweep += portaKey − key`; porta time 0 → sweep over the
+note length in ticks (`0x193E94(ch, length, 0)`), else `((time² · |sweep|) >> 5) · 5` ms
+(`0x191DEC..0x191E28`); then **unconditionally `strb key, [track,#0x8A]`** (`0x191E50`). Writers of
+track `+0x4B` in the whole sound module: `InitParam 0x192020` (0), `0xC9` (1), `0xCE` (arg≠0) — **the
+flag is sticky** until `0xCE 0`, and the origin becomes the last note's key after every note
+(default 60, `InitParam 0x1920A8`). caesar's current model matches. Confidence: confirmed.
+
+### Q7 — timed ramps (`_t`) and how track values move
+
+`MoveValue` = `{u8/s8 start, target; s16 duration; s16 counter}`. `SetTarget` is inlined per arm
+(`0x2E3540` volume, `0x2E35A8` bend, `0x2E35D0` pan, `0x2E35F8` span):
+```
+0x2e3548  ldrsh r0,[r4,#4] ; ldrsh r1,[r4,#2] ; cmp r0,r1   ; counter vs duration
+0x2e3558  ldrbge r0,[r4,#1]                                ; done -> current = target
+0x2e3560  r2 = target - start ; r0 = r2*counter ; bl 0x236de0 (sdiv by duration) ; + start
+0x2e357c  strb r0,[r4]  ; start  = current (integer)
+0x2e3580  strh r5,[r4,#4] ; counter = 0
+0x2e3584  strb r8,[r4,#1] ; target = new value
+0x2e3588  strh r7,[r4,#2] ; duration = arg2 (the _t time)
+```
+`ParseNextTick @ 0x1918E8` advances the four counters (`+0x6C` vol, `+0x72` pan, `+0x78` span,
+`+0x7E` bend) by one **per sequence tick** (`0x191900..0x19195C`), and `UpdateChannelParam` reads
+`start + (target−start)·counter/duration` with integer division (`0x201ED8..0x201F04`, etc.). So the
+interpolation is **linear in the stored control byte, integer-quantized, stepping once per tick**.
+Volume then becomes an amplitude, not dB: `(vol · expression(+0x84) · playerVol(+0x70) /127³)²` ×
+player/track float volumes (`0x201F20..0x201F4C`, literal `1/2048383`). Pan goes through the `/63`
+position and the Curve table (Q3). Only `0xC0/0xC1/0xC4/0xD7` ramp; on other commands the `_t` time is
+read and ignored. Confidence: confirmed.
+
+### Q8 — envelope attack
+
+`EnvGenerator::Init @ 0x190564`, called only from `Channel::Start` (`0x194064..0x194070`):
+```
+0x194064  ldr    r0, =0x328840 ; vldr s0,[r0]   ; -90.4f (the word just before DecibelSquareTable)
+0x190568  mov    r1, #0 ; strb r1, [r0]         ; state 0 = attack
+0x190570  vmul.f32 s0, s0, #10.0
+0x190574  vstr   s0, [r0, #4]                   ; value = -904  (units: 0.1 dB)
+```
+`EnvGenerator::Update @ 0x14B064(env, msec)`, state jump table `0x14B074` = {0 `0x14B088` attack,
+1 `0x14B0E0` hold, 2 `0x14B104` decay, 3 `0x14B070` sustain, 4 `0x14B150` release}:
+```
+0x14b088  add  r3, r1, #1 ; …                   ; loop msec times:
+0x14b09c  vldr s0,[r0,#4] ; vmul s0,s0,s1(rate +0x10) ; vstr
+0x14b0ac  cmp  r2(bits), #0xbd000000 ; bhs next ; ; still <= -1/32  -> keep attacking
+0x14b0b4  value = 0 ; state = 1 ; holdCounter(+0x16) = hold(+0x14)
+```
+`GetValue @ 0x14C64C` returns `value · 0.1` (dB), or 0 dB in attack with rate 0 (byte 127).
+`Channel::Update` calls `Update(env, 5)` (`0x14A030 mov r1,#5`), so each channel update advances the
+envelope **5 ms**, and the attack multiplies **once per ms** inside it. (LFO and sweep advance by the same
+hard-coded 5, `0x14A00C`/`0x14A024`.) How often `Channel::Update` runs was not traced. dB→amplitude is
+the table `0x325FF0` indexed `(int)(dB·10)+904`, clamped `[−90.4, +6]`, `T[0] = 0.0`, `T[904] = 1.0`
+(`0x14B338`). A releasing channel stops when `GetValue < −90.4` (`0x149E94..0x149EA0`).
+**caesar today: start −2000 → should be −904; attack-done test −1/32 is right in the same 0.1 dB
+units.** Confidence: confirmed.
+
+### Q9 — envelope object layout
+
+Envelope = Channel `+0x90` (setters called with `r0 = ch+0x90`). From `Update` and the setters:
+`+0x0` u8 state, `+0x4` f32 value (0.1 dB), **`+0x8` f32 decay rate** (`0x201D60`; used by state 2
+`0x14B114 vldr s2,[r0,#8]`), **`+0xC` f32 release rate** (`0x201E3C`; used by state 4
+`0x14B158 vldr s2,[r0,#0xc]`), `+0x10` f32 attack coefficient (`0x201DD8`, `attackTable[byte]`),
+`+0x14` u16 hold ms (`0x201D40`: `(h+1)²/4`), `+0x16` u16 hold counter, `+0x18` u8 sustain
+(DecibelSquareTable index, decay floor at `0x14B10C..0x14B13C`). Decay/release no longer
+"unconfirmed". Confidence: confirmed.
+
+### Q10 — other command arms caesar drops
+
+| op | arm | arg | effect |
+|---|---|---|---|
+| `0xB3` vel range | `0x2E337C` `strbeq → track+0x85` | u8, default 127 | NoteOn `vel = vel·range/127` (`0x191BE4..0x191C20`, magic `0x81020409`) |
+| `0xFB` env reset | `0x2E36B8` | none | track `+0x8C..+0x8F` (A/D/S/R overrides) = `0xFF`, `+0x90` hold = `0x00FF`; NoteOn applies an override only if `<= 0x7F` (`0x191D6C..0x191DB8`) ⇒ back to instrument values |
+| `0xDB` main send | `0x2E379C` `strb → track+0x92` | u8, default 127 | `ch+0xE4 = byte/127 − 1 + player+0x30` (`0x20209C..0x2020D4`, `0x202140`) |
+| `0xD9` / `0xDA` fx send A / B | `0x2E33FC` / `0x2E3794` → `+0x93` / `+0x94` | u8 | `ch+0xE8/+0xEC = byte/127 + playerFx[i]` (loop `0x2020D8..0x202108`) |
+| `0xDE` fx send C | jump-table slot → `0x2E3368` | u8 consumed | **no-op** in this build (only two fx buses) |
+| `0xB4` biquad type | `0x2E3388` `strb → track+0x95` | u8 | `0x193EAC(ch, type, value)` unless the player overrides (`0x202088..0x2020B0`) |
+| `0xB5` biquad value | `0x2E377C` | u8 | `track+0x9C = arg · (1/127)` (`0x3C010204`) |
+| `0xC6` priority | `0x2E363C` `strb → track+0x89` | u8, default 64 | note priority = `player+0x71 + track+0x89` (`0x191CEC..0x191CFC`) |
+
+Also read: `0xC8` tie and `0xB2` mono (on) call `ReleaseAllChannel(-1)` + `FreeAllChannel`
+(`0x2E36F8..0x2E3738`); `0xD8` LPF = `(arg−64)/64` → `+0x98`; `0xE3` sweep = `s16 · 1/64`; `0xCA`
+depth = `arg/128`; `0xCB` speed = `arg · 0.390625`; `0xE0` delay = `arg · 5`; `0xBF` front-bypass
+flag; `0xE1` tempo clamp `[0, 1023]`. Confidence: confirmed.
+
+### Q11 — voice allocation
+
+`Voice::Alloc @ 0x14EAA4` clamps the channel count to **[1, 2]** (`cmp r1,#2 ; movgt r7,#2 … movlt
+r7,#1`) and allocates **one DSP source per channel** (`0x14ED38` each, stored at `Voice+0` / `+4`,
+count `+8`; stereo retries through `0x14F1B8` on failure). So mono = 1 source, stereo = 2, 3+ channel
+waves use the first two. The caller clamps first as well (`0x192370 cmp r0,#2 ; movgt`). Priority:
+upper layer stores `prio & 0xFF` (`0x14D86C`); the lower layer gets `usat(prio, 15)` (`0x14EADC`) and
+refuses to steal a source whose priority is `0x7FFF` (`0x14F428..0x14F430`). Sequence note priority is
+`playerPrio + trackPrio` (≤ 382), so **no sequence value reaches 0x7FFF**; nothing in the sequence path
+means "never steal". Confidence: confirmed.
+
+### Corrections to earlier sessions
+
+- **Session 7 (pan), wrong in substance:** `0x14AFB8` is the one-pole LPF coefficient routine;
+  `0x14B174` maps the LPF float `Voice+0x38` to a cutoff in Hz using `0x325B90` (u16 Hz, not an
+  exponential pan table); `0x145E38` writes `simple_filter` b0/a1 (`slot+0x3C/+0x3E`, dirty bit 23)
+  and `0x145E98` the biquad (`+0x40..+0x48`, bit 24). `0x14C398` sets the LPF, not pan. The real pan
+  is `Voice::SetPan @ 0x210970` (`Voice+0x30`) → `0x14DEF4` → `gain[0][*]` at `slot+0x04` via
+  `0x1487B4` (bits 25–27). The pan **direction** verdict and the "linear crossfade" law therefore have
+  no binary basis; the law is sqrt (Q3). `0x31F95C` is a sin/cos/slope table, not a plain cosine table.
+- **Concrete-artifacts table:** `0x201CD0` is not `EnvGenerator::Init` (it is also called from the
+  SeqPlayer init `0x1933B4` and initializes a shared parameter block); the envelope init is `0x190564`.
+- **Session 3:** the per-note channel clamp is ≤ 2 (mono/stereo), not "≤ 3".
+- **"Still open" item "confirm decay-vs-release object offsets"** is now closed (Q9).
+
+### Not reached / left open
+
+- Writer of the pan-curve byte `Voice+0x2D` and pan-mode `+0x2C` (default inferred SQRT from the
+  console data, not read).
+- Composition of `ch+0x104` (init pan `0xDC` + instrument note pan) not traced.
+- How often `Channel::Update` runs per DSP frame.
+- Meaning of channel `+0x128` (key-group-like exclusive release on note-on) not tied to a bank field.
 
 ## Still open
 

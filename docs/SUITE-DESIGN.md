@@ -117,9 +117,9 @@ decompilation is a strong crib for it. Verified verbatim in `doldecomp/ogws`:
   Voice `+0x40`, masked `& 0xFF` (full **0..255**, *not* coarsened). The pool is **24 voices**:
   the upper layer computes `count = poolSize / 0x60` and its config word at `.data 0x354DD4`
   reads `0x18` = 24; a lower DSP-source pool (`0x14F3F4`) hardcodes 24 to match the DSP's 24
-  hardware sources, gated by `popcount(bitmask) == 0x18`. A note draws **1–3 DSP sources**
-  (mono/stereo/3ch). caesar discards note priority entirely today, so any dense passage plays
-  the wrong notes. Highest-payoff runtime feature — and now a *solved, bounded* port, which is
+  hardware sources, gated by `popcount(bitmask) == 0x18`. A note draws **1 or 2 DSP sources**
+  (one per wave channel, clamped to 2: handoff Session 8). The converter cannot express note
+  priority; caesar-play has modelled the priority pool since stage 2, one slot per note. Highest-payoff runtime feature — and now a *solved, bounded* port, which is
   the evidence that the rest of the runtime is a port too. Full addresses in
   `NW4C-disasm-handoff.md` §"Session 3".
 - **Variables / conditionals** — `snd_MmlParser.cpp`: `MML_EXECIF` sets `doExecCommand = cmpFlag`;
@@ -177,9 +177,9 @@ vendored writers (`libsmfc`, `sf2cute`) are C/C++. Steps, each keeping the exist
    into a `ParseContext` passed by reference. Mechanical, output-preserving; unlocks
    reentrancy and parallelism.
 2. Kill the disk round-trip: `Cwav` retains decoded PCM + loop points; `Cbnk` reads them from
-   the live object instead of re-opening the `.wav` it just wrote (`Cbnk.cpp:213-293`). Keep
+   the live object instead of re-opening the `.wav` it just wrote (in `Cbnk::Export`). Keep
    *writing* the `.wav` as user output. Verify sample-for-sample — the `smpl`-chunk loop
-   recovery at `Cbnk.cpp:257-293` has quirks the direct path must reproduce exactly.
+   recovery in `Cbnk::Export` has quirks the direct path must reproduce exactly.
 3. Promote the half-existing structs (`CbnkCwav`, `CbnkNote`, `CseqCmd`) into a lossless model;
    split parsers (bytes → model, no I/O, no globals) from exporters (model → SF2/MIDI).
 4. Split a `caesar_core` static library from the CLI.
