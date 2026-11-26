@@ -62,6 +62,6 @@ robocopy /tmp/teakra E:\GitHub\caesar\tools\dsp-oracle\external\teakra /E \
 Then re-confirm the standalone build:
 
 ```sh
-cmake -S tools/dsp-oracle -B tools/dsp-oracle/build -G "Visual Studio 17 2022" -A x64
+cmake -S tools/dsp-oracle -B tools/dsp-oracle/build -G "Visual Studio 18 2026" -A x64
 cmake --build tools/dsp-oracle/build --config Release
 ```

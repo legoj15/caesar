@@ -16,9 +16,11 @@ House rules:
   bytes unchanged; stderr/UX/build only) or which output types change (e.g.
   `changes .mid only`). This mirrors the project's byte-identical A/B
   verification discipline.
-- Cutting a release: rename `[Unreleased]` to `[X.Y.Z] — YYYY-MM-DD`, start a
-  fresh empty `[Unreleased]` above it, update the compare links at the bottom,
-  then push the tag.
+- Cutting a release: bump `project(... VERSION X.Y.Z ...)` in `CMakeLists.txt`
+  (it is what `--version` prints), rename `[Unreleased]` to
+  `[X.Y.Z] — YYYY-MM-DD`, start a fresh empty `[Unreleased]` above it, update
+  the compare links at the bottom, then push the tag. The release workflow
+  refuses a tag that disagrees with either the CMake version or the changelog.
 
 ## [Unreleased]
 
@@ -134,133 +136,6 @@ House rules:
   a `vol` column between `start` and `name`. Output-identical everywhere else
   (extraction and `.wav` renders unchanged; only `caesar-play --list` stdout
   gains a column).
-
-### Fixed
-
-- **`caesar-play` no longer re-parses an unbuildable bank on every note.** A
-  bank that a mid-sequence `0xB6` switch selects but that is external, or that
-  fails to parse, is now remembered as such, so it is looked up once per
-  sequence instead of once per note. Renders and the `--trace`/`--zones` tables
-  are identical: the same notes drop for the same reason. The one visible
-  difference is on stderr, where a bank that fails to parse now prints its
-  error block once per sequence, not once per note.
-
-- **Builds again with GCC 15.** The Linux CI job had been failing since the
-  hosted runners moved to Ubuntu 26.04, because neither vendored library
-  compiled there: libsmfc's header defines `bool` with a typedef, which C23
-  (GCC 15's default dialect) rejects, and about twenty sf2cute headers use
-  `uint16_t` and friends without including `<cstdint>`, which libstdc++ 15 no
-  longer brings in through other headers. The build now pins libsmfc to C99 and
-  force-includes `<cstdint>` for sf2cute on non-MSVC compilers; the vendored
-  sources are untouched. Build only; output-identical (MSVC gets no new flag).
-
-- **Sequences of an archive without a string table now bind to their own
-  bank.** The sound record's symbol-index word was only consumed when the
-  archive had a string table, so on a table-less archive the bank reference was
-  read 4 bytes short and every sequence got bank position 1. On Kid Icarus:
-  Uprising's shared archive all 246 extracted sequences landed under one bank
-  folder and `caesar-play` dropped 376 of 451 notes; they now spread over 18
-  bank folders and 7 notes drop. Archives with a string table are output-identical;
-  for table-less archives `.bcseq`/`.mid` outputs move to the right `BANK_n`
-  folder, convert against the right bank, `caesar-play` renders change, and the
-  `-w` position printed for a skipped stream or wave-sound record moves 4 bytes
-  onto the record's type field. A sequence whose bank index is past the bank
-  table is now a parse error instead of an unchecked read.
-
-- **`tools/capture-cartridge/check_prediction_v2.py` pan gate un-staled.** The
-  track-A pan check predated the console-confirmed pan-direction inversion
-  (player fix `9769a96`, byte 0 → RIGHT) and failed correct renders; it now
-  asserts the monotone-increasing L−R split. Verification tooling only;
-  output-identical.
-- **`caesar-play` — the portamento byte→rate law is now `1/byte²` (console
-  battery v2).** The `aafb2f3` provisional law made the glide rate `∝ 1/byte`
-  (anchored byte 48 = 2.841 st/s). Battery v2 (2026-07-15, both agents,
-  blind-cross-verified) pinned the law at **three** points — byte 24/48/96 =
-  **11.49/2.84/0.713 st/s** — which is rate **∝ 1/byte²** (byte²·rate ≈ 6578,
-  constant to ±0.6%); the `1/byte` form predicts 5.68/1.42 st/s at byte 24/96
-  (2× wrong). The law is now `rate = 2.841·(48/byte)²` st/s (time-per-semitone
-  ∝ byte²). The distance law (duration ∝ pitch distance) and the byte-48 = 2.841
-  st/s anchor were already confirmed — only the byte→rate exponent changes. Byte
-  0 (portamento off) stays instant. Changes portamento `caesar-play` `.wav`
-  renders only; converter outputs identical (play-goldens byte-identical — no
-  pinned sequence uses portamento; both New 3DS console-tolerance captures PASS).
-- **`caesar-play` — the LFO rate constant is ~5.11× faster (console battery
-  v2).** `kLfoRateHz` was a flagged `5/64` (0.078 Hz/unit) NW4R-precedent guess.
-  Battery v2 (2026-07-15, two independent agents, FM-sideband spacing,
-  blind-cross-verified) measured vibrato at **19.17 Hz at rate byte 48 and
-  38.31 Hz at byte 96** — rate ∝ byte (exact 2× doubling) but 5.11× faster than
-  the model. The constant is now the exact closed form `kNativeRate ÷ (512 ×
-  kFrameSamples)` = 32728/81920 = **0.3995 Hz/unit** (the LFO advances byte/512
-  of a cycle per 160-sample DSP frame at 32728 Hz; predicts 19.176/38.35 Hz at
-  byte 48/96, ≤0.04% error). The rate ∝ byte law is unchanged; only the
-  constant. Changes vibrato/LFO-modulated `caesar-play` `.wav` renders (CC1/
-  pitch/etc. gated on the `0xCC` LFO target); converter outputs identical
-  (play-goldens re-pinned; both New 3DS console-tolerance captures PASS).
-- **`caesar-play` — the `0xD8` low-pass byte-48 corner is re-anchored to
-  ~5.15 kHz (battery v2).** The shipped byte-48 anchor of 4.1 kHz came from
-  battery v1, which undershot. Battery v2 (2026-07-15 stereo) reads the byte-48
-  −3 dB corner at **≈5.1 kHz** (5.06–5.22 kHz across passes; the more defensible
-  −3 dB crossing ≈5150 Hz, so `kLpfByte48Hz` moves 4100 → 5150). The
-  187.5-cents/unit slope and the 1-pole order are confirmed — re-anchoring to
-  5150 also fits byte-24 ≈400 Hz and byte-40 ≈2.1 kHz. Makes the `0xD8`-filtered
-  voices brighter; changes LPF'd `caesar-play` `.wav` renders only; converter
-  outputs identical (play-goldens re-pinned; both New 3DS console-tolerance
-  captures PASS).
-- **`caesar-play` — the pan law is now constant-power sqrt with the console's
-  L/R direction.** The stereo pan used an equal-power `cos`/`sin` split; the
-  console battery v2 (2026-07-15 stereo, both passes ≤0.01 dB apart) measured a
-  **constant-power sqrt** split — byte 32 = −4.83 dB, byte 96 = +4.82 dB L/R,
-  fit by sqrt to **0.10 dB** where `cos`/`sin` misses by 2.91 dB — and that the
-  **direction is inverted**: byte 0 → RIGHT, byte 127 → LEFT (byte 64 → both
-  √0.5). The sqrt law is corroborated by the disasm (the vsqrt pan routine at
-  `0x14AFC8`); the L/R direction rests on the console split sign plus the rig's
-  ch0 = 3DS-left labeling (flagged for a one-probe re-confirm). Changes every
-  non-center-panned stereo `caesar-play` `.wav` render: the L/R spread narrows
-  ~2.9 dB at the extremes **and mirrors**; loudness is preserved (both laws are
-  constant-power). Converter outputs identical (play-goldens re-pinned; both
-  New 3DS console-tolerance captures PASS).
-- **`caesar-play` — the voice low-pass filter is retuned and softened to
-  1-pole.** The `0xD8` LPF was an RBJ 2nd-order biquad placing byte 48 at
-  2,890 Hz with a 12 dB/oct slope. The console battery (2026-07-14) measured
-  byte 48 at **≈4.1 kHz with a ~6–7 dB/oct (1-pole) slope** — half an octave
-  too dark and twice too steep. The byte→corner curve is re-anchored on the
-  measured point (byte 48 = 4.1 kHz, the 187.5-cents/unit slope kept and
-  flagged for battery v2) and the topology is now a bilinear-transform 1-pole
-  low-pass (reusing the biquad state with `b2 = a2 = 0`). This lifts the
-  LPF'd `SE_NEW_SLIDE_MAP` **+5.7 dB RMS (+4.8 dB peak)** while the unfiltered
-  `SE_NEW_DRUM01` is unchanged (0.0 dB), closing most of the battery-A finding
-  that the slide rendered quiet relative to the drums. Changes `caesar-play` `.wav` renders only; converter
-  outputs identical (play-goldens re-pinned; both New 3DS console-tolerance
-  captures PASS).
-- **`caesar-play` — portamento is now a constant-rate, distance-proportional
-  glide.** The `0xCF` glide was a fixed full-distance glide over
-  `portaTime × samplesPerTick` (distance-independent, ~17× too fast on the
-  measured interval). The console battery (2026-07-14, KEY_FLY) measured a
-  constant-rate, linear-in-cents glide of **2.841 st/s at time byte 48**
-  (0.352 s/semitone, R²=0.99998), so the duration is now `|distance| / rate`.
-  The `portaTime → rate` law is a **provisional single-point fit**
-  (seconds-per-semitone linear in the time byte, anchored so byte 48 = 2.841
-  st/s; monotonic and tempo-independent), pending battery v2's second capture
-  point. Byte 0 (portamento off) stays instant. Changes `caesar-play` `.wav`
-  renders only; converter outputs identical (play-goldens re-pinned; both New
-  3DS console-tolerance captures PASS).
-- **`caesar-play` — the decibel-domain divisor: volume/expression/sustain bytes
-  now map to `(v/127)²` amplitude and decay/release run at their true dB rate.**
-  `gainFromValue` applied the NW4C `DecibelSquareTable` as `10^(value/400)`
-  (byte-linear amplitude); the engine applies `value/10` as plain dB —
-  `10^(value/200)`. Diagnosed from a user report that `SEQ_SD_BGM_RESULT`
-  (Mii Plaza DLC `mgExp`) buried its kick drum: the accompaniment tracks ride
-  expression bytes 74/83/59 and each played 3.7–6.7 dB too loud. The fix lands
-  kick prominence within ~1 dB of the console capture (was 3.4 dB under), makes
-  the player's volume law agree with the SF2 exporter's `ConvertVolume` and the
-  console-confirmed vel² law, and closes the capture battery's "decay dynamics
-  ×2" finding (−188 dB/s modelled vs −174 measured) without touching the
-  disasm-verbatim `calcRelease` rates. Changes `caesar-play` renders only;
-  converter outputs identical (play-goldens re-pinned; both New 3DS
-  console-tolerance captures PASS).
-
-### Added
-
 - **`tools/capture-cartridge` — the console calibration cartridge builder.**
   Surgically patches a retail `MeetSound.bcsar` (same-size, in-place, by-name
   lookup; three byte regions) so StreetPass Mii Plaza's `BGM_MAIN_Mii_Only_One`
@@ -609,6 +484,128 @@ House rules:
   goldens byte-identical.)
 
 ### Fixed
+
+- **`caesar-play` no longer re-parses an unbuildable bank on every note.** A
+  bank that a mid-sequence `0xB6` switch selects but that is external, or that
+  fails to parse, is now remembered as such, so it is looked up once per
+  sequence instead of once per note. Renders and the `--trace`/`--zones` tables
+  are identical: the same notes drop for the same reason. The one visible
+  difference is on stderr, where a bank that fails to parse now prints its
+  error block once per sequence, not once per note.
+
+- **Builds again with GCC 15.** The Linux CI job had been failing since the
+  hosted runners moved to Ubuntu 26.04, because neither vendored library
+  compiled there: libsmfc's header defines `bool` with a typedef, which C23
+  (GCC 15's default dialect) rejects, and about twenty sf2cute headers use
+  `uint16_t` and friends without including `<cstdint>`, which libstdc++ 15 no
+  longer brings in through other headers. The build now pins libsmfc to C99 and
+  force-includes `<cstdint>` for sf2cute on non-MSVC compilers; the vendored
+  sources are untouched. Build only; output-identical (MSVC gets no new flag).
+
+- **Sequences of an archive without a string table now bind to their own
+  bank.** The sound record's symbol-index word was only consumed when the
+  archive had a string table, so on a table-less archive the bank reference was
+  read 4 bytes short and every sequence got bank position 1. On Kid Icarus:
+  Uprising's shared archive all 246 extracted sequences landed under one bank
+  folder and `caesar-play` dropped 376 of 451 notes; they now spread over 18
+  bank folders and 7 notes drop. Archives with a string table are output-identical;
+  for table-less archives `.bcseq`/`.mid` outputs move to the right `BANK_n`
+  folder, convert against the right bank, `caesar-play` renders change, and the
+  `-w` position printed for a skipped stream or wave-sound record moves 4 bytes
+  onto the record's type field. A sequence whose bank index is past the bank
+  table is now a parse error instead of an unchecked read.
+
+- **`tools/capture-cartridge/check_prediction_v2.py` pan gate un-staled.** The
+  track-A pan check predated the console-confirmed pan-direction inversion
+  (player fix `9769a96`, byte 0 → RIGHT) and failed correct renders; it now
+  asserts the monotone-increasing L−R split. Verification tooling only;
+  output-identical.
+- **`caesar-play` — the portamento byte→rate law is now `1/byte²` (console
+  battery v2).** The `aafb2f3` provisional law made the glide rate `∝ 1/byte`
+  (anchored byte 48 = 2.841 st/s). Battery v2 (2026-07-15, both agents,
+  blind-cross-verified) pinned the law at **three** points — byte 24/48/96 =
+  **11.49/2.84/0.713 st/s** — which is rate **∝ 1/byte²** (byte²·rate ≈ 6578,
+  constant to ±0.6%); the `1/byte` form predicts 5.68/1.42 st/s at byte 24/96
+  (2× wrong). The law is now `rate = 2.841·(48/byte)²` st/s (time-per-semitone
+  ∝ byte²). The distance law (duration ∝ pitch distance) and the byte-48 = 2.841
+  st/s anchor were already confirmed — only the byte→rate exponent changes. Byte
+  0 (portamento off) stays instant. Changes portamento `caesar-play` `.wav`
+  renders only; converter outputs identical (play-goldens byte-identical — no
+  pinned sequence uses portamento; both New 3DS console-tolerance captures PASS).
+- **`caesar-play` — the LFO rate constant is ~5.11× faster (console battery
+  v2).** `kLfoRateHz` was a flagged `5/64` (0.078 Hz/unit) NW4R-precedent guess.
+  Battery v2 (2026-07-15, two independent agents, FM-sideband spacing,
+  blind-cross-verified) measured vibrato at **19.17 Hz at rate byte 48 and
+  38.31 Hz at byte 96** — rate ∝ byte (exact 2× doubling) but 5.11× faster than
+  the model. The constant is now the exact closed form `kNativeRate ÷ (512 ×
+  kFrameSamples)` = 32728/81920 = **0.3995 Hz/unit** (the LFO advances byte/512
+  of a cycle per 160-sample DSP frame at 32728 Hz; predicts 19.176/38.35 Hz at
+  byte 48/96, ≤0.04% error). The rate ∝ byte law is unchanged; only the
+  constant. Changes vibrato/LFO-modulated `caesar-play` `.wav` renders (CC1/
+  pitch/etc. gated on the `0xCC` LFO target); converter outputs identical
+  (play-goldens re-pinned; both New 3DS console-tolerance captures PASS).
+- **`caesar-play` — the `0xD8` low-pass byte-48 corner is re-anchored to
+  ~5.15 kHz (battery v2).** The shipped byte-48 anchor of 4.1 kHz came from
+  battery v1, which undershot. Battery v2 (2026-07-15 stereo) reads the byte-48
+  −3 dB corner at **≈5.1 kHz** (5.06–5.22 kHz across passes; the more defensible
+  −3 dB crossing ≈5150 Hz, so `kLpfByte48Hz` moves 4100 → 5150). The
+  187.5-cents/unit slope and the 1-pole order are confirmed — re-anchoring to
+  5150 also fits byte-24 ≈400 Hz and byte-40 ≈2.1 kHz. Makes the `0xD8`-filtered
+  voices brighter; changes LPF'd `caesar-play` `.wav` renders only; converter
+  outputs identical (play-goldens re-pinned; both New 3DS console-tolerance
+  captures PASS).
+- **`caesar-play` — the pan law is now constant-power sqrt with the console's
+  L/R direction.** The stereo pan used an equal-power `cos`/`sin` split; the
+  console battery v2 (2026-07-15 stereo, both passes ≤0.01 dB apart) measured a
+  **constant-power sqrt** split — byte 32 = −4.83 dB, byte 96 = +4.82 dB L/R,
+  fit by sqrt to **0.10 dB** where `cos`/`sin` misses by 2.91 dB — and that the
+  **direction is inverted**: byte 0 → RIGHT, byte 127 → LEFT (byte 64 → both
+  √0.5). The sqrt law is corroborated by the disasm (the vsqrt pan routine at
+  `0x14AFC8`); the L/R direction rests on the console split sign plus the rig's
+  ch0 = 3DS-left labeling (flagged for a one-probe re-confirm). Changes every
+  non-center-panned stereo `caesar-play` `.wav` render: the L/R spread narrows
+  ~2.9 dB at the extremes **and mirrors**; loudness is preserved (both laws are
+  constant-power). Converter outputs identical (play-goldens re-pinned; both
+  New 3DS console-tolerance captures PASS).
+- **`caesar-play` — the voice low-pass filter is retuned and softened to
+  1-pole.** The `0xD8` LPF was an RBJ 2nd-order biquad placing byte 48 at
+  2,890 Hz with a 12 dB/oct slope. The console battery (2026-07-14) measured
+  byte 48 at **≈4.1 kHz with a ~6–7 dB/oct (1-pole) slope** — half an octave
+  too dark and twice too steep. The byte→corner curve is re-anchored on the
+  measured point (byte 48 = 4.1 kHz, the 187.5-cents/unit slope kept and
+  flagged for battery v2) and the topology is now a bilinear-transform 1-pole
+  low-pass (reusing the biquad state with `b2 = a2 = 0`). This lifts the
+  LPF'd `SE_NEW_SLIDE_MAP` **+5.7 dB RMS (+4.8 dB peak)** while the unfiltered
+  `SE_NEW_DRUM01` is unchanged (0.0 dB), closing most of the battery-A finding
+  that the slide rendered quiet relative to the drums. Changes `caesar-play` `.wav` renders only; converter
+  outputs identical (play-goldens re-pinned; both New 3DS console-tolerance
+  captures PASS).
+- **`caesar-play` — portamento is now a constant-rate, distance-proportional
+  glide.** The `0xCF` glide was a fixed full-distance glide over
+  `portaTime × samplesPerTick` (distance-independent, ~17× too fast on the
+  measured interval). The console battery (2026-07-14, KEY_FLY) measured a
+  constant-rate, linear-in-cents glide of **2.841 st/s at time byte 48**
+  (0.352 s/semitone, R²=0.99998), so the duration is now `|distance| / rate`.
+  The `portaTime → rate` law is a **provisional single-point fit**
+  (seconds-per-semitone linear in the time byte, anchored so byte 48 = 2.841
+  st/s; monotonic and tempo-independent), pending battery v2's second capture
+  point. Byte 0 (portamento off) stays instant. Changes `caesar-play` `.wav`
+  renders only; converter outputs identical (play-goldens re-pinned; both New
+  3DS console-tolerance captures PASS).
+- **`caesar-play` — the decibel-domain divisor: volume/expression/sustain bytes
+  now map to `(v/127)²` amplitude and decay/release run at their true dB rate.**
+  `gainFromValue` applied the NW4C `DecibelSquareTable` as `10^(value/400)`
+  (byte-linear amplitude); the engine applies `value/10` as plain dB —
+  `10^(value/200)`. Diagnosed from a user report that `SEQ_SD_BGM_RESULT`
+  (Mii Plaza DLC `mgExp`) buried its kick drum: the accompaniment tracks ride
+  expression bytes 74/83/59 and each played 3.7–6.7 dB too loud. The fix lands
+  kick prominence within ~1 dB of the console capture (was 3.4 dB under), makes
+  the player's volume law agree with the SF2 exporter's `ConvertVolume` and the
+  console-confirmed vel² law, and closes the capture battery's "decay dynamics
+  ×2" finding (−188 dB/s modelled vs −174 measured) without touching the
+  disasm-verbatim `calcRelease` rates. Changes `caesar-play` renders only;
+  converter outputs identical (play-goldens re-pinned; both New 3DS
+  console-tolerance captures PASS).
 
 - **`caesar-play`: the per-sound INFO volume byte now reaches the mix.** Every
   CSAR sound entry carries a designer-set volume (low byte of the retained

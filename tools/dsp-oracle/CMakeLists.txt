@@ -2,7 +2,7 @@
 # CMakeLists; the DSP oracle is an offline measuring instrument and stays out
 # of caesar's build and CI. Configure/build it by pointing CMake directly here:
 #
-#   cmake -S tools/dsp-oracle -B tools/dsp-oracle/build -G "Visual Studio 17 2022" -A x64
+#   cmake -S tools/dsp-oracle -B tools/dsp-oracle/build -G "Visual Studio 18 2026" -A x64
 #   cmake --build tools/dsp-oracle/build --config Release
 #
 cmake_minimum_required(VERSION 3.14)

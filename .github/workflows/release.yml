@@ -12,8 +12,38 @@ permissions:
   contents: read
 
 jobs:
+  # A tag is only a release when the tree agrees with it. The binary prints the
+  # CMake project version (`caesar --version`), and the notes come from the
+  # changelog section named after the version, so both must match the tag.
+  # Nothing checked this before: a tag pushed without the bump published
+  # binaries that report the previous version, and a tag with no changelog
+  # section published the previous version's notes.
+  verify:
+    name: Tag matches the version
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Tag, CMake version and changelog section agree
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          cmake_version="$(sed -n 's/^[[:space:]]*VERSION[[:space:]]\{1,\}\([0-9][0-9.]*\).*/\1/p' CMakeLists.txt | head -n 1)"
+          echo "tag $TAG -> version $version; CMakeLists.txt says $cmake_version"
+          if [ "$cmake_version" != "$version" ]; then
+            echo "::error::tag $TAG does not match CMakeLists.txt (VERSION $cmake_version): bump project(... VERSION ...) before tagging"
+            exit 1
+          fi
+          if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$version]' section: rotate [Unreleased] before tagging"
+            exit 1
+          fi
+
   build:
     name: build (${{ matrix.asset }})
+    needs: verify
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -87,14 +117,18 @@ jobs:
         uses: actions/checkout@v5
 
       - name: Extract this release's changelog section
-        # The first VERSION section ("## [<digit>...") of CHANGELOG.md is the
-        # release being cut — the convention rotates [Unreleased] to the
-        # version + date (and starts a fresh empty [Unreleased] above it)
-        # before the tag is pushed. Matching the digit skips that empty
-        # [Unreleased] header, which the old "first ## [ section" form would
-        # have published as an empty body. GitHub appends the auto-generated
-        # notes after this body.
-        run: awk '/^## \[[0-9]/{n++} n==1' CHANGELOG.md > release-body.md
+        # The section named after the tag's version ("## [X.Y.Z] ...") is the
+        # release being cut: the convention rotates [Unreleased] to the version
+        # + date before the tag is pushed, and the verify job has already
+        # refused a tag with no such section. Taking it by name, not "the first
+        # version section", means a tag can never publish another version's
+        # notes. GitHub appends the auto-generated notes after this body.
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          version="${TAG#v}"
+          awk -v h="## [$version]" 'index($0, h) == 1 {f = 1; print; next} /^## \[/ {f = 0} f' CHANGELOG.md > release-body.md
+          test -s release-body.md
 
       - name: Download all build artifacts
         uses: actions/download-artifact@v8
