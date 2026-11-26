@@ -82,6 +82,22 @@ default that folder is created beside the input file; pass `-o <dir>` (or
 instead. Multiple archives can be given in one invocation; a malformed one is
 reported and skipped without affecting the others.
 
+## Listening to the output
+
+Each bank folder holds one `.sf2` instrument file and the `.mid` songs that use
+it. Any MIDI player that can load a SoundFont will play them.
+
+The easiest setup on Windows is [foobar2000](https://www.foobar2000.org/) with
+the **foo_midi** component: open a `.mid` and it picks up the `.sf2` sitting in
+the same folder by itself, and songs that loop on the console loop there too.
+Set foo_midi's synthesizer to **FluidSynth**, which is what caesar's output is
+tuned against.
+
+Other players work as long as you point them at the `.sf2` next to the song.
+Two things to expect: sound effects and streamed music are not converted, and
+songs sound drier than on a 3DS, because the console adds its reverb while
+playing and a SoundFont cannot carry it.
+
 ## Roadmap
 
 This fork is actively evolving. See the [issues page](https://github.com/legoj15/caesar/issues) for the plan
