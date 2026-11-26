@@ -819,7 +819,24 @@ namespace play
 			// one += per rendered sample -- and count the samples until the position
 			// reaches the PCM end. The walk never needs to look past envEnd: beyond it
 			// the exhaustion cannot shorten the voice any further.
+			//
+			// Most voices are never bent, and for them the walk only re-derives the
+			// closed form one sample at a time. So look at each frame's offset first
+			// (one evaluation per frame, over every frame an unbent walk would reach)
+			// and walk only when one of them is nonzero.
+			bool anyBent = false;
+
 			if (mod)
+			{
+				uint64_t scanEnd = min<uint64_t>(envEnd, static_cast<uint64_t>(closedEnd) + kFrameSamples);
+
+				for (uint64_t n = 0; n < scanEnd && !anyBent; n += kFrameSamples)
+				{
+					anyBent = modulatedSemis(*mod, startSample + static_cast<uint32_t>(n)) != 0.0;
+				}
+			}
+
+			if (anyBent)
 			{
 				double pos = 0.0;
 				double effStep = v.step;

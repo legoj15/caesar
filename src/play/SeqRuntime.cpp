@@ -77,8 +77,9 @@ namespace play
 			// in TICKS on the channel (Channel::Start 0x194048) and
 			// UpdateChannelLength (0x191B54) counts it down once per sequencer tick,
 			// so a note ends on the tick grid whatever the tempo did meanwhile.
-			// lengthTicks is what the counter still owes; a length-0 note and a tie
-			// region's voice carry the engine's -1 (never counted) and are skipped.
+			// lengthTicks is what the counter still owes. A length-0 note and a tie
+			// region's voice, which the engine gives length -1, are never counted:
+			// they leave lengthTicks at 0 and never enter TrackState::ticking.
 			// While gateOpen the gate is not final: gateSamples holds a provisional
 			// gate reaching the render cap, and every reader must treat the note as
 			// still held. stopSample is the hard stop of 0xDD mode 3 (Channel::Stop);
@@ -508,36 +509,16 @@ namespace play
 			t.tieRegion = -1;
 		}
 
-		// C10 damper (0xDF): the first sample after `from` at which the curve is
-		// below the down threshold (>= 64), or `cap` if it never lifts. A release
-		// the pedal holds waits for it (Session 8 Q5: the damper is read only in
-		// UpdateChannelLength, so the note goes out on the first later tick that
-		// finds the pedal up).
-		uint32_t damperLiftSample(const ParamCurve& damper, uint32_t from, uint32_t cap)
-		{
-			for (const ParamCurve::Seg& seg : damper.segs)
-			{
-				if (seg.start > from && seg.to < 64.0f)
-				{
-					return (seg.start < cap) ? seg.start : cap;
-				}
-			}
-
-			return cap;   // never lifts: hold to the cap
-		}
-
 		// Finish an open timed note where nothing will ever run its length update
 		// again -- its track was ended by one of the player's own stops (the
 		// channel left the track's list), or the sequencer phase ended under it.
 		// The engine would keep counting the length down once per tick, so the
 		// gate is the time already elapsed plus the remaining ticks at the tempo
-		// now in force. A damper that is down at that point holds the note as it
-		// would have: to the first later point of the curve below 64, else the
-		// render cap.
+		// now in force. The damper is not consulted: it is read on a tick, no tick
+		// follows here, and nothing after this point can lift a pedal that is down
+		// (a hold would last to the render cap).
 		void finishOpenNote(Runtime& rt, NoteEvent& ev, uint32_t now)
 		{
-			const ParamCurve& damper = rt.tracks[ev.track].timeline.damper;
-
 			uint32_t soFar = (now > ev.startSample) ? (now - ev.startSample) : 0;
 			uint64_t gate = soFar
 				+ static_cast<uint64_t>(static_cast<double>(ev.lengthTicks) * samplesPerTick(rt) + 0.5);
@@ -547,18 +528,6 @@ namespace play
 			if (static_cast<uint64_t>(ev.startSample) + gate > rt.renderCap)
 			{
 				gate = (rt.renderCap > ev.startSample) ? (rt.renderCap - ev.startSample) : 0;
-			}
-
-			uint32_t off = ev.startSample + static_cast<uint32_t>(gate);
-
-			if (damper.valueAt(off) >= 64.0f)
-			{
-				uint32_t end = damperLiftSample(damper, off, rt.renderCap);
-
-				if (end > ev.startSample)
-				{
-					gate = end - ev.startSample;
-				}
 			}
 
 			ev.gateSamples = static_cast<uint32_t>(gate);
