@@ -94,8 +94,9 @@ Two modes, both driven off one fixed list of fixture recipes + invocations:
 - **default (compare)** re-verifies the source archive shas against the
   manifest, regenerates the fixtures (and checks *their* shas), runs the current
   exe, and byte-compares every surface against the goldens. Refuses a **stale
-  exe** (older than `src/` or `CMakeLists.txt`) unless `-AllowStaleExe`, the
-  same false-PASS guard `ab-verify` has.
+  exe** (older than a source it is built from, or `CMakeLists.txt`; `src/play`
+  and `src/roundtrip` are the other front ends and are not watched) unless
+  `-AllowStaleExe`, the same false-PASS guard `ab-verify` has.
 
 **Normalisation is minimal by design** (same rule as
 `ab-verify`'s `ConvertTo-AbNormalisedStream`): CRLF→LF, then the work-dir root

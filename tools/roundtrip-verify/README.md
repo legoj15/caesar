@@ -39,8 +39,8 @@ tools\roundtrip-verify\roundtrip-verify.ps1 -Filter '*Fates*'
 
 Key parameters: `-Exe` (default `build\Release\caesar-roundtrip.exe`),
 `-CorpusRoot`, `-Jobs`, `-Filter`, `-OutDir` (report + `mismatches.tsv`),
-`-AllowStaleExe` (skip the "exe older than `src/`" guard - named for what it lets
-through).
+`-AllowStaleExe` (skip the "exe older than its sources" guard - named for what it
+lets through).
 
 ## Exit codes
 
@@ -76,8 +76,10 @@ whose corpus verdicts are recorded in `docs/HISTORY.md` (stage-1 commit 0).
 - A single `Stop-RtHarness` funnel for every fatal path, and a `trap` so no
   unhandled error is ever mistaken for "no mismatches".
 - An AST-derived shadowed-helper guard (the `man`-alias trap).
-- A stale-exe guard: any `src/` file (or the CMake files) newer than the binary
-  stops the run - a stale exe is a false result waiting to happen.
+- A stale-exe guard: a source the binary is built from (or a CMake file) newer
+  than the binary stops the run - a stale exe is a false result waiting to
+  happen. `src/play` and `src/caesar.cpp` are the other two front ends and are
+  not watched.
 - A zero-children guard: if the corpus walked nothing, the enumeration is broken
   and a "0 mismatches" verdict is meaningless.
 - `-SelfTest`: checks that a real archive exits 0 (deep formats matched, opaque

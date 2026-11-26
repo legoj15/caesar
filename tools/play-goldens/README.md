@@ -68,6 +68,8 @@ different archive (the source moved out from under it → recapture with
 - The renders are **dry**: no reverb/delay (stage 3), no native track/master
   volume yet (C6), so a dense polyphonic mix can clip on peaks — that is expected
   for the stage-2 dry sum and does not affect determinism.
-- The stale-exe guard refuses to compare when any `src/` or CMake file is newer
-  than the exe (a false PASS otherwise). Pass `-AllowStaleExe` only when you know
-  the exe already contains the change.
+- The stale-exe guard refuses to compare when a source the player is built from,
+  or a CMake file, is newer than the exe (a false PASS otherwise).
+  `src/roundtrip` and `src/caesar.cpp` are the other two front ends and are not
+  watched. Pass `-AllowStaleExe` only when you know the exe already contains the
+  change.

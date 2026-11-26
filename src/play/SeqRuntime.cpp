@@ -1817,7 +1817,10 @@ namespace play
 
 					PoolVoice& prev = voices[static_cast<size_t>(slots[s])];
 
-					if (prev.track == cur.track && prev.stopAt == UINT32_MAX)
+					// A voice with a stop still ahead of it (0xDD mode 3 later in the
+					// sequence) is sounding now and is re-triggered like any other;
+					// only the stop itself, when it comes, ends it sooner.
+					if (prev.track == cur.track && (prev.stopAt == UINT32_MAX || prev.stopAt > t))
 					{
 						uint32_t newGate = (t > prev.start) ? (t - prev.start) : 0;
 
