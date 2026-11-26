@@ -43,9 +43,9 @@
 .PARAMETER AllowStaleExe
     Passthrough escape hatch: skip each net's "exe older than src/" freshness guard
     (maps to -AllowStaleExe / ab-verify's -AllowStaleNewExe). Only correct when you
-    KNOW the change under test cannot affect that net's binary — e.g. a pure
-    src/play edit leaves caesar.exe and caesar-roundtrip.exe genuinely unbuilt, yet
-    their over-broad freshness guard (it watches all of src/) still trips.
+    KNOW the change under test cannot affect that net's binary. Each guard already
+    ignores the other front ends' sources (a pure src/play edit does not trip the
+    converter or round-trip nets), so needing this is rare.
 
 .EXAMPLE
     tools\gate\gate.ps1                          # full gate before committing a player change

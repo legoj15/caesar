@@ -507,10 +507,12 @@ $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 
 # A stale exe compares the change's SOURCE against an exe that never contained it —
 # a false PASS. The player build is driven by src/play AND the CMake files AND
-# caesar_core (the models it consumes), so watch all of src/ + the CMake files.
+# caesar_core (the models it consumes), so watch src/ + the CMake files -- except
+# src/roundtrip and src/caesar.cpp, the other two front ends, which it is not built from.
 if (-not $Capture -and -not $SelfTest -and -not $AllowStaleExe) {
     $exeTime = [System.IO.File]::GetLastWriteTimeUtc($Exe)
-    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue)
+    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '[\\/]src[\\/](roundtrip[\\/]|caesar\.cpp$)' })
     foreach ($bf in @('CMakeLists.txt', 'CMakePresets.json')) {
         $bp = Join-Path $repoRoot $bf
         if (Test-Path -LiteralPath $bp) { $watched += Get-Item -LiteralPath $bp }

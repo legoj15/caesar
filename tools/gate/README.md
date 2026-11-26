@@ -73,13 +73,11 @@ stays visible — do not resurrect isolated-SE capture.
 - `-SkipCorpus` — for a machine without the private corpus: every corpus-dependent
   net (all of them) is reported **SKIPPED** and the gate runs **REDUCED**. A
   plumbing/no-corpus safety valve, not a gating mode.
-- `-AllowStaleExe` — bypass each net's "exe older than `src/`" freshness guard.
-  **Only correct when the change cannot affect that net's binary.** A pure
-  `src/play` edit is the standing example: `caesar.exe` and `caesar-roundtrip.exe`
-  do not link `src/play`, so they are behaviourally current for the converter and
-  round-trip even when "stale" by mtime — but the nets' freshness guard watches
-  *all* of `src/` and trips anyway. Either rebuild all three exes, or pass this
-  after confirming the change is player-only.
+- `-AllowStaleExe` — bypass each net's "exe older than its sources" freshness
+  guard. **Only correct when the change cannot affect that net's binary.** Each
+  guard watches the shared sources plus its own front end and ignores the other
+  two (`src/play`, `src/roundtrip`, `src/caesar.cpp`), so a player-only edit no
+  longer trips the converter and round-trip nets and this flag is rarely needed.
 - `-AbBaseline <ref>` — passed to `ab-verify` as `-Baseline`. Note: on a **clean**
   tree with the default `HEAD`, `ab-verify` refuses as a vacuous comparison (exit
   2) — run the gate on the dirty tree *before* committing, or pass `-AbBaseline

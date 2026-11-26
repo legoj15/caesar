@@ -274,10 +274,13 @@ $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 [System.IO.Directory]::CreateDirectory($WorkDir) | Out-Null
 
 # Build-freshness gate (same as play-goldens): a stale exe would verify a change
-# that is not in it -- a false result. Watch all of src/ + the CMake files.
+# that is not in it -- a false result. Watch src/ + the CMake files, except
+# src/roundtrip and src/caesar.cpp (the other two front ends; caesar-play.exe is
+# not built from them).
 if (-not $AllowStaleExe) {
     $exeTime = [System.IO.File]::GetLastWriteTimeUtc($Exe)
-    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue)
+    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '[\\/]src[\\/](roundtrip[\\/]|caesar\.cpp$)' })
     foreach ($bf in @('CMakeLists.txt', 'CMakePresets.json')) {
         $bp = Join-Path $repoRoot $bf
         if (Test-Path -LiteralPath $bp) { $watched += Get-Item -LiteralPath $bp }

@@ -240,10 +240,12 @@ $Exe = (Resolve-Path -LiteralPath $Exe).ProviderPath
 $exeInfo = Get-Item -LiteralPath $Exe
 
 # A stale exe compares against an old build of the serializer and can print a green
-# pass while your change was never compiled in. The exe links caesar_core, so ANY
-# src/ change (plus the CMake files) can move its behaviour.
+# pass while your change was never compiled in. The exe links caesar_core, so a
+# src/ change (plus the CMake files) can move its behaviour -- except in src/play
+# and src/caesar.cpp, the other two front ends, which it is not built from.
 if (-not $AllowStaleExe) {
-    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue)
+    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '[\\/]src[\\/](play[\\/]|caesar\.cpp$)' })
     foreach ($bf in @('CMakeLists.txt', 'CMakePresets.json')) {
         $bp = Join-Path $repoRoot $bf
         if (Test-Path -LiteralPath $bp) { $watched += Get-Item -LiteralPath $bp }

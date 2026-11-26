@@ -370,6 +370,14 @@ House rules:
 
 ### Changed
 
+- **Regression gate: a player-only edit no longer trips the converter and
+  round-trip nets.** Each net refuses to run against a binary older than its
+  sources, but all five watched the whole of `src/`, so editing `src/play`
+  made the `caesar.exe` and `caesar-roundtrip.exe` nets refuse binaries that
+  were current, and the way past was `-AllowStaleExe`, which switches the
+  guard off for real staleness too. Each guard now watches the shared sources
+  plus its own front end and ignores the other two. No output changes.
+
 - **`Cbnk` now parses into a retained model, then builds the SF2 from it in a
   separate step** (stage-1 commit 2 — the split the other five classes already
   had). The former one-pass `Convert` is split into `Parse` (the CBNK/INFO walk:

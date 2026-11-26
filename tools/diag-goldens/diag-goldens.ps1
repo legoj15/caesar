@@ -754,11 +754,13 @@ $WorkDir = [System.IO.Path]::GetFullPath($WorkDir)
 
 # A stale exe compares the fold's SOURCE against an exe that never contained it --
 # a false PASS. The build is driven by src/ AND the CMake files (compile options,
-# CAESAR_VERSION), so both are watched. (Capture is exempt: you deliberately choose
-# which exe to snapshot; the manifest records its sha.)
+# CAESAR_VERSION), so both are watched -- except src/play and src/roundtrip, which
+# caesar.exe is not built from (they are the other two front ends). (Capture is
+# exempt: you deliberately choose which exe to snapshot; the manifest records its sha.)
 if (-not $Capture -and -not $SelfTest -and -not $AllowStaleExe) {
     $exeTime = [System.IO.File]::GetLastWriteTimeUtc($Exe)
-    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue)
+    $watched = @(Get-ChildItem -LiteralPath (Join-Path $repoRoot 'src') -Recurse -File -Include *.cpp, *.hpp, *.h, *.c -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '[\\/]src[\\/](play|roundtrip)[\\/]' })
     foreach ($bf in @('CMakeLists.txt', 'CMakePresets.json')) {
         $bp = Join-Path $repoRoot $bf
         if (Test-Path -LiteralPath $bp) { $watched += Get-Item -LiteralPath $bp }
