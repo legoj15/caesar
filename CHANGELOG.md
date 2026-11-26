@@ -514,6 +514,21 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — a note's length runs out on the sequencer's tick grid.**
+  The player fixed a note's length in samples when the note started, at the
+  tempo of that moment. The console counts the length down in ticks, once per
+  sequencer tick, so a note ends when its ticks have passed whatever the tempo
+  does meanwhile, and a note the damper holds goes out on the first tick that
+  finds the pedal up. The player now does the same. A tempo change under a
+  held note no longer leaves it the wrong length (a ritardando, or a sound
+  effect that starts a note before it sets its tempo), and a damper pressed in
+  the same tick as a note now holds that note. Note-on times do not change. At
+  constant tempo a note's end moves by less than one 4.9 ms audio frame, and a
+  one-tick note whose start and end fall inside the same frame is silent, as
+  on the console. Changes every sequence `caesar-play` render slightly, and
+  the `--trace` `gate_s` column; six of the eight render goldens are
+  re-pinned. `--render-note` and converter outputs identical.
+
 - **`caesar-play` — a one-shot wave under pitch modulation plays to its real
   end.** The player sized a voice from the note's base pitch and rendered it at
   the modulated pitch (bend, sweep, portamento, vibrato, a tie retune). A wave

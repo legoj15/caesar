@@ -73,13 +73,19 @@ namespace play
 			// on a timed note-off, does not apply to it.
 			bool lengthZero = false;
 
-			// Set when the track released this note itself (releaseChannels): that
-			// release is immediate, so a held damper does not defer it. stopSample is
-			// the hard stop of 0xDD mode 3 (Channel::Stop); UINT32_MAX = none. offTick
-			// is the sequencer tick the note's own length runs out on.
-			bool forcedRelease = false;
+			// The tick-grid gate (Session 8 Q2): the engine stores the note's length
+			// in TICKS on the channel (Channel::Start 0x194048) and
+			// UpdateChannelLength (0x191B54) counts it down once per sequencer tick,
+			// so a note ends on the tick grid whatever the tempo did meanwhile.
+			// lengthTicks is what the counter still owes; a length-0 note and a tie
+			// region's voice carry the engine's -1 (never counted) and are skipped.
+			// While gateOpen the gate is not final: gateSamples holds a provisional
+			// gate reaching the render cap, and every reader must treat the note as
+			// still held. stopSample is the hard stop of 0xDD mode 3 (Channel::Stop);
+			// UINT32_MAX = none.
+			uint32_t lengthTicks = 0;
+			bool gateOpen = false;
 			uint32_t stopSample = UINT32_MAX;
-			uint64_t offTick = 0;
 
 			// Trace-only: where the note came from (command offset, tick, track mix state).
 			// Filled only when a trace was requested; never read by the render.
@@ -105,8 +111,11 @@ namespace play
 			// track until every channel it owns has stopped. channels indexes every
 			// event still attached to the track (its channel list, track+0xC4), pruned
 			// as they stop and emptied when the track releases them (releaseChannels).
+			// ticking indexes the timed notes whose length is still counting down
+			// (updateChannelLength); it is a subset of channels.
 			bool finishWait = false;
 			vector<size_t> channels;
+			vector<size_t> ticking;
 
 			// Per-track ADSHR envelope overrides (0xB1 hold, 0xD0 attack, 0xD1 decay,
 			// 0xD2 sustain, 0xD3 release; 0xFB resets all). -1 = no override (use the
@@ -489,7 +498,7 @@ namespace play
 
 			NoteEvent& ev = rt.events[rt.tieRegions[static_cast<size_t>(t.tieRegion)].eventIndex];
 			ev.gateSamples = (endSample > ev.startSample) ? (endSample - ev.startSample) : 0;
-			ev.forcedRelease = true;
+			ev.gateOpen = false;
 
 			if (stopNow && endSample < ev.stopSample)
 			{
@@ -499,29 +508,61 @@ namespace play
 			t.tieRegion = -1;
 		}
 
-		// C10 damper (0xDF): if the track's damper is down (>= 64) at the note-off,
-		// defer the release until it lifts. Returns the effective gate (note-on to the
-		// deferred note-off). A damper that never engaged returns the original gate.
-		uint32_t damperGate(const ParamCurve& damper, uint32_t start, uint32_t gate, uint32_t cap)
+		// C10 damper (0xDF): the first sample after `from` at which the curve is
+		// below the down threshold (>= 64), or `cap` if it never lifts. A release
+		// the pedal holds waits for it (Session 8 Q5: the damper is read only in
+		// UpdateChannelLength, so the note goes out on the first later tick that
+		// finds the pedal up).
+		uint32_t damperLiftSample(const ParamCurve& damper, uint32_t from, uint32_t cap)
 		{
-			uint32_t off = start + gate;
-
-			if (damper.valueAt(off) < 64.0f)
-			{
-				return gate;   // pedal up at note-off: normal release
-			}
-
-			// Held: the first later step where the damper drops below the threshold.
 			for (const ParamCurve::Seg& seg : damper.segs)
 			{
-				if (seg.start > off && seg.to < 64.0f)
+				if (seg.start > from && seg.to < 64.0f)
 				{
-					uint32_t end = (seg.start < cap) ? seg.start : cap;
-					return (end > start) ? (end - start) : gate;
+					return (seg.start < cap) ? seg.start : cap;
 				}
 			}
 
-			return (cap > start) ? (cap - start) : gate;   // never lifts: hold to the cap
+			return cap;   // never lifts: hold to the cap
+		}
+
+		// Finish an open timed note where nothing will ever run its length update
+		// again -- its track was ended by one of the player's own stops (the
+		// channel left the track's list), or the sequencer phase ended under it.
+		// The engine would keep counting the length down once per tick, so the
+		// gate is the time already elapsed plus the remaining ticks at the tempo
+		// now in force. A damper that is down at that point holds the note as it
+		// would have: to the first later point of the curve below 64, else the
+		// render cap.
+		void finishOpenNote(Runtime& rt, NoteEvent& ev, uint32_t now)
+		{
+			const ParamCurve& damper = rt.tracks[ev.track].timeline.damper;
+
+			uint32_t soFar = (now > ev.startSample) ? (now - ev.startSample) : 0;
+			uint64_t gate = soFar
+				+ static_cast<uint64_t>(static_cast<double>(ev.lengthTicks) * samplesPerTick(rt) + 0.5);
+
+			// The same safety clamp the note arm puts on a written gate: no single
+			// note may grow the bus past the render cap.
+			if (static_cast<uint64_t>(ev.startSample) + gate > rt.renderCap)
+			{
+				gate = (rt.renderCap > ev.startSample) ? (rt.renderCap - ev.startSample) : 0;
+			}
+
+			uint32_t off = ev.startSample + static_cast<uint32_t>(gate);
+
+			if (damper.valueAt(off) >= 64.0f)
+			{
+				uint32_t end = damperLiftSample(damper, off, rt.renderCap);
+
+				if (end > ev.startSample)
+				{
+					gate = end - ev.startSample;
+				}
+			}
+
+			ev.gateSamples = static_cast<uint32_t>(gate);
+			ev.gateOpen = false;
 		}
 
 		// Resolve a scheduled note to its voice: the track's bank at note-on, the zone,
@@ -558,19 +599,6 @@ namespace play
 			return true;
 		}
 
-		// The gate a note's voice actually releases at: its written gate, deferred by a
-		// held damper -- except a length-0 note, which has no timed note-off for the
-		// damper to hold (Session 8 Q5: the damper is read only in UpdateChannelLength).
-		uint32_t effectiveGate(const Runtime& rt, const NoteEvent& ev, uint32_t gate)
-		{
-			if (ev.lengthZero || ev.forcedRelease)
-			{
-				return gate;
-			}
-
-			return damperGate(rt.tracks[ev.track].timeline.damper, ev.startSample, gate, rt.renderCap);
-		}
-
 		// Which of a track's channels a release reaches.
 		//   All     the engine's own release of a track's channel list: SeqTrack::Close
 		//           (0x201B68: Fin, re-opening the track with 0x88), ReleaseAllChannel +
@@ -580,7 +608,8 @@ namespace play
 		//   Stop    SetMute mode 3 (0x191F3C, Channel::Stop): the same channels, cut at once.
 		//   Untimed the player's own stops, which the engine does not have (the loop point,
 		//           the exec budget, a stray return, the end of the bank): only what would
-		//           otherwise never end is released, timed notes play out their gates.
+		//           otherwise never end is released (length-0 notes, the tie voice);
+		//           a timed note plays out its gate.
 		enum class Release { All, Stop, Untimed };
 
 		// Release a track's channels at `sample` and empty its channel list. The tie
@@ -594,30 +623,32 @@ namespace play
 			{
 				NoteEvent& ev = rt.events[idx];
 
-				if (how == Release::Untimed && !ev.lengthZero)
+				if (how == Release::Untimed)
 				{
-					continue;
-				}
-
-				uint32_t gate = (sample > ev.startSample) ? (sample - ev.startSample) : 0;
-
-				if (gate < effectiveGate(rt, ev, ev.gateSamples))
-				{
-					// A note whose own length runs out on this very tick is not cut
-					// short. `sample` is where the tick grid puts this tick; the note's
-					// written gate is its length at the tempo of its note-on, which the
-					// grid matches only to within a frame, and not at all once the tempo
-					// has changed under the note. Until gates are stamped on the tick
-					// grid themselves, such a note keeps its written gate and only
-					// leaves the damper's hold.
-					bool dueNow = !ev.lengthZero && ev.offTick <= rt.currentTick && ev.gateSamples >= gate;
-
-					if (!dueNow)
+					// The player's own stop: a timed note is not released, but the
+					// channel is leaving the track's list, so nothing will ever run
+					// its length update again -- finish its gate from what is known.
+					// A length-0 note IS released, by the stamp below.
+					if (ev.gateOpen && !ev.lengthZero)
 					{
-						ev.gateSamples = gate;
+						finishOpenNote(rt, ev, sample);
 					}
 
-					ev.forcedRelease = true;
+					if (!ev.lengthZero)
+					{
+						continue;
+					}
+				}
+
+				// All/Stop release every channel the track owns: an open note is
+				// stamped here and now, whatever length it has left and whatever the
+				// damper holds (a length-0 note is open until something releases it,
+				// since the tick grid never reaches it). An already-stamped note
+				// keeps its stamp -- the earlier release is the shorter one.
+				if (ev.gateOpen)
+				{
+					ev.gateSamples = (sample > ev.startSample) ? (sample - ev.startSample) : 0;
+					ev.gateOpen = false;
 				}
 
 				if (how == Release::Stop && sample < ev.stopSample)
@@ -627,6 +658,7 @@ namespace play
 			}
 
 			t.channels.clear();
+			t.ticking.clear();
 		}
 
 		// The live modulation one note's voice follows: its track's timeline and the
@@ -686,12 +718,13 @@ namespace play
 		// computes it (voiceEndSample over the resolved voice, following the same live
 		// pitch modulation the render applies, so a parked track waits out a modulated
 		// one-shot's real retuned length). A note that does not resolve has no channel
-		// and ends at its start. Cached per effective gate AND pitch-curve shape,
-		// because a parked track re-checks every tick.
+		// and ends at its start. Cached per gate AND pitch-curve shape, because a
+		// parked track re-checks every tick. `gate` is whatever the caller holds the
+		// note to -- an open note's provisional gate reaches the render cap, so the
+		// note reads as held exactly until the tick grid stamps it.
 		uint32_t channelEnd(Runtime& rt, size_t idx, uint32_t gate)
 		{
 			const NoteEvent& ev = rt.events[idx];
-			uint32_t eff = effectiveGate(rt, ev, gate);
 
 			if (rt.endCache.size() < rt.events.size())
 			{
@@ -701,7 +734,7 @@ namespace play
 			size_t shape = pitchShape(rt, ev);
 			Runtime::EndCache& c = rt.endCache[idx];
 
-			if (c.known && c.gate == eff && c.shape == shape)
+			if (c.known && c.gate == gate && c.shape == shape)
 			{
 				return c.end;
 			}
@@ -713,10 +746,10 @@ namespace play
 			{
 				VoiceMod mod = eventMod(rt, ev);
 
-				end = voiceEndSample(v, ev.startSample, eff, rt.renderCap, &mod);
+				end = voiceEndSample(v, ev.startSample, gate, rt.renderCap, &mod);
 			}
 
-			c.gate = eff;
+			c.gate = gate;
 			c.shape = shape;
 			c.end = end;
 			c.known = true;
@@ -760,10 +793,13 @@ namespace play
 				bool sounding = channelEnd(rt, idx, gate) > now;
 				live = live || sounding;
 
-				// A length-0 note stays listed after its wave has run out, so that the
-				// track's next release still ends its gate (it would otherwise read as
-				// held to the render cap in a trace).
-				if (sounding || ev.mono || ev.lengthZero)
+				// An unreleased length-0 note stays listed after its wave has run
+				// out, so that the track's next release still ends its gate (it would
+				// otherwise read as held to the render cap in a trace); an open timed
+				// note stays listed for that and one more: the tick grid has not
+				// stamped its gate yet, and it cannot be stamped once it has left
+				// the list.
+				if (sounding || ev.mono || ev.gateOpen)
 				{
 					keep.push_back(idx);
 				}
@@ -1039,6 +1075,10 @@ namespace play
 					// advances below.
 					if (!t.muted && rawVel > 0 && rawVel <= 127)
 					{
+						// The WRITTEN gate (len x samplesPerTick at note-on): the sweep
+						// duration (0xE3 glides over it) and a tie region's provisional
+						// gate. A timed note's own gate is not known yet -- the tick grid
+						// stamps it when the length runs out.
 						double spt = samplesPerTick(rt);
 						uint64_t gate = static_cast<uint64_t>(static_cast<double>(len) * spt + 0.5);
 
@@ -1087,16 +1127,32 @@ namespace play
 							ev.track = track;
 							ev.mono = t.mono;
 							ev.bankIndex = t.bankIndex;   // C10: resolve against the current bank
-							ev.offTick = rt.currentTick + static_cast<uint64_t>(len);
 
 							// A length-0 note sounds until released (track end, 0xC8,
 							// 0xB2 on, 0xDD 2 or 3, re-open), its one-shot wave runs out,
-							// or the pool stops it. Until then its gate reaches the render
-							// cap. A tie region's opening note keeps the tie's own gate
-							// handling.
-							if (lengthZero && !t.tieOn)
+							// or the pool stops it; until then its gate reaches the render
+							// cap. A timed note is OPEN until the tick grid stamps its
+							// gate (Session 8 Q2), and behaves as a held note meanwhile,
+							// so it carries the same cap-reaching provisional gate while
+							// its length counts down. Either way the note is not yet
+							// released: the grid reaches only the timed one, everything
+							// else that ends one of them goes through releaseChannels. A
+							// tie region's opening note keeps the tie's own gate
+							// handling (closeTie finalises it).
+							if (!t.tieOn)
 							{
-								ev.lengthZero = true;
+								ev.gateOpen = true;
+
+								if (lengthZero)
+								{
+									ev.lengthZero = true;
+								}
+								else
+								{
+									ev.lengthTicks = static_cast<uint32_t>(len);
+									t.ticking.push_back(rt.events.size());
+								}
+
 								ev.gateSamples = (capEnd > currentSample) ? static_cast<uint32_t>(capEnd - currentSample) : 0;
 							}
 
@@ -1738,14 +1794,65 @@ namespace play
 			}
 		}
 
+		// UpdateChannelLength (Session 8 Q2, 0x191B54): once per sequencer tick, for
+		// every channel on the track's list, the engine counts a positive length down
+		// and notes the channel off when it reaches 0 -- so a note of length N armed
+		// during tick T is released by the length update of tick T+N, before that
+		// tick's commands are parsed, and whatever the tempo did meanwhile (the
+		// length is in TICKS, not samples). The stamp is the note-off position:
+		// gateSamples = the tick grid's sample minus the note-on sample. A length-0
+		// note and a tie region's voice carry the engine's -1 and are never released
+		// here; while the damper is down (0xDF >= 64) a spent counter stays at 0 and
+		// the note goes out on the first later tick that finds the pedal up.
+		void updateChannelLength(Runtime& rt, TrackState& t, uint32_t currentSample)
+		{
+			if (t.ticking.empty())
+			{
+				return;
+			}
+
+			bool damperDown = t.timeline.damper.valueAt(currentSample) >= 64.0f;
+			size_t kept = 0;
+
+			// Only the notes still counting are visited (t.ticking), not the whole
+			// channel list, which also holds every note in its release tail.
+			for (size_t idx : t.ticking)
+			{
+				NoteEvent& ev = rt.events[idx];
+
+				if (ev.lengthTicks > 0)
+				{
+					--ev.lengthTicks;
+				}
+
+				if (ev.lengthTicks == 0 && !damperDown)
+				{
+					ev.gateSamples = (currentSample > ev.startSample) ? (currentSample - ev.startSample) : 0;
+					ev.gateOpen = false;
+				}
+				else
+				{
+					t.ticking[kept++] = idx;
+				}
+			}
+
+			t.ticking.resize(kept);
+		}
+
 		void stepOneTick(Runtime& rt, uint32_t currentSample, uint32_t maxSamples)
 		{
+			// The engine's player loop (0x193508): the tracks in index order, each
+			// UpdateChannelLength FIRST and ParseNextTick second. The length update
+			// reads nothing the track parses, so a waiting, parked (finishWait) or
+			// muted track still gets it.
 			for (int t = 0; t < 16; ++t)
 			{
 				if (!rt.tracks[t].active)
 				{
 					continue;
 				}
+
+				updateChannelLength(rt, rt.tracks[t], currentSample);
 
 				if (rt.tracks[t].waitTicks > 0)
 				{
@@ -1977,6 +2084,7 @@ namespace play
 		uint64_t frame = 0;
 		double tickAccum = 0.0;
 		uint64_t totalTicks = 0;
+		uint32_t lastTickSample = 0;
 
 		while (rt.anyActive() && frame * kFrameSamples < maxSamples)
 		{
@@ -1993,6 +2101,7 @@ namespace play
 			for (int s = 0; s < steps && rt.anyActive(); ++s)
 			{
 				rt.currentTick = totalTicks;
+				lastTickSample = currentSample;
 				stepOneTick(rt, currentSample, maxSamples);
 				++totalTicks;
 			}
@@ -2003,6 +2112,23 @@ namespace play
 		if (rt.anyActive() && frame * kFrameSamples >= maxSamples)
 		{
 			stats.cappedByMaxSeconds = true;
+		}
+
+		// A timed note can still be open here: its track was ended by one of the
+		// player's own stops (Release::Untimed, which finishes those it still
+		// lists), or the phase ended while its track was still running (every
+		// track inactive is covered by that track's own end; the --max-seconds
+		// cap is not). Nothing will run the length update again, so finish the
+		// gate from what is known rather than leaving the note held to the cap.
+		// An unreleased length-0 note keeps its cap-reaching gate (the engine
+		// never releases it by length); so does an unclosed tie voice, whose
+		// gate belongs to the tie.
+		for (NoteEvent& ev : rt.events)
+		{
+			if (ev.gateOpen && !ev.lengthZero)
+			{
+				finishOpenNote(rt, ev, lastTickSample);
+			}
 		}
 
 		// Phase B: resolve each note to a voice, run the 24-voice priority pool over
@@ -2060,9 +2186,10 @@ namespace play
 			// loop). The VoiceSpec keeps only the note's static base (velocity x zone
 			// volume, note pan, key/root/tune step).
 
-			// C10 damper: defer the note-off while the pedal is held (not for a
-			// length-0 note, which has no timed note-off; see effectiveGate).
-			uint32_t gate = effectiveGate(rt, ev, ev.gateSamples);
+			// The note-off position the tick grid stamped (a damper that held the
+			// note is already folded into the stamp; a length-0 note carries its
+			// cap-reaching gate until something released it).
+			uint32_t gate = ev.gateSamples;
 
 			PoolVoice p;
 			p.v = v;
