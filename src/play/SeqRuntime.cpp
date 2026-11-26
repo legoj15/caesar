@@ -69,9 +69,17 @@ namespace play
 			// A written length of 0 (disasm Session 8 Q2: Parse turns length <= 0 into -1,
 			// and UpdateChannelLength never counts -1 down to a release). Such a note has
 			// no timed note-off: gateSamples starts at the render cap and is cut short only
-			// when something releases it (releaseOpenNotes). The damper, which acts only
+			// when something releases it (releaseChannels). The damper, which acts only
 			// on a timed note-off, does not apply to it.
 			bool lengthZero = false;
+
+			// Set when the track released this note itself (releaseChannels): that
+			// release is immediate, so a held damper does not defer it. stopSample is
+			// the hard stop of 0xDD mode 3 (Channel::Stop); UINT32_MAX = none. offTick
+			// is the sequencer tick the note's own length runs out on.
+			bool forcedRelease = false;
+			uint32_t stopSample = UINT32_MAX;
+			uint64_t offTick = 0;
 
 			// Trace-only: where the note came from (command offset, tick, track mix state).
 			// Filled only when a trace was requested; never read by the render.
@@ -94,12 +102,10 @@ namespace play
 
 			// Length-0 notes (Session 8 Q2). finishWait is the engine's noteFinishWait
 			// (track+0x4A): set by a length-0 note while note-wait is on, it parks the
-			// track until every channel it owns has stopped. openNotes indexes this
-			// track's length-0 events not yet released; channels indexes every event
-			// still attached to the track (its channel list, track+0xC4), pruned as
-			// they stop.
+			// track until every channel it owns has stopped. channels indexes every
+			// event still attached to the track (its channel list, track+0xC4), pruned
+			// as they stop and emptied when the track releases them (releaseChannels).
 			bool finishWait = false;
-			vector<size_t> openNotes;
 			vector<size_t> channels;
 
 			// Per-track ADSHR envelope overrides (0xB1 hold, 0xD0 attack, 0xD1 decay,
@@ -547,7 +553,7 @@ namespace play
 		// damper to hold (Session 8 Q5: the damper is read only in UpdateChannelLength).
 		uint32_t effectiveGate(const Runtime& rt, const NoteEvent& ev, uint32_t gate)
 		{
-			if (ev.lengthZero)
+			if (ev.lengthZero || ev.forcedRelease)
 			{
 				return gate;
 			}
@@ -555,31 +561,59 @@ namespace play
 			return damperGate(rt.tracks[ev.track].timeline.damper, ev.startSample, gate, rt.renderCap);
 		}
 
-		// Release a track's open length-0 notes at `sample`: their gate ends here. The
-		// engine does this through SeqTrack::Close (Fin / track end, re-opening the
-		// track with 0x88) and through ReleaseAllChannel (0xC8 tie on/off, 0xB2 mono on).
-		void releaseOpenNotes(Runtime& rt, TrackState& t, uint32_t sample)
+		// Which of a track's channels a release reaches.
+		//   All     the engine's own release of a track's channel list: SeqTrack::Close
+		//           (0x201B68: Fin, re-opening the track with 0x88), ReleaseAllChannel +
+		//           FreeAllChannel (0x2E372C/0x2E3738: 0xC8 on or off, 0xB2 mono on) and
+		//           SetMute mode 2 (0x191F64). Every sounding channel goes into its own
+		//           release now, whatever length it has left and whatever the damper holds.
+		//   Stop    SetMute mode 3 (0x191F3C, Channel::Stop): the same channels, cut at once.
+		//   Untimed the player's own stops, which the engine does not have (the loop point,
+		//           the exec budget, a stray return, the end of the bank): only what would
+		//           otherwise never end is released, timed notes play out their gates.
+		enum class Release { All, Stop, Untimed };
+
+		// Release a track's channels at `sample` and empty its channel list. The tie
+		// region's one voice is a channel like the rest. The engine also stops pushing
+		// track volume and pan to a detached tail; here the tail keeps following them.
+		void releaseChannels(Runtime& rt, TrackState& t, uint32_t sample, Release how)
 		{
-			for (size_t idx : t.openNotes)
+			closeTie(rt, t, sample);
+
+			for (size_t idx : t.channels)
 			{
 				NoteEvent& ev = rt.events[idx];
+
+				if (how == Release::Untimed && !ev.lengthZero)
+				{
+					continue;
+				}
+
 				uint32_t gate = (sample > ev.startSample) ? (sample - ev.startSample) : 0;
 
-				if (gate < ev.gateSamples)
+				if (gate < effectiveGate(rt, ev, ev.gateSamples))
 				{
-					ev.gateSamples = gate;
+					// A note whose own length runs out on this very tick is not cut
+					// short: `sample` sits on the frame-quantised tick grid and the
+					// written gate does not, so it can land a few samples before it.
+					// Such a note keeps its written gate and only loses the damper.
+					bool dueNow = !ev.lengthZero && ev.offTick <= rt.currentTick && ev.gateSamples >= gate;
+
+					if (!dueNow)
+					{
+						ev.gateSamples = gate;
+					}
+
+					ev.forcedRelease = true;
+				}
+
+				if (how == Release::Stop && sample < ev.stopSample)
+				{
+					ev.stopSample = sample;
 				}
 			}
 
-			t.openNotes.clear();
-		}
-
-		// Everything a track's end (or a release-all command) does to its notes: close
-		// the tie region and release the open length-0 notes.
-		void releaseTrackNotes(Runtime& rt, TrackState& t, uint32_t sample)
-		{
-			closeTie(rt, t, sample);
-			releaseOpenNotes(rt, t, sample);
+			t.channels.clear();
 		}
 
 		// The sample at which event `idx`'s channel stops for gate `gate`, as the render
@@ -623,9 +657,9 @@ namespace play
 		// Q2, ParseNextTick 0x191960). Stopped channels are pruned (a gate only ever
 		// shrinks, so a stopped channel cannot come back), except mono notes, which
 		// stay as the cut point for the track's earlier voices: a mono note releases
-		// them at its note-on, as the voice pool does. Voice steals by other tracks are
-		// not known yet at this point (the pool runs after the VM), so a stolen voice
-		// is counted to its natural end.
+		// them at its note-on, as the voice pool does. What the voice pool does to a
+		// note is not known yet at this point (the pool runs after the VM), so a voice
+		// it later steals, or refuses outright, is counted to its natural end.
 		bool trackHasChannels(Runtime& rt, TrackState& t, uint32_t now)
 		{
 			bool live = false;
@@ -647,7 +681,10 @@ namespace play
 				bool sounding = channelEnd(rt, idx, gate) > now;
 				live = live || sounding;
 
-				if (sounding || ev.mono)
+				// A length-0 note stays listed after its wave has run out, so that the
+				// track's next release still ends its gate (it would otherwise read as
+				// held to the render cap in a trace).
+				if (sounding || ev.mono || ev.lengthZero)
 				{
 					keep.push_back(idx);
 				}
@@ -804,9 +841,13 @@ namespace play
 
 		// Activate a track at `offset` with fresh per-track state (SeqTrack::InitParam).
 		// Re-opening a track closes it first (Session 8 Q1, 0x2E3804 SeqTrack::Close),
-		// which releases its open length-0 notes at `currentSample`.
+		// which releases every channel it owns at `currentSample` -- before the engine
+		// looks at the new offset (0x2E3814), so also when that offset is no command.
 		void openTrack(Runtime& rt, int idx, uint32_t offset, uint32_t currentSample)
 		{
+			TrackState& t = rt.tracks[idx];
+			releaseChannels(rt, t, currentSample, Release::All);
+
 			auto it = rt.commands.find(offset);
 
 			if (it == rt.commands.end())
@@ -814,8 +855,6 @@ namespace play
 				return;
 			}
 
-			TrackState& t = rt.tracks[idx];
-			releaseOpenNotes(rt, t, currentSample);
 			t = TrackState{};
 			t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
 			t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
@@ -848,14 +887,14 @@ namespace play
 			{
 				if (++t.execs > kTrackExecBudget)
 				{
-					releaseTrackNotes(rt, t, currentSample);
+					releaseChannels(rt, t, currentSample, Release::Untimed);
 					t.active = false;
 					return;
 				}
 
 				if (t.cursor == rt.commands.end())
 				{
-					releaseTrackNotes(rt, t, currentSample);
+					releaseChannels(rt, t, currentSample, Release::Untimed);
 					t.active = false;   // ran off the end of the bank
 					return;
 				}
@@ -903,7 +942,11 @@ namespace play
 					}
 
 					// Parse (0x2E3D34): length <= 0 becomes -1, a note the length
-					// counter never releases (Session 8 Q2).
+					// counter never releases (Session 8 Q2). A negative length, which
+					// only a variable or random argument can produce, is played as 0
+					// here; the engine also leaves it in the track's wait counter,
+					// which stalls that track for good (the parse loop at 0x1919C4
+					// runs only while wait == 0).
 					const bool lengthZero = (len == 0);
 
 					int rawVel = cmd.Args.empty() ? 0 : cmd.Args[0];
@@ -965,16 +1008,17 @@ namespace play
 							ev.track = track;
 							ev.mono = t.mono;
 							ev.bankIndex = t.bankIndex;   // C10: resolve against the current bank
+							ev.offTick = rt.currentTick + static_cast<uint64_t>(len);
 
 							// A length-0 note sounds until released (track end, 0xC8,
-							// 0xB2 on, re-open), its one-shot wave runs out, or the pool
-							// stops it. Until then its gate reaches the render cap. A tie
-							// region's opening note keeps the tie's own gate handling.
+							// 0xB2 on, 0xDD 2 or 3, re-open), its one-shot wave runs out,
+							// or the pool stops it. Until then its gate reaches the render
+							// cap. A tie region's opening note keeps the tie's own gate
+							// handling.
 							if (lengthZero && !t.tieOn)
 							{
 								ev.lengthZero = true;
 								ev.gateSamples = (capEnd > currentSample) ? static_cast<uint32_t>(capEnd - currentSample) : 0;
-								t.openNotes.push_back(rt.events.size());
 							}
 
 							t.channels.push_back(rt.events.size());
@@ -1187,7 +1231,7 @@ namespace play
 							rt.stats->loopDetected = true;
 						}
 
-						releaseTrackNotes(rt, t, currentSample);
+						releaseChannels(rt, t, currentSample, Release::Untimed);
 						t.active = false;
 						return;
 					}
@@ -1237,15 +1281,15 @@ namespace play
 						}
 					}
 
-					releaseTrackNotes(rt, t, currentSample);
+					releaseChannels(rt, t, currentSample, Release::Untimed);
 					t.active = false;   // stray Return: end track (as Cseq::Export does)
 					return;
 				}
 
-				// Fin.
+				// Fin: the player loop closes the track (SeqTrack::Close, 0x201B68).
 				if (c == 0xFF)
 				{
-					releaseTrackNotes(rt, t, currentSample);
+					releaseChannels(rt, t, currentSample, Release::All);
 					t.active = false;
 					return;
 				}
@@ -1357,7 +1401,8 @@ namespace play
 				// Mono/poly (C5): a per-track voice-allocation flag MIDI cannot carry
 				// (the converter demotes it to a notice). Nonzero = mono: a new note on
 				// the track re-triggers its single voice (the previous note releases at
-				// the new note-on). Toggling does not touch already-sounding voices.
+				// the new note-on). Turning it off leaves sounding voices alone; turning
+				// it on releases them all.
 				if (c == 0xB2)
 				{
 					bool drop = false;
@@ -1368,13 +1413,11 @@ namespace play
 						t.mono = (val != 0);
 
 						// Mono ON runs ReleaseAllChannel + FreeAllChannel (Session 8 Q2,
-						// 0x2E372C/0x2E3738): an open length-0 note is released and every
-						// channel leaves the track's list. (Already-sounding timed notes
-						// keep their gates here, as before.)
+						// 0x2E372C/0x2E3738): every channel is released and leaves the
+						// track's list.
 						if (t.mono)
 						{
-							releaseOpenNotes(rt, t, currentSample);
-							t.channels.clear();
+							releaseChannels(rt, t, currentSample, Release::All);
 						}
 					}
 
@@ -1392,10 +1435,9 @@ namespace play
 
 					if (!drop)
 					{
-						// Both edges also run ReleaseAllChannel + FreeAllChannel (Session
-						// 8 Q2): open length-0 notes release, channels leave the list.
-						releaseTrackNotes(rt, t, currentSample);
-						t.channels.clear();
+						// Both edges run ReleaseAllChannel + FreeAllChannel (Session 8
+						// Q2): every channel is released and leaves the list.
+						releaseChannels(rt, t, currentSample, Release::All);
 						t.tieOn = (v != 0);
 					}
 
@@ -1469,7 +1511,7 @@ namespace play
 				// each latch (or `_t`-glide) their own curve; the block persists across a
 				// target switch, so a value commanded on any target survives it -- exactly
 				// the converter's wire/shadow model, but trivially, since the player keeps
-				// the values. Applied per frame in renderVoice; pitch cents = depth x range.
+				// the values. Applied per frame in renderVoice; pitch cents = depth x range x 100/128.
 				if (c == 0xCA || c == 0xCB || c == 0xCC || c == 0xCD)
 				{
 					ParamCurve& curve =
@@ -1537,8 +1579,11 @@ namespace play
 					continue;
 				}
 
-				// Track mute (0xDD): nonzero suppresses this track's notes; time still
-				// advances (so the rest of the sequence stays in sync).
+				// Track mute (0xDD), SeqTrack::SetMute 0x191EF8 (Session 8 Q4). The mode
+				// is the argument's low byte: 0 unmutes; 1 mutes and leaves sounding notes
+				// alone; 2 mutes and releases every channel the track owns; 3 mutes and
+				// stops them at once; 4 and above do nothing. A muted track skips its
+				// note-ons and keeps its timing.
 				if (c == 0xDD)
 				{
 					bool drop = false;
@@ -1546,7 +1591,21 @@ namespace play
 
 					if (!drop)
 					{
-						t.muted = (v != 0);
+						int mode = v & 0xFF;
+
+						if (mode == 0)
+						{
+							t.muted = false;
+						}
+						else if (mode <= 3)
+						{
+							if (mode >= 2)
+							{
+								releaseChannels(rt, t, currentSample, (mode == 3) ? Release::Stop : Release::All);
+							}
+
+							t.muted = true;
+						}
 					}
 
 					++t.cursor;
@@ -1928,6 +1987,7 @@ namespace play
 			p.priority = ev.priority;
 			p.track = ev.track;
 			p.mono = ev.mono;
+			p.stopAt = ev.stopSample;   // 0xDD mode 3; the pool may still steal it earlier
 
 			// C8 pitch modifiers (sweep / portamento / tie region), for the VoiceMod.
 			p.sweepFromSemis = ev.sweepFromSemis;

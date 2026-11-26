@@ -506,6 +506,23 @@ House rules:
 
 ### Fixed
 
+- **`caesar-play` — a track releases its notes where the console does, and
+  track mute has its four modes.** Read from the Mii Plaza binary: closing a
+  track (`Fin`, or another track re-opening it with `0x88`), either edge of a
+  tie (`0xC8`) and mono switched on (`0xB2`) put every note the track still has
+  sounding into its release at that moment, whatever length it has left and
+  whatever the damper holds. The player released only length-0 notes there, so
+  a long note written just before `Fin` rang for its full written length, and a
+  sequence that ended with the damper down rang to the `--max-seconds` cap.
+  Track mute (`0xDD`) is a mode, not a switch: 0 unmutes, 1 mutes new notes, 2
+  mutes and releases the sounding ones, 3 mutes and cuts them at once, 4 and
+  above do nothing; the player treated every non-zero value as mode 1. Measured
+  on four archives: 8 notes in 5 Mii Plaza sounds, 14 in 14 Kirby: Planet
+  Robobot sounds, 55 in 37 WarioWare Gold sounds and 12 in 4 Kid Icarus:
+  Uprising sounds now release earlier, none later. Changes `caesar-play`
+  renders and `--trace` gates of those sounds; the eight render goldens are
+  byte-identical; converter outputs identical.
+
 - **`caesar-play` — pitch vibrato is no longer 28% too deep.** The pitch LFO's
   peak deviation is (depth / 128) × range semitones; the player used
   depth × range cents. The console's own DSP pitch, read back while it played
