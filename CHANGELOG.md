@@ -137,6 +137,15 @@ House rules:
 
 ### Fixed
 
+- **Builds again with GCC 15.** The Linux CI job had been failing since the
+  hosted runners moved to Ubuntu 26.04, because neither vendored library
+  compiled there: libsmfc's header defines `bool` with a typedef, which C23
+  (GCC 15's default dialect) rejects, and about twenty sf2cute headers use
+  `uint16_t` and friends without including `<cstdint>`, which libstdc++ 15 no
+  longer brings in through other headers. The build now pins libsmfc to C99 and
+  force-includes `<cstdint>` for sf2cute on non-MSVC compilers; the vendored
+  sources are untouched. Build only; output-identical (MSVC gets no new flag).
+
 - **Sequences of an archive without a string table now bind to their own
   bank.** The sound record's symbol-index word was only consumed when the
   archive had a string table, so on a table-less archive the bank reference was

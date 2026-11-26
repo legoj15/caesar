@@ -41,6 +41,13 @@ add_library(libsmfc STATIC
 # Consumers include it as "libsmfc/libsmfc.h", so expose the src/ root.
 target_include_directories(libsmfc PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
+# libsmfc predates <stdbool.h>: its header does `typedef int bool` whenever
+# `bool` is not a macro. C23 makes `bool` a keyword and GCC 15 defaults to C23,
+# where that typedef is a hard error, so pin the dialect the code was written
+# for instead of editing the vendored header. (MSVC has no C99 switch and takes
+# no flag from this.)
+set_target_properties(libsmfc PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON)
+
 # ---------------------------------------------------------------------------
 # Vendored: sf2cute 0.2 — SoundFont 2 writer (C++14, by gocha, zlib license).
 # Defined here directly rather than via its own CMakeLists so we skip its
@@ -80,6 +87,15 @@ target_include_directories(sf2cute
     PRIVATE       "${SF2CUTE_DIR}/src/sf2cute")
 
 target_compile_features(sf2cute PUBLIC cxx_std_14)
+
+# About twenty sf2cute headers use uint16_t and friends without including
+# <cstdint>, relying on another standard header to bring it in. libstdc++ 15
+# stopped doing that, so the library no longer compiles there as shipped.
+# Force-include the header for the library's own translation units rather than
+# editing each vendored file. (MSVC's headers still provide the types.)
+if(NOT MSVC)
+    target_compile_options(sf2cute PRIVATE -include cstdint)
+endif()
 
 # ---------------------------------------------------------------------------
 # caesar_core — the reusable parser/exporter library: the six BCSAR format

@@ -5809,3 +5809,47 @@ for it.
   orchestrator without a further round. Not run by any reviewer: the corpus
   A/B and the real-archive traces (no game data in the review containers);
   those rest on the gate runs above.
+
+## Issue-tracker pass: the tracker organised, CI repaired, the DSP tap brought up on the console (2026-11-26)
+
+A session whose brief was the tracker itself: finish moving project state into
+GitHub Issues, organise it, then work the queue. New finds were to be fixed in
+place, not filed.
+
+### The tracker
+
+The 46 issues from the 2026-11-16 migration carried types but no milestones and
+no native links; every dependency was a sentence in a body. Added the `v0.6.0`
+milestone, six blocked-by links (#23 on #22; #26 and #27 on #25; #29 on #28;
+#32 on #18 and #19) and grouped the capture-program issues (#24 to #27) under
+stage 3 (#18). #12 (Linux and macOS presets) was already shipped in a517e66
+and is closed after a fresh-clone preset build on Debian.
+
+A 44-agent sweep then read HISTORY, the design docs, the tool docs, the source
+comments, the changelog and the agent memory for open work no issue covers, and
+audited each issue against the current code. 88 candidates came back. They were
+verified one by one against the tree; what survived went onto the issue that
+owns it as a note, or was fixed here. The audit's per-issue code facts are what
+the implementation briefs of this session were written from.
+
+### CI had been red for nine days: GCC 15
+
+The sweep's audit of #11 turned up something no issue tracked: the Linux job
+has failed on every push since the hosted runners moved to Ubuntu 26.04
+(GCC 15.2). Two independent breaks, both in vendored code:
+
+- `src/libsmfc/libsmfc.h` does `typedef int bool` whenever `bool` is not a
+  macro. C23 makes `bool` a keyword and GCC 15 defaults to C23.
+- About twenty sf2cute headers use `uint16_t` and friends with no `<cstdint>`.
+  libstdc++ 15 stopped including it transitively.
+
+Fixed in `CMakeLists.txt` without touching the vendored sources: libsmfc is
+pinned to C99 (`C_STANDARD 99`; MSVC has no C99 switch and takes no flag), and
+sf2cute's own translation units get `-include cstdint` on non-MSVC compilers.
+Reproduced and verified in an `ubuntu:26.04` container on the dev VM (GCC
+15.2.0): before, the errors CI shows; after, all three binaries build. On
+Windows the change relinks nothing but the player (see the gate below).
+
+`.mcp.json` and `.claude/` (machine-local agent tooling: an absolute path and a
+LAN address) are now in `.gitignore`. Both outside reviewers of the next change
+flagged them, because an untracked file rides along in every review snapshot.

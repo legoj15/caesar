@@ -18,6 +18,10 @@ CMakeUserPresets.json
 Thumbs.db
 CLAUDE.md
 
+# Machine-local agent tooling (absolute paths and a LAN address; never shared)
+.claude/
+.mcp.json
+
 # Local A/B verification harness (hardcodes this machine's corpus path)
 tools/ab-verify/
 
