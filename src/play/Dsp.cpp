@@ -229,20 +229,22 @@ namespace play
 			return static_cast<float>((v + 2) / 4);  // +2 = round-to-nearest of /4
 		}
 
-		// The envelope updates once per DSP frame (160 samples / 32728 Hz = 4.889 ms),
-		// matching the sequence runtime's frame clock. NW4R's Update takes an integer
-		// msec per sound frame; the exact 3DS cadence is unconfirmed (a Net-B item).
-		const double kMsPerFrame = 1000.0 * static_cast<double>(kFrameSamples) / static_cast<double>(kNativeRate);
+		// The envelope's clock. Channel::Update calls EnvGenerator::Update(env, 5)
+		// (MiiPlaza 0x14A030 `mov r1,#5`) once per DSP frame, so the envelope moves 5
+		// nominal milliseconds every 4.889 ms: it runs 2.27% fast against wall-clock
+		// time. Console-measured through the DSP tap (2026-11-26): release bytes 60,
+		// 100, 114 and 124 fall 0.0909, 0.2308, 0.5000 and 3.0 dB per frame, which is
+		// calcRelease x 5; the 4.889 this used before gives 0.0889, 0.2256, 0.4889
+		// and 2.933.
+		const int kEnvMsPerUpdate = 5;
 
-		// The envelope value floor / attack start. NW4R's exact reset constant is not
-		// byte-confirmed in this binary (a Net-B item); -2000 in the value domain maps
-		// (see gainFromValue) to ~1e-10 amplitude -- inaudible -- so attack rises from
-		// silence and release settles to silence. Decay/sustain timing is INDEPENDENT
-		// of this (they use the fixed DecibelSquareTable range), so only the slow-attack
-		// rise-time and the release tail-to-silence depend on it.
-		const float kEnvFloor = -2000.0f;
-		const float kAttackDone = -0.03125f;  // -1/32: attack completes near 0 (NW4R; flagged)
-		const float kStopGain = 1.0f / 32768.0f;  // 16-bit LSB: below this the voice is silent -> Stop()
+		// The envelope value's floor, and where an attack starts: -904, in tenths of
+		// a dB (EnvGenerator::Init, 0x190564: -90.4f x 10). A releasing channel stops
+		// when the value passes below it (0x149E94). Tap-measured on attack bytes 100,
+		// 110, 118 and 124: the first level written is 10^(-904 x m^5 / 200), e.g.
+		// -547 for byte 100; a -2000 start would have written silence there.
+		const float kEnvFloor = -904.0f;
+		const float kAttackDone = -0.03125f;  // -1/32: attack completes near 0 (0x14B0AC)
 
 		// Convert an envelope value to a LINEAR amplitude gain: amplitude =
 		// 10^(value/200). The table stores 400*log10(v/127) ("the dB of the square"),
@@ -296,24 +298,31 @@ namespace play
 				}
 			}
 
-			void advance(double ms)
+			// One Channel::Update: kEnvMsPerUpdate milliseconds of envelope time.
+			void advance()
 			{
+				const float ms = static_cast<float>(kEnvMsPerUpdate);
+
 				switch (status)
 				{
 					case Attack:
-						// mValue *= attackMul each ms (compounded over the frame). For
-						// attackMul == 0 (byte 127) this snaps to 0 in one step: instant.
-						value *= powf(attackMul, static_cast<float>(ms));
-
-						if (value > kAttackDone)
+						// The engine multiplies once per millisecond and tests after each
+						// (the loop at 0x14B088), so the attack can finish part-way through
+						// an update. attackMul == 0 (byte 127) ends it on the first pass.
+						for (int i = 0; i < kEnvMsPerUpdate && status == Attack; ++i)
 						{
-							value = 0.0f;
-							status = (holdRemain > 0.0f) ? Hold : Decay;
+							value *= attackMul;
+
+							if (value > kAttackDone)
+							{
+								value = 0.0f;
+								status = (holdRemain > 0.0f) ? Hold : Decay;
+							}
 						}
 						break;
 
 					case Hold:
-						holdRemain -= static_cast<float>(ms);
+						holdRemain -= ms;
 
 						if (holdRemain <= 0.0f)
 						{
@@ -323,7 +332,7 @@ namespace play
 
 					case Decay:
 					{
-						value -= decayRate * static_cast<float>(ms);
+						value -= decayRate * ms;
 						float target = static_cast<float>(DecibelSquareTable[sustainIdx]);
 
 						if (value <= target)
@@ -338,9 +347,9 @@ namespace play
 						break;
 
 					case Release:
-						value -= releaseRate * static_cast<float>(ms);
+						value -= releaseRate * ms;
 
-						if (value <= kEnvFloor || gainFromValue(value) <= kStopGain)
+						if (value < kEnvFloor)
 						{
 							value = kEnvFloor;
 							status = Done;
@@ -352,7 +361,11 @@ namespace play
 				}
 			}
 
-			float gain() const { return gainFromValue(value); }
+			// The engine turns the value into amplitude through a table indexed by
+			// (int)value + 904 (0x14B338), so the gain moves in whole tenths of a dB,
+			// truncated toward zero. Every level the tap captured during an attack sits
+			// on that grid (-547, -331, -200, -121, -73 ... for byte 100).
+			float gain() const { return gainFromValue(truncf(value)); }
 			bool done() const { return status == Done; }
 		};
 	}
@@ -785,7 +798,7 @@ namespace play
 				env.noteOff();
 			}
 
-			env.advance(kMsPerFrame);
+			env.advance();
 			s += kFrameSamples;
 
 			if (env.done())
@@ -950,7 +963,7 @@ namespace play
 				}
 
 				float gPrev = env.gain();
-				env.advance(kMsPerFrame);
+				env.advance();
 				float gNext = env.gain();
 
 				gCur = gPrev;

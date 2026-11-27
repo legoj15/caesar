@@ -6438,6 +6438,91 @@ timeout once its forced terminate has not taken. That fits all three outcomes
 (a plugin that never left crashed at the unmap first; one that leaves hangs;
 no plugin reboots), but no run has isolated it.
 
+### Battery v3 through the DSP tap, and the envelope put on the console's clock (2026-11-26, #28)
+
+Both battery-v3 tracks were played in the plaza's music player with the tap
+armed and read against `caesar-play --trace` of the same cartridge with a new
+tool, `tools/play-compare/tap_compare.py`. It pairs every predicted note with
+the captured voice start nearest its time and reports onset, time at full
+level, what followed (a release tail and its slope, or a cut), the DSP rate and
+the two lane gains.
+
+| | frames | lost | predicted notes found | worst onset | pitch at start | lane gains |
+|---|---|---|---|---|---|---|
+| track A | 14,010 | 0 | 48 of 48 | −5.6 ms | exact | within 0.00001 |
+| track B | 12,215 | 2 | 17 of 17 | +24.9 ms (after two note-wait parks) | exact | within 0.00001 |
+
+**What each probe said**
+
+| probe | console | player before this |
+|---|---|---|
+| A1 pan sweep, 17 bytes | both lanes on the table law at every byte | same |
+| A2 tempo doubled under a 192-tick note | ended after 997 ms | same (tick-grid lengths, `deb5011`) |
+| A3 24 one-tick notes at 240 ticks/s | 4 started with every gain at zero (the 6th, 7th, 17th, 18th) | 2 silent (the 10th, 21st) |
+| A4 one-tick note, damper down | held 2,024 ms, to the pedal lift | same |
+| A5 length-0 note, then `0xC8` | released (884 ms tail) | same |
+| A6 `0xDD` 2, then `0xDD` 3 | 2 releases (884 ms tail), 3 cuts | same |
+| A7 second track reaches Fin, note sounding | released at Fin (885 ms tail) | same |
+| B1 attack bytes 100, 110, 118, 124 | first level `10^(−904·m⁵/200)`, then `m⁵` per frame, on a 0.1 dB grid | started at −2000, `m^4.889` per frame, no grid |
+| B2 one-shot wave, unbent / −6 / +5.9 semitones | 983 / 1,384 / 699 ms: plays to its end at the bent pitch | same, one or two frames shorter |
+| B3 length-0 one-shot under note-wait | the next note starts when the wave ends | same, 8 to 15 ms earlier per park |
+| B4 3-semitone glide at 120 and 240 bpm | 1,056.0 ms both times, linear in semitones | same |
+| B5 vibrato depth 127, range 2 | ±1.984 semitones at 19.18 Hz | same |
+
+Loop lengths: track A 38.058 s on the console, 38.070 s modelled; track B
+34.778 s against 34.771 s.
+
+**The envelope clock.** The release tails are per-frame gain writes, so they
+give the release law directly. Bytes 60, 100, 114 and 124 fall 0.0909, 0.2308,
+0.5000 and 3.0 dB per audio frame (v2 track B and v3 track A), and decay byte
+122 falls exactly 1.5 on its way to a sustain level of −20.1 dB. Every one is
+`calcRelease × 5`: the engine's `Channel::Update` calls
+`EnvGenerator::Update(env, 5)` (`0x14A030`, handoff Q8) and, as the capture now
+shows, does so once per audio frame. The envelope therefore advances 5 nominal
+milliseconds every 4.889 ms and runs 2.27% fast against the clock. The player
+advanced it by 4.889.
+
+**The attack.** For byte 100 the console wrote, as tenths of a dB below the
+final level: −547, −331, −200, −121, −73, −44, −26, −16, −9, −5, −3, −2. That
+is −904 multiplied by `attackTable[100]⁵` once per frame, truncated toward zero
+to a whole tenth of a dB (the engine's dB-to-amplitude table is indexed by
+`(int)value + 904`). The first level written is already one update in; a start
+at −2000 would have written silence there. A releasing voice is switched off
+on the frame its value passes below −904: 180 falling frames at 0.5 dB, zero on
+the 181st.
+
+`src/play/Dsp.cpp` now has the three constants the binary has: the envelope
+step is 5 per frame (five 1 ms multiplies for the attack, tested after each, as
+the loop at `0x14B088` does), the start and floor are −904, a release ends when
+the value passes below the floor, and the gain is taken from the truncated
+value. `tap_compare.py` reads those constants and the attack table out of
+`Dsp.cpp` and compares: all four attack curves equal the console's to 0.00001
+frame by frame, and the release slopes are 0.0909, 0.2308, 0.5000 and 3.0000.
+
+Effect on renders: seven of the eight pinned renders moved and were re-pinned
+(`se-square`, an instant envelope throughout, did not). Against the two console
+recordings the envelope-fit residuals are 1.68 dB and 1.85 dB (1.69 and 1.85
+before): the change is too small for the analog comparison to see, which is why
+it took the tap to find. Gate: full pass.
+
+**The tick clock (measured, not yet in the player).** A clock that carries the
+time to the next tick and re-reads the tempo after every tick, so that a tempo
+change takes effect inside the frame it lands in, reproduces all 48 note-start
+frames of track A and exactly its four silent one-tick notes. The player's
+clock (accumulate at the frame's tempo, apply a change from the next frame)
+gets 40 of the 48 and the wrong silent notes; no variant that defers the tempo
+change does better than 42. The sub-tick phase at the start is not a constant:
+track A fits 0.03 of a tick, v2 track B fits 0.08 to 0.11. Which one-tick notes
+go silent therefore differs between plays; the rule and the rate (four of 24
+here, 3.5 expected) are what can be modelled.
+
+**Smaller things the captures show.** The console disables a one-shot voice one
+or two frames after its last sample, and a track parked by note-wait resumes
+then, not at the sample's end. A capture of the wrong track was made by
+counting presses instead of reading the title (battery B is the row titled
+"Find Mii / Dark Room"; the count was 22 in July and 23 now). It is kept:
+2,511 voice starts of real plaza music.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6555,3 +6640,4 @@ no plugin reboots), but no run has isolated it.
 - `reviewer` twice more (the whole change, then the three edits made after it): pass with nits both times; the nits that were defects are fixed. Round three ended the loop.
 - orchestrator: the first exit fix (events as stop conditions) and the three rounds of review fixes. Not started at `implement_single`: defect fixes on code already in hand, each under 30 lines.
 - orchestrator: `tools/play-compare/tap_compare.py` (about 300 lines). Not delegated, against the ladder: it grew a column at a time while the captures were being read, each addition answering what the last run showed. A brief would have had to be rewritten after every run.
+- orchestrator: the envelope constants in `src/play/Dsp.cpp`. Not started at `implement_single`: three constants and one loop, with the evidence already in hand; the brief would have been longer than the edit. Gate full pass.

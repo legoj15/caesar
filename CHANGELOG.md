@@ -553,6 +553,15 @@ House rules:
 
 ### Fixed
 
+- `caesar-play`: the volume envelope now runs on the console's clock. The
+  engine steps it 5 nominal milliseconds per 4.889 ms audio frame, starts an
+  attack at −90.4 dB and reads gains off a 0.1 dB table; the player stepped it
+  4.889 ms, started at −200 dB and used no table. Measured through the DSP tap:
+  four attack curves and five decay and release rates now match the console
+  frame for frame. Changes `caesar-play` renders wherever an envelope is not
+  instant (attacks rise sooner, every envelope phase is 2.27% shorter); seven
+  of the eight pinned renders were re-pinned. Converter output is identical.
+
 - `tools/dsp-tap`: the plugin now leaves when its title exits. It had declared
   that it manages loader events itself, so the loader never told it the title
   was going and then unmapped it under a running thread (two console crashes on
