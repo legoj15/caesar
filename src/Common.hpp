@@ -68,7 +68,7 @@ struct ParseContext
 	// The id the next Push hands out: never 0 (0 marks "no frame") and never
 	// reused, so a stale id cannot name a fresh frame. Ids only grow and frames
 	// are only appended, so the list is always sorted by id. (All of this holds
-	// for the first 2^32 pushes of one context; an archive makes thousands.)
+	// for the first 2^32 - 1 pushes of one context; an archive makes thousands.)
 	uint32_t NextFrameId = 1;
 
 	// How many frames in the list are dead and not yet squeezed out.
