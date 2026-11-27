@@ -2042,7 +2042,7 @@ namespace play
 		const uint32_t maxSamples = maxSeconds * kNativeRate;
 
 		// A hard cap bounds each voice's envelope release tail (a release byte 0 is a
-		// ~19-minute tail) so the bus cannot grow unbounded past the render window.
+		// 9.4-minute tail) so the bus cannot grow unbounded past the render window.
 		// The VM needs it too: the note-wait channel check computes voice ends.
 		const uint32_t renderCap = maxSamples + 2u * kNativeRate;
 
@@ -2056,14 +2056,15 @@ namespace play
 		// re-reads the tempo after each one, so a tempo command takes effect within
 		// the frame it lands in. The first tick runs in the first frame.
 		//
-		// Console-measured (battery v3 track A through the DSP tap, 2026-11-26): this
-		// rule reproduces the start frame of all 48 notes and which one-tick notes
-		// the console starts silent. The rule it replaces (add the frame's ticks at
-		// the frame's tempo, take the whole part, apply a tempo change from the next
-		// frame) matched 40 of the 48, and no variant that defers the tempo change
-		// matched more than 42. The console's own phase at the start of a play is
-		// not constant (0.03 of a tick on one capture, about 0.1 on another), so the
-		// zero used here is the nominal case, not a measured one.
+		// Console-measured (battery v3 track A through the DSP tap, 2026-11-26): given
+		// the phase that play started with (0.03 of a tick), this rule reproduces the
+		// start frame of all 48 notes and which one-tick notes the console starts
+		// silent. The console's phase at the start of a play is not constant (about
+		// 0.1 of a tick on another capture), so the zero used here is the nominal
+		// case, and with it 45 of the 48 land on the console's frame. The rule this
+		// replaces (add the frame's ticks at the frame's tempo, take the whole part,
+		// apply a tempo change from the next frame) put 40 there, and no variant
+		// that defers the tempo change did better than 42 at any phase.
 		const double frameSeconds = static_cast<double>(kFrameSamples) / static_cast<double>(kNativeRate);
 
 		auto ticksPerSecond = [&rt]()
@@ -2096,7 +2097,9 @@ namespace play
 				next = 1.0 / ticksPerSecond();
 			}
 
-			ticksToNext = (next - rest) * ticksPerSecond();
+			// Negative only when the last track ended inside this frame (the inner
+			// loop left early); nothing reads it then, but keep what it says true.
+			ticksToNext = std::max(0.0, (next - rest) * ticksPerSecond());
 
 			++frame;
 		}

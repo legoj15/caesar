@@ -241,8 +241,9 @@ namespace play
 		// The envelope value's floor, and where an attack starts: -904, in tenths of
 		// a dB (EnvGenerator::Init, 0x190564: -90.4f x 10). A releasing channel stops
 		// when the value passes below it (0x149E94). Tap-measured on attack bytes 100,
-		// 110, 118 and 124: the first level written is 10^(-904 x m^5 / 200), e.g.
-		// -547 for byte 100; a -2000 start would have written silence there.
+		// 110, 118 and 124: the first level written is 10^(trunc(-904 x m^5) / 200),
+		// e.g. -547 for byte 100 (-547.3 before the truncation, see gain()); a -2000
+		// start would have written silence there.
 		const float kEnvFloor = -904.0f;
 		const float kAttackDone = -0.03125f;  // -1/32: attack completes near 0 (0x14B0AC)
 
@@ -267,7 +268,7 @@ namespace play
 
 		// The ported EnvGenerator state machine. Phases: Attack (multiply toward full),
 		// Hold (dwell at peak), Decay (rate down to Sustain level), Sustain (hold),
-		// Release (rate down on note-off). Update runs once per frame.
+		// Release (rate down on note-off). advance() runs once per audio frame.
 		struct EnvGen
 		{
 			enum Status { Attack, Hold, Decay, Sustain, Release, Done };
