@@ -36,6 +36,13 @@ struct Cgrp
 	std::streamoff Length;
 	uint8_t* Data = nullptr;
 
+	// The frame this object's constructor pushed (Push returns its id); the
+	// destructor removes that frame by id, so the wave archives this group
+	// stores in the archive-lifetime Cwars map -- which outlive it -- keep
+	// their own frames, and the group cannot leave its frame behind by
+	// removing one of theirs.
+	uint32_t Frame = 0;
+
 	std::map<int, Cwar*>* Cwars;
 	std::vector<Cbnk*> Cbnks;
 	std::vector<Cseq*> Cseqs;
@@ -81,8 +88,8 @@ struct Cgrp
 
 	// Walk the parsed file table: dump each embedded sub-file, construct the child
 	// Cbnk/Cseq/Cwar objects (in the file-table walk), then convert them in the
-	// deferred second loops -- that deferral is what makes group-path warnings fire
-	// with a sibling frame on top, so it is preserved exactly. Call only after a
-	// successful Parse.
+	// deferred second loops. The deferral keeps the stdout echoes and the
+	// diagnostics of every group child at their historical points in the output
+	// streams, so it is preserved exactly. Call only after a successful Parse.
 	bool Export();
 };

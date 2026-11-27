@@ -114,7 +114,7 @@ int main(int argc, char* argv[])
 			// Scope the parse context to this one input: a fresh ParseContext
 			// per input means every input behaves exactly as if it were the
 			// only argument on the command line -- no analysis .log rows,
-			// dropped/approximated notices, or diagnostic stack frames survive
+			// dropped/approximated notices, or diagnostic frames survive
 			// from an earlier input. (The leaked cerr format flags live on the
 			// stream, not the context, so they still carry across inputs; that
 			// is unchanged.) -w is applied from the positional accumulator.

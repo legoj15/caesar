@@ -6744,6 +6744,68 @@ libsmfc inserts an event by scanning back from the end of its track, so a
 part converted behind events already written (the 61 overlap cases) costs time
 in proportion to those events. Real data is far too small for it to show.
 
+### #49, first step: parse frames with identity (2026-11-27)
+
+`ParseContext` kept three parallel containers, a stack of file names, a stack
+of buffer bases and a vector of buffer ranges, that every model object pushed
+in its constructor and popped in its destructor. `Pop()` removed whatever was
+on top. That is only right when objects die in the reverse of the order they
+were built, and they do not: a `Csar` keeps its wave archives alive in a map
+while it goes on parsing, so their frames sit above its own; a stack-local
+`Cgrp`'s wave archives are stored in the `Csar` and outlive it, so the dying
+group popped one of theirs and left its own behind. Three open bugs are that
+one defect seen from three sides (#41, #45, #46).
+
+**The change.** One list of frames, each with an id that is never reused.
+`Push` returns the id (and still echoes the file name to stdout); `Pop(id)`
+retires that frame wherever it is and ignores an id it does not know; `Csar`,
+`Cgrp`, `Cwar`, `Cwav`, `Cbnk` and `Cseq` each keep the id of the frame they
+pushed. The pointer forms of `Warning`, `Assert` and `Error` resolve their
+frame from the pointer: the newest frame whose buffer contains it, and only
+failing that the newest frame. `CheckBounds` keeps its rule over the new list.
+
+A retired frame is not erased. An archive destroys its children oldest first,
+tens of thousands of wave frames at a time, and erasing from the front of a
+vector would have made that quadratic (an outside reviewer measured 2.7 s for
+40,000 frames on the first version). The frame is found by binary search on
+its id, marked dead and stripped of its buffer so it contains no pointer;
+dead frames are dropped from the end at once and squeezed out of the middle
+when they outnumber the live ones.
+
+**Evidence.** Corpus A/B without `-w`: all 274,598 output files and both
+console streams of the 93 archives identical. With `-w`: output files
+identical, stdout identical, stderr different in 80 archives, and a
+line-by-line comparison of those 80 found 50,415 warning blocks changed on
+their `WARNING IN` and `AT POSITION` lines and on nothing else. The old
+position was a negative pointer difference printed as hex (`0xFFFFFFFFFFFF…`)
+in 50,321 of them and a plausible but wrong number in 94; all 50,415 new
+positions are small offsets, under an archive name (44,637), a bank (5,462)
+or a group (316). Run to run: the old build, run twice over the corpus with `-w`, disagreed
+with itself in 10 of the 93 archives; the new build, run twice, is identical
+in all 93.
+
+The diagnostics goldens' one changed surface was `w-dlplay`, which had pinned
+four of those wrong lines ("`WARNING IN 9.bcwav`, `AT POSITION
+0xFFFFFFFFFFFF4A48`" for a warning the archive raises about its own bytes at
+`0xA28`); re-captured. The render, console-tolerance and round-trip nets pass.
+
+**What this unblocks.** #46 (deleting a displaced wave archive no longer
+removes somebody else's frame), the rest of #45 (pointer-form positions no
+longer depend on what was opened last), and #41 once reads are checked
+against the reader's own frame rather than the newest containing one. Each
+stays open with its own synthetic input still to write.
+
+**Review.** Round one: deepseek-flash built both versions, ran the smoke
+fixtures under a sanitizer and found no regression, with three observations
+(the quadratic teardown, an unguarded null base in an unreachable diagnostic
+path, the harness README describing the old stacks), all acted on; shop26 ran
+out of time building a synthetic group archive and filed nothing. Round
+two (deepseek-flash; shop26 had no free slot) ran 800,000 randomized
+push, pop, read and diagnostic operations against an erase-based model with
+no difference, and timed the teardown of 200,000 frames at 9.5 ms. Its one
+finding, a bounds test that compared a pointer with a dead frame's null
+bounds, is fixed.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6877,3 +6939,9 @@ in proportion to those events. Real data is far too small for it to show.
 - `review_fast` round one on #50 (shop26: approve; deepseek-flash: comment; both built harnesses from the real sources): eight low findings, six acted on, listed in the write-up above. Left alone: an off-boundary re-open cuts the earlier part where the player keeps it running (malformed input only, and the console closes the track), and the too-late notice still fires for a part that ended in rests.
 - `review_fast` round two on #50 (shop26 and deepseek-flash, both approve): all six fixes confirmed by harness; a stale comment and a diagnostic that counted notes the writer drops, both fixed by the orchestrator.
 - `reviewer` (Haiku) was not available after the first checker round: the launches for the checker's second round and for #50 both stopped on the weekly limit. Those rounds rest on the outside reviewers and the orchestrator's own reading.
+- orchestrator: the facts for #49 (the six push/pop pairs, the echo-only frame, who else reads the stacks). Not `scout`: Haiku was over its weekly limit.
+- `implement_single` (glm-5.3) on #49, first step: complete in one pass. It linked all three programs with warnings as errors and compared old against new on the 14 smoke fixtures in both modes. Applied cleanly; built on MSVC at the first try.
+- `review_fast` round one on #49 (deepseek-flash: comment, three observations, all acted on; shop26 timed out building a synthetic group archive and filed nothing).
+- orchestrator: the fixes for that round (a retired frame is marked dead and found by binary search instead of erased; the null-base guard; the diagnostics-harness README). About 40 lines; fixes for review findings on a change in hand.
+- `review_fast` round two on #49 (deepseek-flash only: shop26 had no free slot and no stand-in was left, so degraded): a differential harness over 800,000 operations found no difference from an erase-based model; one low finding (a null guard in `CheckBounds`) fixed.
+- orchestrator: `tools/ab-verify` (local, untracked) kept its lock handle until garbage collection, so a second run chained in the same PowerShell session refused to start; it now lets go of the previous run's handle first.

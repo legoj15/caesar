@@ -572,6 +572,16 @@ House rules:
 
 ### Fixed
 
+- **`-w` warnings name the right file and the right position.** A per-item
+  warning took its file name and its position from whichever file the
+  converter had opened last, not from the file the warning was about. Over the
+  93-archive corpus that put 50,415 warnings in 80 archives under the wrong
+  name, 50,321 of them at a meaningless position such as
+  `0xFFFFFFFFFFFF4A48`. Each now names the file its position lies in and the
+  offset inside that file. Output-identical without `-w` (every output file
+  and both console streams); with `-w`, only the `WARNING IN` and
+  `AT POSITION` lines of those warnings change.
+
 - **The MIDI exporter starts each track where the sequence opens it, and
   converts every open.** A track-open command starts its track at the tick the
   command runs, and opening a running track again restarts it from the new

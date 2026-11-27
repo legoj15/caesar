@@ -163,12 +163,12 @@ Cbnk::Cbnk(const string& fileName, uint8_t* data, streamoff length, map<int, Cwa
 
 	Data = data;
 
-	Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
+	Frame = Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
 }
 
 Cbnk::~Cbnk()
 {
-	Ctx.Pop();
+	Ctx.Pop(Frame);
 
 	// Data is borrowed from the parent's buffer (freed by the parent, after this
 	// child); do not delete it here.
@@ -651,7 +651,9 @@ bool Cbnk::Export()
 		// Keep the per-sample stdout echo (empty range: no reads happen here now).
 		// Relocated with the resolution from the parse-phase CWAV walk; the echo is
 		// the only stdout inside a Cbnk conversion, so its overall order is unchanged.
-		Ctx.Push(to_string(Cwavs[i].Id) + ".wav", nullptr, 0);
+		// The frame is echo-only (a null base), carried in a local and popped at the
+		// end of this iteration.
+		uint32_t wavFrame = Ctx.Push(to_string(Cwavs[i].Id) + ".wav", nullptr, 0);
 
 		uint16_t chanCount = src->ChanCount;
 		uint32_t sampleRate = src->SampleRate;
@@ -699,7 +701,7 @@ bool Cbnk::Export()
 			loopEnd = static_cast<uint32_t>(leftPcm.size());
 		}
 
-		Ctx.Pop();
+		Ctx.Pop(wavFrame);
 
 		if (chanCount == 1)
 		{

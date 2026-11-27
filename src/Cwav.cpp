@@ -28,12 +28,12 @@ Cwav::Cwav(const string& fileName, uint8_t* data, streamoff length, ParseContext
 
 	Data = data;
 
-	Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
+	Frame = Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
 }
 
 Cwav::~Cwav()
 {
-	Ctx.Pop();
+	Ctx.Pop(Frame);
 
 	// Data is borrowed from the parent wave archive's buffer (freed by the Cwar,
 	// after this child); do not delete it here.

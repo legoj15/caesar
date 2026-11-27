@@ -70,6 +70,11 @@ struct Cseq
 	std::streamoff Length;
 	uint8_t* Data = nullptr;
 
+	// The frame this object's constructor pushed (Push returns its id); the
+	// destructor removes that frame by id, so a sequence deleted out of order
+	// with its neighbours still leaves their frames alone.
+	uint32_t Frame = 0;
+
 	// Header words parsed off the CSEQ/DATA headers, retained for the emit phase
 	// and round-trip. DataOffset locates the DATA section; the command map is
 	// keyed relative to DataOffset + 8, and Export derives every diagnostic
@@ -141,7 +146,7 @@ struct Cseq
 	// Walk the parsed model (the convert-time VM + control-flow interpreter) and
 	// write the .mid beside FileName. Reads only model state (Commands,
 	// DataOffset), never Data -- so every diagnostic position is the true
-	// DATA-relative offset regardless of what frame tops the shared stack.
+	// DATA-relative offset regardless of which frames are live.
 	// startOffset is the entry's start position within the sequence data,
 	// relative to DATA+8 (the same space the command map is keyed in). These
 	// archives pack many entries into one shared sequence bank, each beginning

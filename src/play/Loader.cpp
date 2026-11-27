@@ -62,12 +62,12 @@ namespace play
 
 	LoadedArchive::LoadedArchive() = default;
 
-	// Destruction order (reverse member order): seq -> bank -> csar -> ctx. This
-	// pops the ParseContext frames in the order that keeps the stack balanced:
-	// the sequence and bank frames (pushed last, during resolveSequence) release
-	// first, then ~Csar deletes the wave archives it built (each popping its own
-	// frame) before its own, and the ParseContext -- referenced by every object
-	// above -- is torn down last of all.
+	// Destruction order (reverse member order): seq -> bank -> csar -> ctx.
+	// Every object removes its own ParseContext frame by id, so the frame list
+	// stays balanced whatever the order; this order keeps the borrowed buffers
+	// valid (the sequence and bank, which parse spans of the Csar's buffer,
+	// release before ~Csar frees it) and tears the ParseContext -- referenced by
+	// every object above -- down last of all.
 	LoadedArchive::~LoadedArchive() = default;
 
 	unique_ptr<LoadedArchive> loadArchive(const string& path)
@@ -250,7 +250,9 @@ namespace play
 	void releaseSequence(LoadedArchive& arch)
 	{
 		// Reverse of the build order: the switch banks (built last, on demand), then the
-		// sequence, then its bank (both built by resolveSequence, bank first).
+		// sequence, then its bank (both built by resolveSequence, bank first). Each
+		// object removes its own ParseContext frame, so the order is a convention
+		// rather than a requirement.
 		arch.switchBanks.clear();
 		arch.seq.reset();
 		arch.bank.reset();

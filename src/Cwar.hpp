@@ -27,6 +27,12 @@ struct Cwar
 	uint8_t* Data = nullptr;
 	bool OwnsData = false;
 
+	// The frame this object's constructor pushed (Push returns its id); the
+	// destructor removes that frame by id -- the Cwavs freed ahead of it in
+	// ~Cwar each remove their own, so nothing here depends on destruction
+	// unwinding in push order.
+	uint32_t Frame = 0;
+
 	// Header word parsed off the CWAR/0x40 block, retained for round-trip.
 	uint32_t Version = 0;              // cwarVersion
 

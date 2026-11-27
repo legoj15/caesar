@@ -27,7 +27,7 @@ Csar::Csar(const char* fileName, const Options& opts, ParseContext& ctx) : Ctx(c
 	Ctx.RequireOpen(ifs.good(), Length, FileName);
 	Data = new uint8_t[Length];
 
-	Ctx.Push(FileName, Data, Length);
+	Frame = Ctx.Push(FileName, Data, Length);
 
 	ifs.seekg(0, ios::beg);
 	ifs.read(reinterpret_cast<char*>(Data), Length);
@@ -41,7 +41,7 @@ Csar::~Csar()
 		delete cwar.second;
 	}
 
-	Ctx.Pop();
+	Ctx.Pop(Frame);
 
 	delete[] Data;
 }
@@ -635,13 +635,14 @@ bool Csar::Export(const string& archiveDir)
 	path baseDir(archiveDir);
 
 	// The .log rows this level contributed were logged as it walked; each was
-	// tagged with whatever frame topped the diagnostic stack at that moment (the
-	// last direct wave-archive's frame, not the archive's, once any wave archive is
-	// built). Replaying them here -- in the same walk order, before the same child
-	// is constructed -- reproduces those tags and that order byte-for-byte, which a
+	// tagged with the name of the newest frame at that moment (the last direct
+	// wave-archive's, not the archive's, once any wave archive is built).
+	// Replaying them here -- in the same walk order, before the same child is
+	// constructed -- reproduces those tags and that order byte-for-byte, which a
 	// pure parse pass could not (it has no child frames pushed).
 
-	// File-table words first (top is still the archive frame -- no child built yet).
+	// File-table words first (the newest frame is still the archive's own -- no
+	// child built yet).
 	for (const CsarFile& file : Files)
 	{
 		if (file.Is220C)
@@ -913,8 +914,8 @@ bool Csar::Export(const string& archiveDir)
 
 			// Parse the group's model, then run its child-dump/recurse walk, back to
 			// back (mirrors the other children): the two-loop deferral inside the
-			// group is preserved, so group-path warnings still fire with a sibling
-			// frame on top exactly as before.
+			// group is preserved, so the stdout echoes and group-path warnings fire
+			// at the same points in the stream exactly as before.
 			if (!group.Parse() || !group.Export())
 			{
 				return false;

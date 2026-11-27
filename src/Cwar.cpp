@@ -37,7 +37,7 @@ Cwar::Cwar(const string& fileName, uint8_t* data, streamoff length, bool ownsDat
 		Data = data;
 	}
 
-	Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
+	Frame = Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
 }
 
 Cwar::~Cwar()
@@ -47,7 +47,7 @@ Cwar::~Cwar()
 		delete cwav;
 	}
 
-	Ctx.Pop();
+	Ctx.Pop(Frame);
 
 	// Only free Data when it is our own copy; a borrowed span belongs to the
 	// parent (freed there, after this child -- see the construction sites).

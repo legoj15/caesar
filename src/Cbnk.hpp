@@ -129,6 +129,11 @@ struct Cbnk
 	std::streamoff Length;
 	uint8_t* Data = nullptr;
 
+	// The frame this object's constructor pushed (Push returns its id); the
+	// destructor removes that frame by id, so a bank deleted out of order with
+	// its neighbours still leaves their frames alone.
+	uint32_t Frame = 0;
+
 	std::map<int, Cwar*>* Cwars;
 	Options Opts;
 

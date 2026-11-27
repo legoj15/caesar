@@ -203,12 +203,12 @@ Cseq::Cseq(const string& fileName, uint8_t* data, streamoff length, ParseContext
 
 	Data = data;
 
-	Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
+	Frame = Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
 }
 
 Cseq::~Cseq()
 {
-	Ctx.Pop();
+	Ctx.Pop(Frame);
 
 	// Data is borrowed from the parent's buffer (freed by the parent, after this
 	// child); do not delete it here.
@@ -881,10 +881,8 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	// The parsed command map plus DataOffset are the whole input to the emit
 	// walk; Data is never read here. Every diagnostic below locates via stored
 	// offsets (DataOffset + 8 + the command's own offset), so its AT POSITION is
-	// the true DATA-relative offset even when this Cseq's frame is not the top of
-	// the shared stack (the group-resident/deferred case) -- the heap-layout
-	// nondeterminism the old `here = Data + ...` / `pos - Offsets.top()` form
-	// suffered.
+	// the true DATA-relative offset with no pointer to resolve and no dependence
+	// on which frames are live (the group-resident/deferred case included).
 	auto& commands = Commands;
 	uint32_t dataOffset = DataOffset;
 
@@ -1405,7 +1403,7 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		// DATA-relative position of the command now being emitted, for any
 		// dropped-event notice. A stored offset (DataOffset + 8 + the command's
 		// own offset), not a raw pointer -- so the diagnostic position is correct
-		// and deterministic no matter which frame tops the shared Offsets stack.
+		// and deterministic no matter which frames are live.
 		uint32_t here = dataOffset + 8 + i->first;
 
 		// MIDI channel for this track's channel-voice messages (see channelOf).

@@ -140,6 +140,12 @@ struct Csar
 	std::streamoff Length;
 	uint8_t* Data = nullptr;
 
+	// The frame this object's constructor pushed (Push returns its id); the
+	// destructor removes that frame by id, so the wave archives kept alive in
+	// Cwars -- whose frames sit above this one while the archive goes on
+	// parsing -- are untouched when it dies.
+	uint32_t Frame = 0;
+
 	std::map<int, Cwar*> Cwars;
 	Options Opts;
 
@@ -228,8 +234,8 @@ struct Csar
 
 	// Parse the CSAR/STRG/INFO/FILE headers into the record tree above. No file
 	// output, no directory creation, no child construction, no Analyse/Warning: on
-	// well-formed input this phase is silent, and every Assert/Error fires here with
-	// only the archive's own frame on the diagnostic stack. Call once before Export.
+	// well-formed input this phase is silent, and every Assert/Error fires here
+	// while the archive's own frame is the only one pushed. Call once before Export.
 	bool Parse();
 
 	// Walk the record tree in exactly the parse order and emit everything: the

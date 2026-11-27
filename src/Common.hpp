@@ -5,16 +5,22 @@
 #include <ios>
 #include <iostream>
 #include <map>
-#include <stack>
 #include <string>
 #include <vector>
 
-// A loaded file buffer and its extent, used to bounds-check reads.
-struct Range
+// One entry on a ParseContext's frame list: the identity its pushing object
+// pops by, the name diagnostics print, and the loaded buffer's extent
+// CheckBounds validates against. Base is null for an echo-only frame (the Cbnk
+// per-sample dump echo), which is backed by no buffer and contains no pointer.
+// A frame whose object has died stays in the list for a while, marked Dead and
+// stripped of its buffer (see ParseContext::Pop).
+struct Frame
 {
-	uint8_t* base;
-	uint8_t* end;
-	std::string name;
+	uint32_t Id;
+	std::string Name;
+	uint8_t* Base;
+	uint8_t* End;
+	bool Dead = false;
 };
 
 // Normalize an archive-supplied output name (context-free; see the definition
@@ -37,22 +43,37 @@ void WriteFixLen(std::vector<uint8_t>& out, uint32_t value, size_t bytes, bool l
 void WriteVarLen(std::vector<uint8_t>& out, uint32_t value);
 
 // The mutable state a single parse threads through every reader, together with
-// the helpers that read and diagnose against it: the file-name and base-offset
-// stacks that diagnostics are positioned against, the loaded buffer extents
-// CheckBounds validates against, the analysis Log, the per-input
-// dropped/approximated Notices tally, and the -w flag. A fresh instance is
-// created per top-level input in main and passed by reference (Csar -> Cgrp ->
-// Cbnk/Cwar/Cwav/Cseq, mirroring the Options injection), which is what makes the
-// readers reentrant. Because its lifetime is scoped to one input, every input
-// behaves exactly as if it were the only argument on the command line -- no
-// analysis Log rows or Notices bleed from one input into the next (the leaked
-// cerr format flags, being on the stream rather than here, still carry across).
+// the helpers that read and diagnose against it: the frame list that names the
+// loaded buffers and bounds-checks reads against them, the analysis Log, the
+// per-input dropped/approximated Notices tally, and the -w flag. A fresh
+// instance is created per top-level input in main and passed by reference
+// (Csar -> Cgrp -> Cbnk/Cwar/Cwav/Cseq, mirroring the Options injection), which
+// is what makes the readers reentrant. Because its lifetime is scoped to one
+// input, every input behaves exactly as if it were the only argument on the
+// command line -- no analysis Log rows or Notices bleed from one input into the
+// next (the leaked cerr format flags, being on the stream rather than here,
+// still carry across).
 struct ParseContext
 {
 	bool ShowWarnings = false;
-	std::stack<std::string> FileNames;
-	std::stack<uint8_t*> Offsets;
-	std::vector<Range> Buffers;
+
+	// The pushed parse frames, oldest first. Every model object appends one in
+	// its constructor (keeping the id Push returns) and removes exactly that
+	// frame in its destructor, so a frame is always removed by the object that
+	// pushed it however the objects die: the wave archives a Csar keeps alive
+	// for its whole life sit above its own frame without disturbing it, and a
+	// group whose children outlive it cannot leave its frame behind.
+	std::vector<Frame> Frames;
+
+	// The id the next Push hands out: never 0 (0 marks "no frame") and never
+	// reused, so a stale id cannot name a fresh frame. Ids only grow and frames
+	// are only appended, so the list is always sorted by id. (All of this holds
+	// for the first 2^32 pushes of one context; an archive makes thousands.)
+	uint32_t NextFrameId = 1;
+
+	// How many frames in the list are dead and not yet squeezed out.
+	size_t DeadFrames = 0;
+
 	std::vector<std::string> Log;
 
 	// Counts, per top-level input, of content that was skipped or approximated
@@ -61,14 +82,22 @@ struct ParseContext
 	// detail behind those counts still only prints with -w.
 	std::map<std::string, size_t> Notices;
 
+	// The frame a pointer-form diagnostic is positioned against: the newest
+	// frame whose [Base, End) contains pos -- the buffer that owns the pointer
+	// -- or, when no frame contains it, the newest frame; null only when there
+	// is no frame at all.
+	const Frame* DiagFrame(const uint8_t* pos) const;
+
 	template<typename T>
 	bool Assert(uint8_t* pos, T expected, T found)
 	{
 		if (found != expected)
 		{
+			const Frame* frame = DiagFrame(pos);
+
 			std::cerr << std::hex << std::setfill('0') << std::uppercase << std::endl;
-			std::cerr << "ERROR IN\t" << FileNames.top() << std::endl;
-			std::cerr << "AT POSITION\t0x" << std::setw(8) << pos - Offsets.top() << std::endl;
+			std::cerr << "ERROR IN\t" << (frame != nullptr ? frame->Name : std::string()) << std::endl;
+			std::cerr << "AT POSITION\t0x" << std::setw(8) << (((frame != nullptr) && (frame->Base != nullptr)) ? pos - frame->Base : static_cast<std::ptrdiff_t>(0)) << std::endl;
 			std::cerr << "EXPECTED\t0x" << std::setw(8) << expected << std::endl;
 			std::cerr << "INSTEAD GOT\t0x" << std::setw(8) << found << std::endl;
 			std::cerr << std::endl;
@@ -82,9 +111,11 @@ struct ParseContext
 	template<typename T>
 	void Error(uint8_t* pos, std::string expected, T found)
 	{
+		const Frame* frame = DiagFrame(pos);
+
 		std::cerr << std::hex << std::setfill('0') << std::uppercase << std::endl;
-		std::cerr << "ERROR IN\t" << FileNames.top() << std::endl;
-		std::cerr << "AT POSITION\t0x" << std::setw(8) << pos - Offsets.top() << std::endl;
+		std::cerr << "ERROR IN\t" << (frame != nullptr ? frame->Name : std::string()) << std::endl;
+		std::cerr << "AT POSITION\t0x" << std::setw(8) << (((frame != nullptr) && (frame->Base != nullptr)) ? pos - frame->Base : static_cast<std::ptrdiff_t>(0)) << std::endl;
 		std::cerr << "EXPECTED\t" << expected << std::endl;
 		std::cerr << "INSTEAD GOT\t0x" << std::setw(8) << found << std::endl;
 		std::cerr << std::endl;
@@ -93,17 +124,17 @@ struct ParseContext
 	void Warning(uint8_t* pos, std::string msg, const std::string& noticeCategory = "");
 
 	// Offset-taking overload: the caller supplies the AT POSITION value directly
-	// (a buffer-relative offset) instead of a raw pointer, so no `pos -
-	// Offsets.top()` subtraction is performed. The pointer form is only
-	// deterministic when the top-of-stack frame is the very buffer `pos` points
-	// into; where a reader locates a warning by a stored offset it already knows
-	// (e.g. Cseq's emit walk over a parsed command map), pass it here and the
-	// AT POSITION line is the true in-file offset regardless of what frame tops
-	// the shared stack. Identical output format to the pointer form.
+	// (a buffer-relative offset) instead of a raw pointer, so the position never
+	// depends on resolving a frame. Where a reader locates a warning by a stored
+	// offset it already knows (e.g. Cseq's emit walk over a parsed command map,
+	// which holds no live pointer at all), pass it here and the AT POSITION line
+	// is the true in-file offset. IN still names the newest frame, so prefer the
+	// pointer form whenever a pointer into the buffer is in hand. Identical
+	// output format to the pointer form.
 	void Warning(uint32_t position, std::string msg, const std::string& noticeCategory = "");
 	void FlushNotices(const std::string& inputName);
-	void Push(std::string fileName, uint8_t* data, std::streamoff length);
-	void Pop();
+	uint32_t Push(std::string fileName, uint8_t* data, std::streamoff length);
+	void Pop(uint32_t frame);
 	void RequireOpen(bool streamOk, std::streamoff length, const std::string& fileName);
 	void CheckBounds(uint8_t* pos, size_t bytes);
 	void Analyse(std::string tag, uint32_t val);

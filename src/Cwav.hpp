@@ -38,6 +38,11 @@ struct Cwav
 	std::streamoff Length;
 	uint8_t* Data = nullptr;
 
+	// The frame this object's constructor pushed (Push returns its id); the
+	// destructor removes that frame by id, so a wave freed alongside its
+	// siblings removes nobody else's frame.
+	uint32_t Frame = 0;
+
 	// Header words parsed off the CWAV/INFO headers, retained for round-trip.
 	uint32_t Version = 0;              // cwavVersion (0x40-block version word)
 	uint32_t UnalignedLoopStart = 0;  // INFO loop start before block alignment

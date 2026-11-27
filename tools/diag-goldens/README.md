@@ -32,7 +32,7 @@ the ones the fold most endangers, because every one of them is produced by the
 
 | Surface | Pinned by a fixture / invocation | Why it matters to the fold |
 |---|---|---|
-| **Assert** blocks (magic, BOM, stored length) | `assert-magic`, `assert-bom`, `assert-length` | `pos - Offsets.top()` position, `hex/uppercase/setfill` formatting, exit 1 |
+| **Assert** blocks (magic, BOM, stored length) | `assert-magic`, `assert-bom`, `assert-length` | position measured from the frame that owns the pointer, `hex/uppercase/setfill` formatting, exit 1 |
 | **Error** enum-default | `error-enum` (bad INFO chunk-id) | the `EXPECTED <string>` / `INSTEAD GOT 0x…` form |
 | **CheckBounds** throws | `bounds-overrun`, `bounds-outside` | the `archive damaged: …` text + main's `ERROR IN / MESSAGE` catch block |
 | **RequireOpen** | `require-open` (zero-byte file) | the missing/empty-file error; **stdout is empty** here (the `Push` echo never runs — pinned) |
@@ -54,32 +54,31 @@ harness error (exit 2), never a pass — otherwise a golden could silently pin a
 - **Healthy full-file output** (`.mid`/`.sf2`/`.wav`/raw dumps, and healthy
   `.log`s) — that is `ab-verify`'s territory, over the whole corpus. This
   harness touches a handful of tiny archives only.
-- **`-w` positional output that isn't deterministic.** caesar computes a
-  warning's position as `pos - Offsets.top()`. When `pos` and the top-of-stack
-  buffer base come from **different heap allocations**, the subtraction is
-  garbage that shifts run-to-run with the heap layout. This is **not** limited
-  to group-resident conversions (the stage-0 survey's wording): it fires on any
-  archive that warns during wave/bank decode — e.g. `caravel`'s `0.bcwav`
-  warnings print `0xFFFFFFFFFFFE75A8`-class values, and `pika`'s
-  `WARC_0.bcwar` warnings print *plausible-looking* values (`0x0000D860` vs
-  `0x0000E590`, a constant per-run offset) that a "looks-like-garbage" filter
-  would wrongly accept. So the `-w` golden set is chosen **empirically**: every
-  `-w` success archive is run **twice** and must be byte-identical both times,
-  in capture *and* compare (a run-to-run mismatch is exit 2). Among the small
-  archives, `pksnd` (metadata-only, 42 warning blocks) and `queenstream` (one
-  Csar-level external-stream warning) survive that filter; the multi-input and
-  corrupted goldens run **without `-w`** so they stay deterministic.
-- **The Cseq emit walk is the exception — it is now deterministic under `-w`.**
-  Since the model/exporter split (2026-07-14), every Cseq warning locates its
-  `AT POSITION` from a stored command offset (`DataOffset + 8 + offset`), not
-  `pos - Offsets.top()`, so a sequence's `-w` positions are the true
-  DATA-relative offsets regardless of the stack top. `w-dlplay` pins that
-  surface — `dlplay` is the smallest archive whose whole `-w` run is
-  deterministic **and** exercises the ~40 sequence-command warning sites. A
-  whole-corpus scan found **no** archive that routes sequences through an
-  embedded group, so a *group-resident* Cseq `-w` case cannot be pinned from this
-  corpus (it would still be nondeterministic on the untouched `Cwav`/`Cbnk`/
-  `Cgrp`/`Csar` pointer-form sites that share the archive anyway).
+- **`-w` positional output that is not deterministic.** There should be none
+  left, and the check for it stays. Until 2026-11-27 a pointer-form warning
+  took its file name and measured its position from whichever buffer had been
+  registered last, which for most warnings was not the buffer the pointer was
+  in: the result was garbage that shifted run to run with the heap layout
+  (`caravel`'s `0.bcwav` warnings printed `0xFFFFFFFFFFFE75A8`-class values;
+  `pika`'s printed plausible-looking ones a "looks like garbage" filter would
+  have accepted). A diagnostic now resolves the frame that owns its pointer
+  (`ParseContext::DiagFrame`: the newest registered buffer containing it), and
+  two `-w` runs of the whole 93-archive corpus are byte-identical. The harness
+  still runs every `-w` success archive **twice**, in capture *and* compare,
+  and a run-to-run mismatch is exit 2. That is what would catch a new
+  diagnostic whose pointer lies in no registered buffer: it falls back to the
+  newest frame and is position-garbage again. The `-w` set is still the three
+  small archives picked when most of the corpus could not be pinned (`pksnd`,
+  `queenstream`, `dlplay`); it can now grow to an archive that warns during
+  wave or bank decode. The multi-input and corrupted goldens run **without
+  `-w`**.
+- **The Cseq emit walk** locates every warning's `AT POSITION` from a stored
+  command offset (`DataOffset + 8 + offset`) rather than from a pointer, so
+  its positions are the true DATA-relative offsets by construction. `w-dlplay`
+  pins that surface: `dlplay` is the smallest archive that exercises the ~40
+  sequence-command warning sites. A whole-corpus scan found **no** archive
+  that routes sequences through an embedded group, so a *group-resident* Cseq
+  `-w` case cannot be pinned from this corpus.
 
 ## How it works
 

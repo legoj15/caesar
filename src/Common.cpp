@@ -1,12 +1,12 @@
 #include "Common.hpp"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
 #include <map>
 #include <sstream>
-#include <stack>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -14,23 +14,27 @@
 using namespace std;
 
 // Verify that a read of `bytes` bytes starting at `pos` stays inside one of the
-// currently-loaded file buffers. Offsets in these archives are read from the
-// file itself, so a corrupt or truncated file can point anywhere; without this
-// the readers would walk off the end of the buffer and crash. Throwing here
-// turns that into a clean error caught by main.
+// loaded buffers, searching the frames newest first (so a child span borrowed
+// from a parent buffer wins over the parent it was carved from). Offsets in
+// these archives are read from the file itself, so a corrupt or truncated file
+// can point anywhere; without this the readers would walk off the end of the
+// buffer and crash. Throwing here turns that into a clean error caught by main.
 void ParseContext::CheckBounds(uint8_t* pos, size_t bytes)
 {
-	for (size_t i = Buffers.size(); i-- > 0; )
+	for (size_t i = Frames.size(); i-- > 0; )
 	{
-		const Range& r = Buffers[i];
+		const Frame& f = Frames[i];
 
-		if (pos >= r.base && pos < r.end)
+		// A frame with no buffer (a dead one, or the echo-only frame) contains
+		// no pointer, and is skipped before its null bounds are compared with
+		// one: ordering a pointer against null is not defined.
+		if (f.Base != nullptr && pos >= f.Base && pos < f.End)
 		{
-			if (bytes > static_cast<size_t>(r.end - pos))
+			if (bytes > static_cast<size_t>(f.End - pos))
 			{
 				ostringstream msg;
 				msg << "archive damaged: a read of " << bytes << " byte(s) runs past the end of \""
-					<< r.name << "\" (at offset 0x" << hex << uppercase << (pos - r.base) << ")";
+					<< f.Name << "\" (at offset 0x" << hex << uppercase << (pos - f.Base) << ")";
 
 				throw runtime_error(msg.str());
 			}
@@ -117,7 +121,10 @@ void WriteVarLen(vector<uint8_t>& out, uint32_t value)
 // noticeCategory is given, the site is also flagged as dropped/approximated
 // content: it is tallied under that category and surfaced by default in the
 // per-input FlushNotices summary, so a normal run tells the user what it left
-// out even without -w. The verbose positional line below still needs -w.
+// out even without -w. The verbose positional line below still needs -w. The
+// IN/AT POSITION lines resolve the frame from the pointer itself (DiagFrame),
+// so they name the buffer that owns the pointer, not whichever frame was pushed
+// last.
 void ParseContext::Warning(uint8_t* pos, string msg, const string& noticeCategory)
 {
 	if (!noticeCategory.empty())
@@ -127,22 +134,23 @@ void ParseContext::Warning(uint8_t* pos, string msg, const string& noticeCategor
 
 	if (ShowWarnings)
 	{
+		const Frame* frame = DiagFrame(pos);
+
 		cerr << hex << setfill('0') << uppercase << endl;
-		cerr << "WARNING IN\t" << FileNames.top() << endl;
-		cerr << "AT POSITION\t0x" << setw(8) << pos - Offsets.top() << endl;
+		cerr << "WARNING IN\t" << (frame != nullptr ? frame->Name : string()) << endl;
+		cerr << "AT POSITION\t0x" << setw(8) << (((frame != nullptr) && (frame->Base != nullptr)) ? pos - frame->Base : static_cast<ptrdiff_t>(0)) << endl;
 		cerr << "MESSAGE\t\t" << msg << endl;
 		cerr << endl;
 	}
 }
 
 // Offset-taking overload (see the header). Identical to the pointer form except
-// that AT POSITION is the caller-supplied value verbatim -- no pointer
-// subtraction against Offsets.top(), so the position is correct even when the
-// stack top is a different buffer than the one the warning belongs to (the
-// heap-layout nondeterminism the pointer form suffers on deferred/borrowed
-// walks). The `hex << setfill('0') << uppercase << setw(8)` formatting matches
-// byte-for-byte, so a site that already resolved to its own buffer prints the
-// same bytes through either overload.
+// that AT POSITION is the caller-supplied value verbatim -- no frame is resolved
+// for the position, which the emit walks need because they locate their
+// diagnostics by a stored offset with no live pointer in hand. IN names the
+// newest frame. The `hex << setfill('0') << uppercase << setw(8)` formatting
+// matches byte-for-byte, so a site that already resolved to its own buffer
+// prints the same bytes through either overload.
 void ParseContext::Warning(uint32_t position, string msg, const string& noticeCategory)
 {
 	if (!noticeCategory.empty())
@@ -153,7 +161,7 @@ void ParseContext::Warning(uint32_t position, string msg, const string& noticeCa
 	if (ShowWarnings)
 	{
 		cerr << hex << setfill('0') << uppercase << endl;
-		cerr << "WARNING IN\t" << FileNames.top() << endl;
+		cerr << "WARNING IN\t" << (Frames.empty() ? string() : Frames.back().Name) << endl;
 		cerr << "AT POSITION\t0x" << setw(8) << position << endl;
 		cerr << "MESSAGE\t\t" << msg << endl;
 		cerr << endl;
@@ -186,24 +194,74 @@ void ParseContext::FlushNotices(const string& inputName)
 	Notices.clear();
 }
 
-void ParseContext::Push(string fileName, uint8_t* data, streamoff length)
+// Append a frame for a buffer a reader is about to parse, echo its name to
+// stdout, and hand back the frame's id so the pushing object can remove exactly
+// this frame when it dies.
+uint32_t ParseContext::Push(string fileName, uint8_t* data, streamoff length)
 {
-	FileNames.push(fileName);
-	Offsets.push(data);
-	Buffers.push_back({ data, data + static_cast<size_t>(length), fileName });
+	uint32_t id = NextFrameId++;
 
-	cout << FileNames.top() << endl;
+	Frames.push_back(Frame{ id, std::move(fileName), data, data + static_cast<size_t>(length) });
+
+	cout << Frames.back().Name << endl;
+
+	return id;
 }
 
-void ParseContext::Pop()
+// Retire the frame with this id wherever it sits in the list, keeping the order
+// of the others. An id that is not in the list -- 0, or a frame already popped
+// -- is ignored, so a pop can never remove a frame the popper did not push.
+void ParseContext::Pop(uint32_t frame)
 {
-	Offsets.pop();
-	FileNames.pop();
+	// The list is sorted by id (see NextFrameId), so the frame is found by
+	// binary search however many are live.
+	auto it = lower_bound(Frames.begin(), Frames.end(), frame,
+		[](const Frame& f, uint32_t id) { return f.Id < id; });
 
-	if (!Buffers.empty())
+	if ((it == Frames.end()) || (it->Id != frame) || it->Dead)
 	{
-		Buffers.pop_back();
+		return;
 	}
+
+	// Erasing it would shift every later frame, and a parent's children die
+	// oldest first -- an archive tears down tens of thousands of wave frames
+	// that way -- so the frame is only marked dead and stripped of its buffer,
+	// after which it contains no pointer. Dead frames are dropped from the end
+	// at once, which keeps the newest frame a live one and leaves nothing
+	// behind after a newest-first teardown, and are squeezed out of the middle
+	// once they outnumber the live ones.
+	it->Dead = true;
+	it->Base = nullptr;
+	it->End = nullptr;
+	it->Name.clear();
+	++DeadFrames;
+
+	while (!Frames.empty() && Frames.back().Dead)
+	{
+		Frames.pop_back();
+		--DeadFrames;
+	}
+
+	if ((DeadFrames > 64) && (DeadFrames > Frames.size() / 2))
+	{
+		Frames.erase(remove_if(Frames.begin(), Frames.end(), [](const Frame& f) { return f.Dead; }), Frames.end());
+		DeadFrames = 0;
+	}
+}
+
+const Frame* ParseContext::DiagFrame(const uint8_t* pos) const
+{
+	for (size_t i = Frames.size(); i-- > 0; )
+	{
+		const Frame& f = Frames[i];
+
+		if (f.Base != nullptr && pos >= f.Base && pos < f.End)
+		{
+			return &f;
+		}
+	}
+
+	return Frames.empty() ? nullptr : &Frames.back();
 }
 
 // Reject a failed or empty file open before its length is used to allocate a
@@ -257,7 +315,7 @@ string TypedName(const string& name, const string& type)
 
 void ParseContext::Analyse(string tag, uint32_t val)
 {
-	Log.push_back(FileNames.top() + "," + tag + "," + to_string(val));
+	Log.push_back((Frames.empty() ? string() : Frames.back().Name) + "," + tag + "," + to_string(val));
 }
 
 void ParseContext::Dump(string fileName)

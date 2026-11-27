@@ -262,11 +262,11 @@
       "root": "LocalAppData",
       "rel": "caesar-diag/goldens/manifest.json",
       "sha256": null,
-      "pinnedExeSha256": "9678AF2079B7FDFA7A52AE1A3378DA8C1692DBD99E7DF2F5BADBAE079E6951CA",
+      "pinnedExeSha256": "670072D835A4F59FA7C4CA18E1F9AC84875FEEF0981255F5DC8A691C80BE2BE6",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar 0.5.1 (exe 9678AF20..), captured 2026-07-14. 11 fixtures + 19 diagnostic surfaces (asserts / enum / bounds / CLI-error / -w positional / multi-input .log bleed), regenerated from 4 corpus source archives (caravel, pksnd, queenstream, dlplay) each run and self-verified against this manifest's shas. No silent-skip mode: the harness errors on any missing golden."
+      "provenance": "caesar 0.5.1 (exe 9678AF20..), captured 2026-07-14. 11 fixtures + 19 diagnostic surfaces (asserts / enum / bounds / CLI-error / -w positional / multi-input .log bleed), regenerated from 4 corpus source archives (caravel, pksnd, queenstream, dlplay) each run and self-verified against this manifest's shas. No silent-skip mode: the harness errors on any missing golden. Re-captured 2026-11-27 (exe 670072D8..) for #49: w-dlplay had pinned four Csar-level warnings under the wrong file name at a negative position; they now name the archive and its offsets. The other 17 surfaces are unchanged."
     }
   ]
 }

@@ -174,11 +174,13 @@ namespace play
 
 	// The loaded, resolved object graph for one archive plus (optionally) one
 	// chosen sequence. Members are declared in dependency order so their reverse
-	// destruction pops the ParseContext frames in the safe order: the seq/bank
-	// (pushed last) release before the Csar (whose ~Csar frees the wave archives
-	// it constructed), and the ParseContext outlives every object that holds a
-	// reference to it. The wave archives themselves live in Csar::Cwars, decoded
-	// in-memory by the loader (never written to disk).
+	// destruction stays inside the pointer lifetimes: the seq/bank (built last,
+	// parsing spans borrowed from the Csar's buffer) release before the Csar,
+	// whose ~Csar frees the wave archives it constructed, and the ParseContext --
+	// whose frames every object removes by its own id, whatever the order --
+	// outlives every object that holds a reference to it. The wave archives
+	// themselves live in Csar::Cwars, decoded in-memory by the loader (never
+	// written to disk).
 	struct LoadedArchive
 	{
 		std::unique_ptr<ParseContext> ctx;
@@ -228,9 +230,11 @@ namespace play
 	// no disk round-trip happens. Returns false on failure (message to stderr).
 	bool resolveSequence(LoadedArchive& arch, const SequenceInfo& info);
 
-	// Drop the resolved sequence and every bank built for it, in the reverse of the
-	// order they were built (the ParseContext frames must pop in that order), so
-	// resolveSequence can bind the next sequence of a multi-sequence run (--trace).
+	// Drop the resolved sequence and every bank built for it, so
+	// resolveSequence can bind the next sequence of a multi-sequence run
+	// (--trace). Each object removes its own ParseContext frame by id, so the
+	// release order is free; the bank still releases after the sequence that
+	// played against it, as built.
 	void releaseSequence(LoadedArchive& arch);
 
 	// Return the parsed bank at CbnkRecords index `bankIndex`, building + caching it

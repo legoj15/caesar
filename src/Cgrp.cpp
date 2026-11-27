@@ -28,7 +28,7 @@ Cgrp::Cgrp(const string& fileName, uint8_t* data, streamoff length, map<int, Cwa
 
 	Data = data;
 
-	Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
+	Frame = Ctx.Push(filesystem::path(FileName).filename().string(), Data, Length);
 }
 
 Cgrp::~Cgrp()
@@ -43,7 +43,7 @@ Cgrp::~Cgrp()
 		delete cbnk;
 	}
 
-	Ctx.Pop();
+	Ctx.Pop(Frame);
 
 	// Data is borrowed from Csar's buffer (freed by Csar, after this stack-local
 	// group and every child above); do not delete it here.
@@ -322,10 +322,8 @@ bool Cgrp::Export()
 		// Parse then emit, back to back per sequence (the Cwar/Cwav split
 		// convention). Deferred to this second loop exactly as the old single
 		// Convert() was, so the per-file interleave is unchanged; the emit walk
-		// now locates its diagnostics via stored offsets, so a group-resident
-		// sequence's -w AT POSITION is the true DATA-relative offset instead of a
-		// heap-layout-dependent subtraction against whatever child frame tops the
-		// shared stack.
+		// locates its diagnostics via stored offsets, so a group-resident
+		// sequence's -w AT POSITION is the true DATA-relative offset.
 		if (!Cseqs[i]->Parse() || !Cseqs[i]->Export())
 		{
 			return false;
