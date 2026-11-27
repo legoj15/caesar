@@ -572,6 +572,24 @@ House rules:
 
 ### Fixed
 
+- **The MIDI exporter starts each track where the sequence opens it, and
+  converts every open.** A track-open command starts its track at the tick the
+  command runs, and opening a running track again restarts it from the new
+  place. The exporter used to start every opened track at tick 0, convert only
+  the last place a track was opened at, and ignore an open aimed at a
+  lower-numbered track. Each open is now converted as its own part, from its
+  own tick until the track ends or is opened again; a note still sounding
+  there is shortened to that tick, as the console releases it. Over the
+  93-archive corpus 390 `.mid` files in 40 archives change and no other output
+  file does. Checked against the player's own schedule, sequences with a track
+  starting at the wrong tick fall from 233 to 2 and sequences missing a track
+  from 21 to 13 (the rest wait on zero-length notes being timed), and none
+  that matched stops matching. Two new notices say where a `.mid` cannot
+  follow the console: "tracks opened more than once (the parts share one MIDI
+  channel; the console resets its state at each open)", and "OpenTrack
+  restarts that overlap an earlier part of the same track". Changes `.mid`
+  output for those 390 files only.
+
 - `caesar-play`: the tick clock follows the console's rule. It carries the
   time to the next tick and re-reads the tempo after every tick, so a tempo
   change takes effect inside the audio frame it lands in, and the first tick

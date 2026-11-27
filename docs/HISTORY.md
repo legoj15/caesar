@@ -6613,6 +6613,137 @@ system titles. No console capture has yet shown a masked-off track staying
 silent; that probe is listed on #28. Review also turned up that the exporter
 has never honoured the tick or the track from which a `0x88` runs (#50).
 
+### #50: the MIDI exporter opens tracks when and where the sequence does (2026-11-27)
+
+Review of the track-mask change turned up that the exporter had never honoured
+the tick at which a `0x88` (OpenTrack) runs, nor the track that runs it. Its
+model was one target offset per track index: the last `0x88` to name an index
+won, every opened track started at tick 0, and only indices above the current
+one were ever walked.
+
+**How wrong, measured first.** A temporary instrumented build, output
+byte-identical, counted over the 93-archive corpus:
+
+| what the `0x88` does | commands | archives |
+|---|---|---|
+| runs after tick 0: the opened track was converted from tick 0 anyway | 1,357 | 40 |
+| targets an index opened earlier: only the last target was converted | 389 | 20 |
+| is issued by a track other than track 0 | 102 | 14 |
+| targets a lower index than the track issuing it: never converted | 50 | 9 |
+| targets the track running it: ignored, correctly | 1,334 | 11 |
+
+**A checker before a fix.** `tools/play-compare/mid_trace_compare.py` compares
+each converted `.mid` with what the player's sequence VM schedules, per
+sequence and per track, as multisets of (track, tick, key). The player is the
+reference: its OpenTrack arm is the disassembled one. The tool pairs a
+sequence with its file through name, start offset and bank folder, which
+`caesar-play --trace` now prints in its `# seq` summary lines; an earlier
+version paired by name alone and could not place 726 sequences whose names
+repeat across banks, nor see a sequence that schedules no note. Verdicts per
+track: `same`, `missing`, `extra`, `shifted` (same notes, same spacing,
+another start tick), `fewer`, `more`, `differs`.
+
+**The engine's rule** (the player's `openTrack`, the `0x88` arm of
+`processTrack`, and `stepOneTick`): tracks run concurrently and are visited in
+index order within a tick. A `0x88` closes its target if it is running, which
+releases the notes it is sounding, and starts it at the new offset with fresh
+parameters. So the target runs its first command in the same tick when its
+index is higher than the opener's, and in the next tick when it is lower.
+
+**The change.** The exporter still walks one track at a time, but over a list
+of *runs*: every `0x88` records one (index, offset, start tick, and the tick of
+the command itself). The next run walked is the pending one with the lowest
+(index, start tick, discovery order); index first, because player and global
+variables persist across the walk and that order is the old one for every
+sequence the old model converted correctly. A run stops executing at the start
+tick of the next run of its index, and a note or held tie it is still sounding
+is shortened to the tick of that `0x88`, never to nothing: libsmfc sorts a
+note-off ahead of a note-on at the same tick. A run of an index whose start
+tick another run of the same index shares converts nothing, which is the old
+"last target wins" for opens issued in one tick. The execution budget is
+counted per index across its runs, so a re-opened runaway track gets no fresh
+budget and the walk's worst case is unchanged; a sequence records at most 256
+opens.
+
+**Corpus effect.** 390 `.mid` files change, in 40 archives, and no other file
+of 274,598 does:
+
+| archive | changed `.mid` |
+|---|---|
+| Mii Plaza fishing game (`MEET4_FSH`) | 52 |
+| Kirby: Planet Robobot (`Torte`) | 41 |
+| Majora's Mask 3D (`JokerSound`) | 40 |
+| Kirby: Triple Deluxe (`Parufe`) | 24 |
+| Mii Plaza (`MeetSound`, four dumps) | 23, 23, 16, 16 |
+| Mario Kart 7 (`ctr_dash`) | 23 |
+| `mars_sound_data` | 18 |
+| Luigi's Mansion (`GreenCube`) | 11 |
+| Tri Force Heroes (`Alice`) | 10 |
+| Ocarina of Time 3D (`QueenSound`) | 8 |
+| 27 more archives | 1 to 7 each |
+
+Against the player's schedule, over the 34,661 sequences the player can
+trace (another 10,489 bind to banks that are not in the archive, the external
+group files of #7, and are reported as `untraced`):
+
+| verdict | before | after |
+|---|---|---|
+| match | 30,410 | 30,625 |
+| a track shifted | 233 | 2 |
+| a track missing | 21 | 13 |
+| differs | 454 | 406 |
+| fewer | 8 | 1 |
+| more | 3,343 | 3,422 |
+| extra | 192 | 192 |
+
+No sequence left `match`. 195 went from `shifted` to `match`, 12 from
+`differs`, 6 from `missing`, 2 from `fewer`; the rest of the movement is
+sequences whose shifted track is now right while another track still disagrees
+for its own reason.
+
+**New notices.** "tracks opened more than once (the parts share one MIDI
+channel; the console resets its state at each open)": 345 across 15 archives.
+The console initialises a track's parameters at every open; the parts of a
+re-opened track share one SMF track and channel, so volume, pan, program and
+bend carry over from one part to the next in the `.mid`. "OpenTrack restarts
+that overlap an earlier part of the same track": 61 across 12 archives. A
+higher-indexed track re-opens a lower one, and the walk meets that `0x88` only
+after it has converted the lower track past that tick, so it can no longer cut
+it there. Neither limit can be lifted inside a one-track-at-a-time walk; the
+exact answer is to export from the player's schedule (see #51). The open cap
+fires nowhere.
+
+"OpenTrack to unallocated tracks" rises from 152 to 162: tracks that were
+never converted now run, and some of their opens are aimed outside the mask.
+
+**What is left, and what the checker found besides.** The 2 `shifted` and 13
+`missing` sequences that remain all contain a zero-length note, as do 98 of 99
+`differs` sequences in a six-archive census. The console parks a track after a
+zero-length note until the sound has finished; the exporter carries on at the
+same tick, so everything after it is early, and a sound held indefinitely gets
+no note at all. Filed as #51. `more` is almost always a tie: the player
+schedules one note and retunes it, where a `.mid` needs a note per pitch (307
+of 369 in the same census). The 192 `extra` are all in the three dumps of
+`niji_sound` (Pokémon Sun and Ultra Sun): the `.mid` has notes on tracks the
+player schedules none for. Not looked into.
+
+**Gate.** The diagnostics, render, console-tolerance and round-trip nets pass.
+The corpus A/B reports the 390 files and 15 archives of notice changes above.
+
+**Review.** Two rounds on the exporter change and two on the checker, by
+outside reviewers that each built a harness from the real sources; the
+in-house reviewer was over its weekly quota for the second half. Round one on
+the exporter (approve, and comment-only) produced: the note clamp cast an
+unsigned difference to a signed length; a note cut by a lower-indexed re-open
+ran one tick long; a sequence-wide budget let a re-opened runaway track burn a
+budget per run; the cap accepted 255 opens under a message that said 256; the
+channel notice's wording assumed walk order is time order. All fixed, and
+round two (two approvals) confirmed each by harness. Round one on the checker
+found the pairing gaps above. One known cost remains:
+libsmfc inserts an event by scanning back from the end of its track, so a
+part converted behind events already written (the 61 overlap cases) costs time
+in proportion to those events. Real data is far too small for it to show.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6737,3 +6868,12 @@ has never honoured the tick or the track from which a `0x88` runs (#50).
 - orchestrator: #39 converter half (about 25 lines of code in `src/Cseq.cpp` and `src/Csar.cpp`). Not started at `implement_single`: under the 30-line threshold with the scout's facts in hand.
 - `reviewer` on #39: pass with nits; caught a changelog line the change made false and the forward-only track walk (filed as #50).
 - `review_fast` on #39: deepseek-flash, standing in for shop26 (no free slot), built its own harness and found that two repeated entries with different masks would overwrite one `.mid` (fixed: first mask kept, with a notice; it fires nowhere in the corpus). glm-flash was cut off by a rate limit part-way and filed nothing, so the group ended degraded.
+- `implement_single` (glm-5.3): `tools/play-compare/mid_trace_compare.py`, the measuring tool for #50. Complete in one pass. The brief staged its sample `.mid` files under a folder name `.gitignore` excludes, so they never reached the container (the orchestrator's fault); it generated its own fixtures from the sample trace instead.
+- `reviewer` + `review_fast` on the checker (deepseek-flash; shop26 failed at once and got no stand-in, so the group ended degraded): both found that pairing fell back to the bare-name file after several suffixed candidates, and that sequences with no note rows were never compared; the reviewer also found the `--mid-dir` form pairing across archives, and deepseek-flash that candidates ignored the bank folder.
+- orchestrator: the checker rework after that review (pairing by bank folder, the `# seq` summary fields in the player's trace, `fewer`/`more`, `--list`/`--jobs`; about 200 lines). Not sent down the ladder: fixes for review findings on a change in hand, and the pairing rule came out of reading the converter's naming code in this session.
+- `review_fast` round two on the checker (glm-flash; shop26 had no free slot and its stand-in was refused as session-busy, so degraded again): approve; one stale comment fixed, one over-strict pairing case left as it is (it reports `unpaired` rather than guess).
+- `implement_single` (glm-5.3, `no_build`): the #50 exporter change. Complete in one pass; it linked the real sources into a harness and checked itself on 15 synthetic sequences. Applied cleanly and built on MSVC at the first try.
+- orchestrator, on that patch before review: the entry run's record dereferenced the start iterator (undefined on an empty command map), and the channel-state notice fired for any earlier open rather than for an earlier part that was actually converted.
+- `review_fast` round one on #50 (shop26: approve; deepseek-flash: comment; both built harnesses from the real sources): eight low findings, six acted on, listed in the write-up above. Left alone: an off-boundary re-open cuts the earlier part where the player keeps it running (malformed input only, and the console closes the track), and the too-late notice still fires for a part that ended in rests.
+- `review_fast` round two on #50 (shop26 and deepseek-flash, both approve): all six fixes confirmed by harness; a stale comment and a diagnostic that counted notes the writer drops, both fixed by the orchestrator.
+- `reviewer` (Haiku) was not available after the first checker round: the launches for the checker's second round and for #50 both stopped on the weekly limit. Those rounds rest on the outside reviewers and the orchestrator's own reading.
