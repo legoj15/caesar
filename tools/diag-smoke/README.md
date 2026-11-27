@@ -33,10 +33,21 @@ always errors. Two fixtures (`embedded-file-overrun`,
 `unknown-file-record-type`) use a second base that adds a bank record and an
 embedded file. That base has no control of its own, because its 16-byte
 embedded stub is not a valid bank; `-v` shows both fixtures stop at the check
-they name, before the stub is parsed. Every fixture other than the five
+they name, before the stub is parsed. Every fixture other than the six
 controls (`control`, `group-control`, `group-warc-id-collision`,
-`direct-war-control`, `direct-adpcm-control`) must exit exactly 1 (never a crash)
-and print its marker.
+`direct-war-control`, `direct-adpcm-control`, `bank-control`) must exit exactly
+1 (never a crash) and print its marker.
+
+`bank-control` swaps the stub for a whole bank with no samples and no
+instruments (`build_cbnk_empty`), which parses, converts and re-serialises.
+Three fixtures are about *placements*: numbers the parser keeps without
+reading through them, and which `Serialize` later writes at. They are
+`strg-first-offset-outside` (the first string's placement; the string itself
+is read from where the records end), `file-offset-outside` (the FILE block's
+placement, unused when no record needs an embedded file) and
+`bank-info-placement-past-end` (the bank's INFO placement; the chunk is read
+at a fixed position). Before each was checked at parse time the converter
+accepted the archive and `caesar-roundtrip` wrote outside its output buffer.
 
 Four fixtures (`group-*`) use a third base: the archive's one internal file is
 a group (a `.bcgrp` built by `build_bcgrp`) holding one wave archive per file
@@ -101,7 +112,7 @@ default exit status of 1 is an ordinary one.
 | Family marker | Printed by | Fixtures |
 |---|---|---|
 | `INSTEAD GOT` | `ParseContext::Assert` (the `Error` block prints the same line; these four hit `Assert`) | `bad-magic`, `bad-bom`, `wrong-declared-length`, `info-length-overrun` |
-| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun`, `group-file-overrun`, `group-length-past-end`, `direct-war-wave-past-end`, `direct-adpcm-odd-sample-past-end` |
+| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `strg-first-offset-outside`, `file-offset-outside`, `bank-info-placement-past-end`, `embedded-file-overrun`, `group-file-overrun`, `group-length-past-end`, `direct-war-wave-past-end`, `direct-adpcm-odd-sample-past-end` |
 | `EXPECTED A valid chunk type` / `... file type` | `ParseContext::Error` (enum default arm) | `unknown-info-chunk-id`, `unknown-file-record-type` |
 | `could not open or read file` | `ParseContext::RequireOpen` | `empty-file`, `missing-file` |
 

@@ -6983,6 +6983,54 @@ in and filed nothing. What a Linux container cannot check, the crash
 check's reading of Windows exit codes and the placement of the three
 programs in a Visual Studio build, was run here on Windows.
 
+### #56: three placements the parser kept without checking (2026-11-27)
+
+`Serialize` rebuilds an archive positionally: each part is written back at the
+placement the parser kept for it, into a buffer the size of the source. That
+is only safe if every placement was read through at parse time, and three were
+not.
+
+| placement | why the parser never read through it | what `Serialize` writes there |
+|---|---|---|
+| the first STRG string | it is read from where the records end; only strings 2..n are read from their placement | the string |
+| the FILE block (`Csar`) | embedded files are reached through it only when a record needs one | the block's 8-byte header |
+| the INFO chunk (`Cbnk`) | the chunk is read at the fixed position after the header; the word is used only to reach the two tables | the chunk's 24-byte header |
+
+With a wild value in any of them the converter accepted the archive and
+`caesar-roundtrip --verify` wrote outside its output buffer. The first was
+found by the implementer of #55; the other two by the outside reviewer of the
+fix for the first, who confirmed both under AddressSanitizer.
+
+**Fixtures first.** `strg-first-offset-outside`, `file-offset-outside` and
+`bank-info-placement-past-end`, the last on a new `bank-control`: a whole bank
+with no samples and no instruments in place of the 16-byte stub, which
+parses, converts and re-serialises. Before the checks the converter exited 0
+on all three, and the round-trip tool crashed with 0xC0000005 on the first
+two; the third overran by four bytes without crashing on Windows.
+
+**The change.** A `CheckBounds` on each placement where it is read in
+`Csar::Parse` and `Cbnk::Parse`. Nothing moves: every string is still read
+from where it was read before.
+
+**Evidence.** Smoke check: 27 of 27 fixtures, 52 of 52 tool runs ending on
+their own. Corpus A/B with and without `-w`: all 274,598 output
+files and both console streams identical, so no real archive or bank carries
+a placement the checks reject. 33,790 parts still round-trip
+byte-identically, and the other regression nets pass.
+
+**Left alone.** `Cseq` never compares its DATA and LABL lengths with the
+file; `Cseq::Serialize` grows a vector to them, so a wild length is a very
+large allocation in the round-trip tool, not a write outside a buffer. And
+`Csar::Serialize`'s copy-through helper is safe only because every caller
+copies to the offset it reads from. Both are on #57.
+
+**Review.** shop26, twice, both approve. The first round judged the string
+check sufficient (the checked extent is exactly the extent written; a zero
+length wraps and is rejected) and delivered the audit that found the other
+two. The second, scoped to those, rebuilt parent and change under
+AddressSanitizer, reproduced both writes on the parent, and found the checked
+extents cover everything either `Serialize` writes at those placements.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7132,3 +7180,6 @@ programs in a Visual Studio build, was run here on Windows.
 - `impl` (Sonnet) on #53 and #55: complete in one pass, fixtures and crash check written and shown failing first. It built old and new with AddressSanitizer on the Linux VM (five failing runs before, none after), compared 270 random well-formed ADPCM waves, and found and fixed three more unchecked spans of the same kind in the round-trip tool beyond the one in the brief, plus a destination-offset write in `Csar::Serialize` it rightly left alone (#56).
 - orchestrator: the one remaining unchecked span it listed, in `--scan-varlen` (4 lines).
 - `review_fast` on #53 and #55 (shop26: approve, no findings; glm-flash: lane error, nothing filed; degraded).
+- orchestrator: #56 (three `CheckBounds` calls in `Csar::Parse` and `Cbnk::Parse`, an empty-bank builder and four fixtures; about 20 lines of C++ and 70 of Python). Not sent down the ladder: each fix is one line once the placement is identified, and the identification was the work.
+- `review_single` (shop26) on the first check: approve, plus an audit of the three `Serialize` methods that found two more unvalidated placements, both confirmed by it under AddressSanitizer.
+- `review_single` (shop26) on the two added checks: approve, one note, no change.

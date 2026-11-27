@@ -271,8 +271,25 @@ def build_bcgrp(files):
     return bytes(grp), layout
 
 
+def build_cbnk_empty(info_offset=0x20, table_offsets=(16, 20)):
+    # Cbnk::Parse: a 0x20-byte header (magic, byte-order mark, header length,
+    # version, the file's own length, one block, the 0x5800 INFO placement and
+    # length), then the INFO chunk, which Parse reads at the fixed position
+    # right after the header: its magic and length, then the 0x100 wave table
+    # and 0x101 instrument table offsets, relative to INFO + 8. Both tables are
+    # a lone zero count here. `info_offset` is the placement word in the header:
+    # Parse reaches the two tables through it (at placement + 8 + table offset),
+    # and Cbnk::Serialize writes the whole 24-byte INFO header back at it.
+    bank = bytearray(b"CBNK")
+    bank += b"\xFF\xFE" + u16(0x20) + u32(0x01000100) + u32(0x40) + u32(1)
+    bank += u32(0x5800) + u32(info_offset) + u32(0x20)
+    bank += b"INFO" + u32(0x20) + u32(0x100) + u32(table_offsets[0]) + u32(0x101) + u32(table_offsets[1])
+    bank += u32(0) + u32(0)
+    return bytes(bank)
+
+
 def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_war=False,
-                  war_wave=None, war_sibling=True):
+                  war_wave=None, war_sibling=True, bank_file=None):
     """Return (bytearray, layout) for a minimal archive Csar::Parse accepts.
 
     All seven INFO tables are empty (a lone zero count word) unless asked:
@@ -377,7 +394,7 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
         elif war is not None:
             embedded_len = len(war)
         else:
-            embedded_len = 16
+            embedded_len = 16 if bank_file is None else len(bank_file)
 
         tables[INFO_FILE_ID] = (
             u32(1) + u32(0x220A) + u32(12)
@@ -448,7 +465,10 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
         # 16 bytes of a bank-file header: magic, byte-order mark, header
         # length, version, then the file's own length (the field Csar::Export
         # reads at +12 before slicing the file out).
-        file_block += b"CBNK" + b"\xFF\xFE" + u16(0x40) + u32(0x02010000) + u32(16)
+        if bank_file is None:
+            file_block += b"CBNK" + b"\xFF\xFE" + u16(0x40) + u32(0x02010000) + u32(16)
+        else:
+            file_block += bank_file     # a whole bank instead of the header stub
     pad32(file_block)
     file_block[4:8] = u32(len(file_block))
 
@@ -543,6 +563,43 @@ def build_strg_string_overrun():
     data, layout = build_archive()
     put32(data, layout["strg_entry_length"], 0xFFFFFF00)
     return data
+
+
+def build_strg_first_offset_outside():
+    # Csar::Parse, the STRG record loop: each record carries the string's
+    # placement, and the first string is read from where the records end, not
+    # from that placement. Its offset word is 0x100000 here, far outside the
+    # file; Csar::Serialize writes every string back at its placement, so a
+    # placement nobody validated is a write past the output buffer.
+    data, layout = build_archive()
+    put32(data, layout["strg_entry_length"] - 4, 0x100000)
+    return data
+
+
+def build_file_offset_outside():
+    # Csar::Parse, the header: the 0x2002 reference's offset word places the
+    # FILE block. Parse reaches embedded files through it only when a record
+    # needs one, and this archive has none, so nothing read there; but
+    # Csar::Serialize writes the FILE block's header back at that placement.
+    data, layout = build_archive()
+    put32(data, 0x30, 0x100000)
+    return data
+
+
+def build_bank_control():
+    # A whole (empty) bank in place of the header stub: it parses, converts and
+    # re-serialises, which the stub never could.
+    return build_archive(bank=True, file_with_embedded=True, bank_file=build_cbnk_empty())[0]
+
+
+def build_bank_info_placement_past_end():
+    # Cbnk::Parse reads the INFO chunk right after the header whatever the
+    # placement word says, and uses the word only to reach the two tables. With
+    # the placement at 44 and both table offsets 0 the two count words are read
+    # at 52, inside the 64-byte bank (a zero there), so the tables look fine;
+    # the 24-byte INFO header Cbnk::Serialize writes back at 44 does not fit.
+    bank = build_cbnk_empty(info_offset=44, table_offsets=(0, 0))
+    return build_archive(bank=True, file_with_embedded=True, bank_file=bank)[0]
 
 
 def build_embedded_file_overrun():
@@ -733,6 +790,14 @@ CASES = [
          build_truncated_header, 1, r"archive damaged", None),
     Case("strg-string-overrun", "STRG string length runs past the end of the file",
          build_strg_string_overrun, 1, r"archive damaged", None),
+    Case("strg-first-offset-outside", "the first STRG string's placement is far outside the file",
+         build_strg_first_offset_outside, 1, r"archive damaged", None),
+    Case("file-offset-outside", "the FILE block's placement is far outside the file",
+         build_file_offset_outside, 1, r"archive damaged", None),
+    Case("bank-control", "a whole, empty bank in place of the header stub",
+         build_bank_control, 0, r"\S", r"ERROR IN"),
+    Case("bank-info-placement-past-end", "the bank's INFO placement leaves no room for the INFO header",
+         build_bank_info_placement_past_end, 1, r"archive damaged", None),
     Case("embedded-file-overrun", "embedded bank file declares a length past the end",
          build_embedded_file_overrun, 1, r"archive damaged", None),
     Case("unknown-info-chunk-id", "INFO reference id no case handles",

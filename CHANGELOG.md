@@ -572,6 +572,15 @@ House rules:
 
 ### Fixed
 
+- **Three positions the parser trusted without checking are now checked.** An
+  archive's first string, its FILE block and a bank's INFO chunk each carry
+  an offset that was kept but never read through, and `caesar-roundtrip`
+  later wrote at it: with a wild value there it wrote outside its buffer,
+  while the converter accepted the archive. Such an archive now stops with
+  `archive damaged` in all three programs. Output-identical for every
+  well-formed archive (all output files and both console streams, with and
+  without `-w`; 33,790 parts still round-trip byte-identically).
+
 - **A DSP-ADPCM wave cut one byte short is rejected.** The decoder read every
   other sample's byte without checking it was there; a wave missing its last
   byte was decoded from whatever followed it in memory and converted

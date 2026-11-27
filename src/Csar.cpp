@@ -124,6 +124,12 @@ bool Csar::Parse()
 	FileLength = Ctx.ReadFixLen(pos, 4);
 	uint32_t fileOffset = FileOffset;
 
+	// Nothing below reads the FILE block's own header: embedded files are
+	// reached through this placement only when a record needs one. Serialize
+	// writes that 8-byte header back at the placement, so hold it to the
+	// archive here.
+	Ctx.CheckBounds(Data + FileOffset, 8);
+
 	if (strgOffset != 0xFFFFFFFF)
 	{
 		pos = Data + strgOffset;
@@ -152,6 +158,12 @@ bool Csar::Parse()
 
 		for (uint32_t i = 0; i < strgCount; ++i)
 		{
+			// A record's placement is where Serialize writes the string back. The
+			// first string is read from where the records end rather than from its
+			// placement, so nothing else vouches for that offset word: check the
+			// placement itself, for every string.
+			Ctx.CheckBounds(Data + Strgs[i].Offset, Strgs[i].Length - 1);
+
 			Ctx.CheckBounds(pos, Strgs[i].Length - 1);
 			Strgs[i].String = string(reinterpret_cast<const char*>(pos), Strgs[i].Length - 1);
 

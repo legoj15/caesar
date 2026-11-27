@@ -240,6 +240,12 @@ bool Cbnk::Parse()
 	InfoOffset = Ctx.ReadFixLen(pos, 4);
 	InfoLength = Ctx.ReadFixLen(pos, 4);
 
+	// The INFO chunk is read from here, right after the header, whatever the
+	// placement word says; the word is used to reach the two tables, and
+	// Serialize writes the chunk's 24-byte header back at it. Hold that
+	// placement to the bank.
+	Ctx.CheckBounds(Data + InfoOffset, 24);
+
 	if (!Ctx.Assert(pos, 0x494E464F, Ctx.ReadFixLen(pos, 4, false))) { return false; }
 	if (!Ctx.Assert<uint32_t>(pos, InfoLength, Ctx.ReadFixLen(pos, 4))) { return false; }
 	if (!Ctx.Assert(pos, 0x100, Ctx.ReadFixLen(pos, 4))) { return false; }
