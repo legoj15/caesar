@@ -1215,6 +1215,34 @@ QUICK_PLAZA_EXPECT = ExpectScreen(
 )
 
 
+# --- HOME-menu start state (measured 2026-11-26) -----------------------------
+# The harness must start at the HOME menu with no software suspended. With
+# something suspended, the path's first tap (HOME) RESUMES it, and every tap
+# after that lands in that software. The HOME menu's bottom bar tells the two
+# apart: one plain bar with nothing suspended; Close / Manual / Resume, with a
+# darker left end, when software is suspended. Bottom screen (320x240):
+#
+#   region (x, y, w, h)       | nothing suspended | plaza suspended
+#   bar left end (2, 224, ..) | (250, 65, 100)    | (159, 7, 48)
+#
+# The bar's colour comes from the console's HOME THEME, so the range below
+# belongs to the theme that was on the console when it was measured. After a
+# theme change, re-measure both states (get_screen saves each frame as a PNG).
+HOME_BAR_LEFT_REGION: tuple[int, int, int, int] = (2, 224, 6, 10)
+
+HOME_READY_EXPECT = ExpectScreen(
+    "home-nothing-suspended", "bottom",
+    region=HOME_BAR_LEFT_REGION,
+    hints={
+        "mean_rgb": ((225, 255), (40, 90), (75, 125)),
+        "note": "HOME menu with no software suspended (the bottom bar's left "
+                "end is the plain bar colour of this console's HOME theme; "
+                "measured 2026-11-26). If this fails: close the suspended "
+                "software, or return to the HOME menu, and start again.",
+    },
+)
+
+
 def plaza_music_player_path(
     ddown_count: int,
     *,
@@ -1250,6 +1278,11 @@ def plaza_music_player_path(
     measured hint (see the region table above :data:`PLAZA_MAIN_EXPECT`).
     """
     steps: list[NavStep] = []
+    if modal_clear_a_presses is None:
+        # Look before the first tap: that tap is HOME, which resumes suspended
+        # software instead of opening the menu. No taps, so a refusal here has
+        # sent nothing to the console.
+        steps.append(NavStep("home-ready", (), HOME_READY_EXPECT, settle_ms=0))
     steps.append(NavStep(
         "select-plaza-tile",
         tuple(launch_taps),

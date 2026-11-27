@@ -695,9 +695,10 @@ def test_plaza_path_structure_for_battery_a():
     # "Main Theme 1" is battery A -> one DDOWN into the track list.
     path = plaza_path_for_track("Main Theme 1")
     names = [s.name for s in path]
-    assert names == ["select-plaza-tile", "launch-plaza", "clear-modals",
-                     "enter-quick-plaza", "switch-icons", "select-music-player",
-                     "open-music-player", "select-track", "play"]
+    assert names == ["home-ready", "select-plaza-tile", "launch-plaza",
+                     "clear-modals", "enter-quick-plaza", "switch-icons",
+                     "select-music-player", "open-music-player", "select-track",
+                     "play"]
     all_taps = [tap for s in path for tap in s.taps]
     all_buttons = [tap.buttons for tap in all_taps]
     # HOME opens the menu; DLEFT saturates to the leftmost tile; 2x DRIGHT
@@ -834,6 +835,35 @@ def test_clear_modals_presses_nothing_when_already_at_the_plaza(tmp_path, monkey
     assert sink.press_log == []
     assert eye.grabs == 1
     assert res.data["checkpoints"][0]["repeats"] == 0
+
+
+def _home_bottom_frame(bar_left_rgb):
+    """A synthetic 320x240 HOME-menu bottom screen with the bar's left end
+    painted at a measured mean."""
+    from PIL import Image
+
+    img = Image.new("RGB", (320, 240), (12, 12, 12))
+    x, y, w, h = cc.HOME_BAR_LEFT_REGION
+    img.paste(bar_left_rgb, (x, y, x + w, y + h))
+    return img
+
+
+def test_path_refuses_before_any_tap_when_software_is_suspended(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # With software suspended the path's first tap (HOME) would resume it, so
+    # the refusal has to come before anything is sent.
+    path = plaza_path_for_track("Entrance")
+    sess, eye, sink = _eye_sess(tmp_path, [_home_bottom_frame((159, 7, 48))])
+    res = sess.navigate(path)
+    assert not res.ok
+    assert res.data["failed_step"] == "home-ready"
+    assert sink.press_log == [] and sink.touch_log == []
+
+    # nothing suspended: the check passes and has itself sent nothing
+    sess, eye, sink = _eye_sess(tmp_path, [_home_bottom_frame((250, 65, 100))])
+    res = sess.navigate(path[:1])
+    assert res.ok, res.message
+    assert sink.press_log == [] and sink.touch_log == []
 
 
 def _plaza_bottom_frame(view: str):
