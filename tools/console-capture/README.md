@@ -80,10 +80,18 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   `RegionMeanVerifier` wrapping `AcceptingVerifier`, identity-checks any step
   carrying a `mean_rgb` hint). Passing an integer `modal_clear_a_presses`
   keeps the old fixed-count press list, for a caller with no usable eye.
-  **Limit that remains:** the predicates describe a first visit of the
-  session — a relaunch that opens straight into the quick plaza is not
-  recognised, and the step then fails at its bound without having reached the
-  plaza.
+  **Two plaza modes, one of them not handled (measured 2026-11-26).** The
+  plaza opens either in the walkable view (the crowd; top-right "Y Mii
+  Filter") or in the quick plaza (your Mii alone; a "Y Switch Icons" tab on
+  the bottom screen), and it appears to remember which. The name-label region is white
+  in BOTH (the label reads your Mii's name in one and "Plaza" in the other),
+  so the card step passes in either, with zero presses when the plaza opens
+  straight into the quick plaza. The step after it presses `Y`, which is
+  "Switch Icons" only in the quick plaza: in the walkable view it opens the
+  Mii filter. From the walkable view the green button on the left edge of
+  the bottom screen leads to the quick plaza. The two are told apart by the
+  bottom screen at `(60, 6, 24, 10)`: (233, 233, 233) in the quick plaza,
+  (61, 133, 118) in the walkable view. Not wired in yet (issue #47).
 - **Music Player**: press `Y` ("Switch Icons") to swap the bottom grid from
   StreetPass GAMES to plaza FEATURES — the games grid never contains it —
   then touch (52, 172) (row 3 col 1, the music note): touching a tile selects
