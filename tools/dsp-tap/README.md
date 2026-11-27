@@ -150,11 +150,14 @@ same sequence.
 5. Read the log's `capture stop` line, then fetch `dsptap.bin` (about 1 MB per
    second of capture; about 270 KB/s over the file service with NTR streaming).
 6. Close Mii Plaza from the HOME menu when done, and turn the Plugin Loader off
-   again. **Do not reboot or power off from the Luma overlay while the title is
-   open with the plugin loaded: the console hangs and has to be power-cycled.**
-   That is not the plugin (it logs `exit reason=title` and leaves; with the
-   loader off the same reboot takes 16 s); it is the loader's unload step on
-   this Luma build. Closing the title first is always safe.
+   again. Closing the title first is always safe. Rebooting from the Luma
+   overlay with the title open and a plugin loaded depends on the Luma build:
+   on the fork build of 2026-11-27 and later (Rosalina's footer reads
+   `v13.5-35e53717` or newer) it works, and on that path the plugin is ended
+   with the process and logs no `exit` line; **on the earlier build
+   (`f6bdb5b7`) the console hangs and has to be power-cycled.** That hang was
+   the loader's, not the plugin's: with the loader off the same reboot always
+   completed.
 
 Before arming, read the highlighted track title on the screen. The music
 player's list has shifted by a row before, and a capture of the wrong track
