@@ -2050,8 +2050,30 @@ namespace play
 		rt.renderCap = renderCap;
 
 		// Phase A: run the concurrent tick VM to produce note events.
+		//
+		// The tick clock is the engine family's UpdateTick: it carries the time left
+		// until the next tick, runs every tick that falls inside the frame, and
+		// re-reads the tempo after each one, so a tempo command takes effect within
+		// the frame it lands in. The first tick runs in the first frame.
+		//
+		// Console-measured (battery v3 track A through the DSP tap, 2026-11-26): this
+		// rule reproduces the start frame of all 48 notes and which one-tick notes
+		// the console starts silent. The rule it replaces (add the frame's ticks at
+		// the frame's tempo, take the whole part, apply a tempo change from the next
+		// frame) matched 40 of the 48, and no variant that defers the tempo change
+		// matched more than 42. The console's own phase at the start of a play is
+		// not constant (0.03 of a tick on one capture, about 0.1 on another), so the
+		// zero used here is the nominal case, not a measured one.
+		const double frameSeconds = static_cast<double>(kFrameSamples) / static_cast<double>(kNativeRate);
+
+		auto ticksPerSecond = [&rt]()
+		{
+			return (rt.tempoBpm > 0.0 ? rt.tempoBpm : kDefaultTempoBpm) / 60.0
+				* static_cast<double>(rt.timebase > 0 ? rt.timebase : kDefaultTimebase);
+		};
+
 		uint64_t frame = 0;
-		double tickAccum = 0.0;
+		double ticksToNext = 0.0;     // ticks left until the next tick is due
 		uint64_t totalTicks = 0;
 		uint32_t lastTickSample = 0;
 
@@ -2059,21 +2081,22 @@ namespace play
 		{
 			uint32_t currentSample = static_cast<uint32_t>(frame * kFrameSamples);
 
-			double ticksPerSecond = (rt.tempoBpm > 0.0 ? rt.tempoBpm : kDefaultTempoBpm) / 60.0
-				* static_cast<double>(rt.timebase > 0 ? rt.timebase : kDefaultTimebase);
+			double rest = frameSeconds;
+			double next = ticksToNext / ticksPerSecond();
 
-			tickAccum += ticksPerSecond * (static_cast<double>(kFrameSamples) / static_cast<double>(kNativeRate));
-
-			int steps = static_cast<int>(tickAccum);
-			tickAccum -= steps;
-
-			for (int s = 0; s < steps && rt.anyActive(); ++s)
+			while (next < rest && rt.anyActive())
 			{
+				rest -= next;
+
 				rt.currentTick = totalTicks;
 				lastTickSample = currentSample;
 				stepOneTick(rt, currentSample, maxSamples);
 				++totalTicks;
+
+				next = 1.0 / ticksPerSecond();
 			}
+
+			ticksToNext = (next - rest) * ticksPerSecond();
 
 			++frame;
 		}

@@ -171,11 +171,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/bgm-den-result/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "2DB4F9B98FDF40E207BBF375894B2113E080933E571C384335AA3EBB17DE77F9",
+      "pinnedRenderSha256": "0A2510DD202117E675652907DD997A7CD4F3FBA3547F8839825A644698F55B26",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C3 first-audible sequence render (MeetSound BGM_DEN_RESULT); also an LFO-rate witness. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 58A678465361.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 5B8334114D72.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha D55BED98F65A.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C3 first-audible sequence render (MeetSound BGM_DEN_RESULT); also an LFO-rate witness. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 58A678465361.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 5B8334114D72.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha D55BED98F65A.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 2DB4F9B98FDF.."
     },
     {
       "id": "play-se-square",
@@ -184,11 +184,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/se-square/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "E0F0561271400B7E55F13EA83CA0A967C3FFB7A61E920AF6BF02DC32BDE8634C",
+      "pinnedRenderSha256": "1EE09050C7E30BA2E65B1A937E793637EAD560F73AE3CF33697E8F70AFBFB78E",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. Tiny 2-note SE (SE_SQUARE_CONGRATULATION), structural duration check. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 1BB89955F083.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 383F31640DD3.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. Tiny 2-note SE (SE_SQUARE_CONGRATULATION), structural duration check. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 1BB89955F083.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 383F31640DD3.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha E0F056127140.."
     },
     {
       "id": "play-ramp-kaen",
@@ -197,11 +197,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/ramp-kaen/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "07BC08975022381A73946CAEAEAEB7AEF2F5094DD96FE53C9B474BA60DC8620B",
+      "pinnedRenderSha256": "8F9C3AEC2B1611125C572A2FC9E9F7EEE8CB8982CE704BA23F146B5D26574481",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C7 _t ramp witness (Kirby Torte SE_BossVo_KaenAttack, ~10 s 0xC1 volume fade); LFO-rate witness. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 6AAE176EA4A8.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 65F481A6B81F.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha AABE01D949A5.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C7 _t ramp witness (Kirby Torte SE_BossVo_KaenAttack, ~10 s 0xC1 volume fade); LFO-rate witness. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 6AAE176EA4A8.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 65F481A6B81F.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha AABE01D949A5.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 07BC08975022.."
     },
     {
       "id": "play-tie-warpstar",
@@ -210,11 +210,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/tie-warpstar/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "3FBF11C4A9E80A4485541D0BE476E9D98D94995ED94555CAD7BE611886F04A4D",
+      "pinnedRenderSha256": "C0ECCF64CDED54257C85EAD44DFEEDEB87AE6CA2F2A804F86C8F99DF4F7D9C89",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C8 tie witness (Torte SE_Map_WarpstarUp2, ~246 tied notes collapse to 3 continuous voices). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 95235AFF692E.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha 4CAD6D625A1D.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C8 tie witness (Torte SE_Map_WarpstarUp2, ~246 tied notes collapse to 3 continuous voices). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha 95235AFF692E.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha 4CAD6D625A1D.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 3FBF11C4A9E8.."
     },
     {
       "id": "play-vibrato-zelda",
@@ -223,11 +223,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/vibrato-zelda/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "2CBEA20B7237BE9F1E9963F7571138A65F3C59188E836C16B3ED143A91178369",
+      "pinnedRenderSha256": "D64BA3B5C859077C17E57625E18C470A780C55272B9AD3397D3FC535396496EC",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C9 LFO-plumbing witness (WarioWare SEQ_M_ZELDA1); inert to the LFO rate constant (re-point owed on roadmap). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha DCA6668EB7D9.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 02DD15047E29.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha CA93A0BE8EA2.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C9 LFO-plumbing witness (WarioWare SEQ_M_ZELDA1); inert to the LFO rate constant (re-point owed on roadmap). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha DCA6668EB7D9.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 02DD15047E29.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha CA93A0BE8EA2.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 2CBEA20B7237.."
     },
     {
       "id": "play-bank-blackboard",
@@ -236,11 +236,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/bank-blackboard/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "1E74C10E4E85556EAE7151EB55A37B3F6AA7C17786F0BEBD444EF2E3359CA820",
+      "pinnedRenderSha256": "299B05F88E7C3E323CC94100F36464BC93E5D15DE14B1E9C96AED00567CA4FC6",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 mid-sequence 0xB6 bank-switch witness (WarioWare SEQ_M_BLACKBOARD1, 5 switches / 9 tracks / 0 dropped notes). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha C52D9694690E.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha FC895E1B61A8.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha BF897F8AC57B.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 mid-sequence 0xB6 bank-switch witness (WarioWare SEQ_M_BLACKBOARD1, 5 switches / 9 tracks / 0 dropped notes). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha C52D9694690E.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha FC895E1B61A8.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha BF897F8AC57B.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 1E74C10E4E85.."
     },
     {
       "id": "play-lpf-slide",
@@ -249,11 +249,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/lpf-slide/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "17D5A940AF74A382E281F842FEDE71A3DE3D2093D4940EDABB542EDBC6E495BE",
+      "pinnedRenderSha256": "1BA76D5D48211E9CAF3D99E625C30DF4A15873C5BC78189E9E631E3A294A420E",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 LPF witness (MeetSound SE_NEW_SLIDE_MAP, 0xD8 voice low-pass); the battery-v2 5150 Hz + 1-pole re-pin. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha F28273154DCD.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha E53BD863C10C.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha DB7BF353A620.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 LPF witness (MeetSound SE_NEW_SLIDE_MAP, 0xD8 voice low-pass); the battery-v2 5150 Hz + 1-pole re-pin. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha F28273154DCD.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha E53BD863C10C.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha DB7BF353A620.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 17D5A940AF74.."
     },
     {
       "id": "diag-goldens-set",

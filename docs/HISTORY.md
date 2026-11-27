@@ -6523,6 +6523,40 @@ counting presses instead of reading the title (battery B is the row titled
 "Find Mii / Dark Room"; the count was 22 in July and 23 now). It is kept:
 2,511 voice starts of real plaza music.
 
+### The player's tick clock follows the console's rule (2026-11-26, #28)
+
+The section above measured the console's tick clock and left the player's
+alone. This puts the rule in: the tick loop of `renderSequence` in
+`src/play/SeqRuntime.cpp` now
+carries the time left until the next tick, runs every tick that falls inside
+the audio frame, and re-reads the tempo after each one, so a tempo command
+takes effect inside the frame it lands in. The first tick runs in the first
+frame. Before, the player added the frame's worth of ticks at the frame's
+tempo, took the whole part, and applied a tempo change from the next frame; its
+first tick ran in the third frame at 120 bpm.
+
+Against the battery-v3 captures:
+
+| | old clock | new clock | console |
+|---|---|---|---|
+| track A one-tick notes started silent (of 24) | the 10th and 21st | the 5th, 6th, 16th, 17th | the 6th, 7th, 17th, 18th |
+| track A onset error, mean / worst | −0.82 / −5.60 ms | +0.27 / +5.60 ms | |
+| track A gates within one frame | 42 of 44 | 43 of 44 | |
+| track A note starts on the console's frame | 40 of 48 | 45 of 48 | |
+
+The pairs of silent notes now come in the console's pattern, one note early.
+That last note is the sub-tick phase at the start of a play, which the console
+does not hold constant (0.03 of a tick on this capture, about 0.1 on the v2
+track B capture); the player uses zero.
+
+Against the analog recordings of real music the change is visible: the main
+theme's envelope-fit residual goes from 1.68 dB to 1.15 dB (cross-correlation
+0.279 to 0.307), and Empty Landscape's from 1.85 dB to 1.93 dB. Both pass.
+
+Every render starts 9.8 ms earlier at 120 bpm (the first tick no longer waits
+two frames), so seven of the eight pinned renders moved and are re-pinned; the
+eighth is a single-note render with no clock in it. Gate: full pass.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6641,3 +6675,4 @@ counting presses instead of reading the title (battery B is the row titled
 - orchestrator: the first exit fix (events as stop conditions) and the three rounds of review fixes. Not started at `implement_single`: defect fixes on code already in hand, each under 30 lines.
 - orchestrator: `tools/play-compare/tap_compare.py` (about 300 lines). Not delegated, against the ladder: it grew a column at a time while the captures were being read, each addition answering what the last run showed. A brief would have had to be rewritten after every run.
 - orchestrator: the envelope constants in `src/play/Dsp.cpp`. Not started at `implement_single`: three constants and one loop, with the evidence already in hand; the brief would have been longer than the edit. Gate full pass.
+- orchestrator: the tick clock in `src/play/SeqRuntime.cpp`. Not started at `implement_single`: one loop of about fifteen lines, written from a simulation that had already been fitted to the capture. Gate full pass.

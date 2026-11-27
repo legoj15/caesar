@@ -553,6 +553,17 @@ House rules:
 
 ### Fixed
 
+- `caesar-play`: the tick clock follows the console's rule. It carries the
+  time to the next tick and re-reads the tempo after every tick, so a tempo
+  change takes effect inside the audio frame it lands in, and the first tick
+  runs in the first frame. Measured through the DSP tap: the old clock put 40
+  of 48 battery note starts on the console's frame, this one 45, and the
+  one-tick notes the console drops now come in its pattern. Against the
+  console recording of the plaza's main theme the envelope-fit residual drops
+  from 1.68 dB to 1.15 dB. Changes every `caesar-play` render (each starts
+  9.8 ms earlier at 120 bpm, and notes after a tempo change can move by a
+  frame); converter output is identical.
+
 - `caesar-play`: the volume envelope now runs on the console's clock. The
   engine steps it 5 nominal milliseconds per 4.889 ms audio frame, starts an
   attack at −90.4 dB and reads gains off a 0.1 dB table; the player stepped it
