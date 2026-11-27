@@ -61,6 +61,7 @@ def pad32(buf):
 INFO_TABLE_IDS = (0x2100, 0x2101, 0x2102, 0x2103, 0x2104, 0x2105, 0x2106)
 INFO_END_ID = 0x220B
 INFO_CBNK_ID = 0x2101
+INFO_CWAR_ID = 0x2103
 INFO_CGRP_ID = 0x2105
 INFO_FILE_ID = 0x2106
 
@@ -204,7 +205,7 @@ def build_bcgrp(files):
     return bytes(grp), layout
 
 
-def build_archive(bank=False, file_with_embedded=False, group_wars=None):
+def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_war=False):
     """Return (bytearray, layout) for a minimal archive Csar::Parse accepts.
 
     All seven INFO tables are empty (a lone zero count word) unless asked:
@@ -213,8 +214,13 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None):
     that file (it needs `file_with_embedded`); `group_wars` adds a group
     instead -- one internal file record whose embedded file is a .bcgrp
     (build_bcgrp) holding one wave archive per listed file id, plus the INFO
-    group record that makes Csar::Export recurse into it. `layout` carries the
-    absolute offsets the builders below patch.
+    group record that makes Csar::Export recurse into it; `direct_war` adds a
+    wave archive that belongs to the archive itself -- one internal file record
+    whose embedded file is a .bcwar holding one wave, plus the INFO wave-archive
+    record that makes Csar::Export build a Cwar over that file's bytes -- and a
+    second, complete wave file laid out after it in the FILE block, so there
+    are bytes past the wave archive's end that still belong to the archive.
+    `layout` carries the absolute offsets the builders below patch.
     """
     layout = {}
 
@@ -226,6 +232,15 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None):
         group, group_layout = build_bcgrp(
             [(file_id, build_bcwar([build_cwav_pcm8()])) for file_id in group_wars]
         )
+
+    # The direct wave archive and the wave file that follows it. The sibling has
+    # the same length as the archive's own wave and different samples, so a read
+    # that lands on it is complete (a whole valid wave) and distinguishable.
+    war = None
+    sibling = None
+    if direct_war:
+        war = build_bcwar([build_cwav_pcm8()])
+        sibling = build_cwav_pcm8(samples=b"\x11\x55\x99\xDD")
 
     # STRG block: one 2-byte string ("A\0"). Parse reads, after the magic and
     # block length, two (id, offset) refs (0x2400 string table, 0x2401 lookup
@@ -270,16 +285,32 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None):
             + u32(0) + u32(0x1) + u32(0)
         )
 
+    if direct_war:
+        # Wave-archive record: file id 0 (the .bcwar is the archive's one
+        # internal file), a reserved word, and a zero has-name word, so no
+        # symbol index follows and the output name is the numeric WARC_0.
+        tables[INFO_CWAR_ID] = (
+            u32(1) + u32(0x2207) + u32(12)
+            + u32(0) + u32(0) + u32(0)
+        )
+
     # FILE block layout (decided before INFO is assembled because the file
     # record carries the embedded file's offset relative to FILE + 8).
     embedded_rel = 0x18
-    if file_with_embedded or group_wars is not None:
+    if file_with_embedded or group_wars is not None or direct_war:
         # File record 0x220C: type, 0xC, 0, one reserved word, offset relative
         # to FILE + 8, length. The embedded file lands at FILE + 0x20.
+        if group is not None:
+            embedded_len = len(group)
+        elif war is not None:
+            embedded_len = len(war)
+        else:
+            embedded_len = 16
+
         tables[INFO_FILE_ID] = (
             u32(1) + u32(0x220A) + u32(12)
             + u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(embedded_rel)
-            + u32(16 if group is None else len(group))
+            + u32(embedded_len)
         )
 
     refs = bytearray()
@@ -318,6 +349,24 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None):
         layout["group_war_lengths"] = [
             embedded_off + rel for rel in group_layout["war_length_words"]
         ]
+    elif war is not None:
+        embedded_off = file_off + len(file_block)
+        layout["embedded"] = embedded_off
+        file_block += war
+        pad32(file_block)
+
+        # The sibling wave file starts on the next 0x20 boundary, after the wave
+        # archive's last byte. Two values the fixture patches: where the wave
+        # archive's one INFO wave record keeps its offset word (the record's
+        # fields are the 0x1F00 marker, the offset relative to the archive's
+        # FILE + 8, and the length; the INFO chunk sits at 0x40, behind a 12-byte
+        # head), and the value of that word which names the sibling instead of
+        # the archive's own wave.
+        sibling_off = file_off + len(file_block)
+        war_file_off = struct.unpack_from("<I", war, 36)[0]
+        layout["war_record_offset"] = embedded_off + 0x40 + 12 + 4
+        layout["war_sibling_record_offset"] = (sibling_off - embedded_off) - (war_file_off + 8)
+        file_block += sibling
     elif file_with_embedded:
         embedded_off = file_off + len(file_block)
         layout["embedded"] = embedded_off
@@ -497,6 +546,27 @@ def build_group_file_overrun():
     return data
 
 
+def build_direct_war_control():
+    # Not a failure fixture: Csar::Export builds a Cwar over the archive's one
+    # internal file (a wave archive holding one wave) and decodes that wave. A
+    # second, complete wave file follows the wave archive in the FILE block, as a
+    # neighbouring file would in a real archive. This is the base the fixture
+    # below mutates; it proves the synthetic archive converts completely.
+    return build_archive(direct_war=True)[0]
+
+
+def build_direct_war_wave_past_end():
+    # Cwar::Export, the wave-record CheckBounds: the wave archive's one wave
+    # record is re-pointed at the neighbouring wave file, so the span it names
+    # starts past the wave archive's own end while still lying inside the .bcsar
+    # the archive borrows its bytes from. Nothing else changes. A read is held to
+    # the buffer of the object making it, so the wave archive may not read its
+    # neighbour's bytes as its own wave.
+    data, layout = build_archive(direct_war=True)
+    put32(data, layout["war_record_offset"], layout["war_sibling_record_offset"])
+    return data
+
+
 def build_empty_file():
     # The Csar constructor: ParseContext::RequireOpen rejects a zero-length file
     # (the other half is the missing-file case below).
@@ -557,6 +627,10 @@ CASES = [
          build_group_warc_id_collision, 0, r"\S", r"ERROR IN"),
     Case("group-file-overrun", "after the id collision, the last wave archive's length overruns the group",
          build_group_file_overrun, 1, r"archive damaged", None),
+    Case("direct-war-control", "a wave archive of the archive's own, with a neighbouring wave file after it",
+         build_direct_war_control, 0, r"\S", r"ERROR IN"),
+    Case("direct-war-wave-past-end", "the wave archive's wave record points past its end, at the neighbouring file",
+         build_direct_war_wave_past_end, 1, r"archive damaged", None),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",

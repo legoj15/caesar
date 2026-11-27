@@ -74,6 +74,41 @@ struct ParseContext
 	// How many frames in the list are dead and not yet squeezed out.
 	size_t DeadFrames = 0;
 
+	// The id of the frame whose object is reading right now, or 0 when nobody
+	// said. A child borrows a span of its parent's buffer, so a read that starts
+	// outside the child's own buffer can still land inside the parent's frame;
+	// when a reader is set, CheckBounds holds the read to that reader's frame
+	// alone. Set through a ReaderScope, never directly.
+	uint32_t Reader = 0;
+
+	// Where the reader's frame was last found in Frames. Only a hint -- a push,
+	// a pop or a nested reader moves it -- verified against the frame's id on
+	// every use, so a stale value costs one binary search and nothing else.
+	size_t ReaderHint = 0;
+
+	// Names the object doing the reading for the length of a block: sets Reader
+	// to the given frame id on entry and puts the previous one back on the way
+	// out, so a call into a child reads as the child and the return reads as the
+	// parent again, however the block is left.
+	struct ReaderScope
+	{
+		ParseContext& Ctx;
+		uint32_t Previous;
+
+		ReaderScope(ParseContext& ctx, uint32_t frame) : Ctx(ctx), Previous(ctx.Reader)
+		{
+			ctx.Reader = frame;
+		}
+
+		~ReaderScope()
+		{
+			Ctx.Reader = Previous;
+		}
+
+		ReaderScope(const ReaderScope&) = delete;
+		ReaderScope& operator=(const ReaderScope&) = delete;
+	};
+
 	std::vector<std::string> Log;
 
 	// Counts, per top-level input, of content that was skipped or approximated
@@ -87,6 +122,10 @@ struct ParseContext
 	// -- or, when no frame contains it, the newest frame; null only when there
 	// is no frame at all.
 	const Frame* DiagFrame(const uint8_t* pos) const;
+
+	// The live frame of the current reader, or null when no reader is set or its
+	// frame is gone (popped, or backed by no buffer).
+	const Frame* ReaderFrame();
 
 	template<typename T>
 	bool Assert(uint8_t* pos, T expected, T found)

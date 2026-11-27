@@ -51,6 +51,8 @@ Cgrp::~Cgrp()
 
 bool Cgrp::Parse()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint8_t* pos = Data;
 
 	if (!Ctx.Assert(pos, 0x43475250, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -148,6 +150,8 @@ bool Cgrp::Parse()
 
 bool Cgrp::Export()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	// A group shares the archive's output directory (the folder its own dump was
 	// written into); its wave-archives/banks get sub-folders there and its
 	// sequences sit directly in it. Compose everything from that base instead of

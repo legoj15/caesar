@@ -47,6 +47,9 @@ namespace play
 				return false;
 			}
 
+			// The archive is the one reading its own buffer here, as in Csar::Export.
+			ParseContext::ReaderScope reading(csar.Ctx, csar.Frame);
+
 			uint8_t* pos = csar.Data + csar.Files[fileId].Offset + 12;
 			uint32_t length = static_cast<uint32_t>(csar.Ctx.ReadFixLen(pos, 4));
 			pos -= 16;
@@ -134,7 +137,12 @@ namespace play
 					uint8_t* cwavData = war->Data + war->CwavRecords[j].Offset;
 					uint32_t cwavLen = war->CwavRecords[j].Length;
 
-					arch->ctx->CheckBounds(cwavData, cwavLen);
+					// The wave archive is checking its own record, as in Cwar::Export.
+					{
+						ParseContext::ReaderScope reading(*arch->ctx, war->Frame);
+
+						arch->ctx->CheckBounds(cwavData, cwavLen);
+					}
 
 					string cwavName = cwar.FileName + "/" + to_string(j) + ".bcwav";
 					Cwav* wav = new Cwav(cwavName, cwavData, cwavLen, *arch->ctx);

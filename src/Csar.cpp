@@ -83,6 +83,8 @@ bool Csar::Extract(const string& outputDir)
 
 bool Csar::Parse()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint8_t* pos = Data;
 
 	if (!Ctx.Assert(pos, 0x43534152, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -632,6 +634,8 @@ bool Csar::Parse()
 
 bool Csar::Export(const string& archiveDir)
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	path baseDir(archiveDir);
 
 	// The .log rows this level contributed were logged as it walked; each was

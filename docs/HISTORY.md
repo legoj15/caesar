@@ -6859,6 +6859,67 @@ own end is still judged against its parent) and #52 (an offset-form warning
 from a group-resident sequence names the newest frame) both need a group with
 a bank or a sequence in it, which this builder does not make yet.
 
+### #41: a read is checked against the buffer of the object doing the reading (2026-11-27)
+
+`CheckBounds` let the newest frame that contained a pointer decide whether a
+read fit. Children borrow a span of their parent's buffer, so a child's frame
+lies inside its parent's, and the parent's is still registered. A malformed
+child whose read *starts* past its own end but inside the parent's buffer
+found no child frame, found the parent's, and was accepted: it read a
+sibling's bytes.
+
+**A fixture that failed first.** `tools/diag-smoke` gained a wave archive
+owned directly by the archive, followed by a second, complete wave file.
+`direct-war-wave-past-end` re-points the wave archive's one wave record at
+that neighbour. On the unfixed converter it exited 0 and wrote a `.wav` made
+of the neighbour's samples (4352, 21760, -26368, -8960 where the wave's own
+are 8192, 24576, -24576, -8192). `direct-war-control` is the same archive
+unmutated.
+
+**The change.** The context knows who is reading. `ParseContext` carries the
+frame id of the reading object and a scope guard that sets it for the length
+of a method and restores the previous one on the way out, exceptions
+included. `Parse` and `Export` of the six model classes, `Cwav::ExportWav`,
+and the two places where the player's loader checks a span on an object's
+behalf open one. With a reader set, a read must lie in the reader's frame: a
+position outside it is "a file offset points outside the loaded data", a read
+that runs past its end is the existing overrun error. With no reader the old
+rule applies. The reader's frame is found through a remembered index checked
+against the id, with a binary search on a miss, so a read costs no more than
+before; for a parent with thousands of live children it costs less, since the
+old rule walked their frames to reach its own.
+
+**One deliberate loosening.** A parent's read that starts inside an older
+child's span and runs past that child's end used to be rejected, because the
+child's frame was the newest one containing the pointer. It is now accepted
+when it stays inside the parent. That rejection was an accident of the old
+rule, not a check anybody wrote: the parent is reading its own buffer, and two
+embedded files that overlap are not thereby unsafe to read.
+
+**Evidence.** Corpus A/B with and without `-w`: all 274,598 output files and
+both console streams of the 93 archives identical, so no well-formed archive
+makes a read outside its reader's buffer. The four other regression nets
+pass. Smoke check: 20 of 20. The implementer also built throwaway mutants for
+the other scopes and compared old against new: a wave whose sample count runs
+past its end (accepted before, `archive damaged` now), and wave-archive,
+group, sequence and bank offsets past their own ends (a later, unrelated
+error before; `archive damaged` now).
+
+**Found on the way.** The DSP-ADPCM decoder reads the high nibble of every
+other sample straight from the pointer, with no check; on a wave truncated at
+that byte it reads one past the buffer. The reader rule cannot see a raw
+dereference. Filed as #53.
+
+**Review.** One outside reviewer (glm-flash; shop26 had no free slot): approve.
+It built the parent and this commit, compared them on the four well-formed
+smoke archives and on a stress archive of its own (40 wave archives, 40 banks
+and a sequence, enough to fire the dead-frame compaction) and found files,
+both streams and exit codes identical, with the new fixture the one deliberate
+difference; all 20 fixtures were clean under AddressSanitizer and UBSan. Its
+three findings are all older than this change: the ADPCM dereference (#53),
+`caesar-roundtrip --verify` copying a blob's self-declared length before any
+check (#55), and libsmfc never freeing its track structures (#54).
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7002,3 +7063,5 @@ a bank or a sequence in it, which this builder does not make yet.
 - orchestrator: the same hold, store, delete in the player's loader (8 lines).
 - `review_fast` on #46 (shop26 and deepseek-flash, both approve, both under AddressSanitizer and LeakSanitizer, deepseek-flash with two scratch archives of its own): a wrong INFO length in the synthetic wave-archive builder for two waves, and a delete that can never free anything; both fixed by the orchestrator.
 - `review_single` (shop26) on those last edits: timed out after building the converter and passing all 18 fixtures, with nothing filed. The orchestrator checked the one edit a run could decide, the two-wave builder, by converting a group whose wave archives hold two waves each (exit 0, all four decoded); the other two edits remove deletes both first-round reviewers had shown can never run.
+- `impl` (Sonnet) on #41: complete in one pass. Not started at `implement_single`: the Z.ai quota gate refused the launch (5-hour window at 90%). It wrote the fixture first and showed it failing on the unfixed converter (exit 0, a `.wav` made of the neighbouring file's samples), then built a baseline from `git archive` and compared old against new over all fixtures in both modes, plus throwaway mutants for every other scope. It corrected two claims in the brief (the round-trip tool does not call `CheckBounds`; `Cbnk::Export` makes no context reads).
+- `review_fast` on #41 (glm-flash; shop26 had no free slot, so degraded): approve, no defect in the change, three older ones filed as #53, #54, #55.

@@ -59,6 +59,8 @@ Cwar::~Cwar()
 
 bool Cwar::Parse()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint8_t* pos = Data;
 
 	if (!Ctx.Assert(pos, 0x43574152, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -108,6 +110,8 @@ bool Cwar::Parse()
 
 bool Cwar::Export()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	// Write each sub-file into this wave-archive's own directory (the folder its
 	// dump was written into), composed from the full path rather than relying on
 	// the working directory.

@@ -291,6 +291,8 @@ static void collectEntryTracks(const map<uint32_t, CseqCmd>& commands, uint32_t 
 
 bool Cseq::Parse()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint8_t* pos = Data;
 
 	if (!Ctx.Assert(pos, 0x43534551, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -878,6 +880,10 @@ vector<uint8_t> Cseq::Serialize()
 
 bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 {
+	// Nothing here reads through the context; the scope keeps a read added later
+	// held to this sequence's own buffer.
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	// The parsed command map plus DataOffset are the whole input to the emit
 	// walk; Data is never read here. Every diagnostic below locates via stored
 	// offsets (DataOffset + 8 + the command's own offset), so its AT POSITION is

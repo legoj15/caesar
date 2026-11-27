@@ -223,6 +223,8 @@ static uint32_t InstHeaderLength(const CbnkInst& inst)
 // index are retained so the model is a lossless representation of the file.
 bool Cbnk::Parse()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint8_t* pos = Data;
 
 	if (!Ctx.Assert(pos, 0x43424E4B, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -603,6 +605,11 @@ bool Cbnk::Parse()
 // output stream. Call only after a successful Parse().
 bool Cbnk::Export()
 {
+	// Nothing here reads through the context (samples come from the decoded
+	// waves, not from a buffer); the scope keeps a read added later held to this
+	// bank's own buffer.
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint32_t cwavCount = static_cast<uint32_t>(Cwavs.size());
 	uint32_t instCount = static_cast<uint32_t>(Insts.size());
 

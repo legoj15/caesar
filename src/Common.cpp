@@ -13,14 +13,48 @@
 
 using namespace std;
 
-// Verify that a read of `bytes` bytes starting at `pos` stays inside one of the
-// loaded buffers, searching the frames newest first (so a child span borrowed
-// from a parent buffer wins over the parent it was carved from). Offsets in
-// these archives are read from the file itself, so a corrupt or truncated file
-// can point anywhere; without this the readers would walk off the end of the
-// buffer and crash. Throwing here turns that into a clean error caught by main.
+// Throw when a read of `bytes` bytes starting at `pos`, a position inside frame
+// `f`, runs past the frame's end.
+static void RequireWithinFrame(const Frame& f, const uint8_t* pos, size_t bytes)
+{
+	if (bytes > static_cast<size_t>(f.End - pos))
+	{
+		ostringstream msg;
+		msg << "archive damaged: a read of " << bytes << " byte(s) runs past the end of \""
+			<< f.Name << "\" (at offset 0x" << hex << uppercase << (pos - f.Base) << ")";
+
+		throw runtime_error(msg.str());
+	}
+}
+
+// Verify that a read of `bytes` bytes starting at `pos` stays inside the loaded
+// buffer it belongs to. Offsets in these archives are read from the file itself,
+// so a corrupt or truncated file can point anywhere; without this the readers
+// would walk off the end of the buffer and crash. Throwing here turns that into
+// a clean error caught by main.
+//
+// A child borrows a span of its parent's buffer, so its frame lies inside the
+// parent's and a pointer past the child's end is still inside the parent's: only
+// the reading object can say which buffer the read is supposed to stay in. When a
+// reader is set (see ReaderScope) the read must lie in that reader's frame and
+// nowhere else. With no reader the newest frame holding `pos` decides, so a child
+// span wins over the parent it was carved from.
 void ParseContext::CheckBounds(uint8_t* pos, size_t bytes)
 {
+	const Frame* reader = ReaderFrame();
+
+	if (reader != nullptr)
+	{
+		if (pos < reader->Base || pos >= reader->End)
+		{
+			throw runtime_error("archive damaged: a file offset points outside the loaded data");
+		}
+
+		RequireWithinFrame(*reader, pos, bytes);
+
+		return;
+	}
+
 	for (size_t i = Frames.size(); i-- > 0; )
 	{
 		const Frame& f = Frames[i];
@@ -30,20 +64,43 @@ void ParseContext::CheckBounds(uint8_t* pos, size_t bytes)
 		// one: ordering a pointer against null is not defined.
 		if (f.Base != nullptr && pos >= f.Base && pos < f.End)
 		{
-			if (bytes > static_cast<size_t>(f.End - pos))
-			{
-				ostringstream msg;
-				msg << "archive damaged: a read of " << bytes << " byte(s) runs past the end of \""
-					<< f.Name << "\" (at offset 0x" << hex << uppercase << (pos - f.Base) << ")";
-
-				throw runtime_error(msg.str());
-			}
+			RequireWithinFrame(f, pos, bytes);
 
 			return;
 		}
 	}
 
 	throw runtime_error("archive damaged: a file offset points outside the loaded data");
+}
+
+const Frame* ParseContext::ReaderFrame()
+{
+	if (Reader == 0)
+	{
+		return nullptr;
+	}
+
+	// The hint is right except just after a nested reader returned or a pop
+	// squeezed the list; the list is sorted by id (see NextFrameId), so the miss
+	// is a binary search, not a scan.
+	if ((ReaderHint >= Frames.size()) || (Frames[ReaderHint].Id != Reader))
+	{
+		auto it = lower_bound(Frames.begin(), Frames.end(), Reader,
+			[](const Frame& f, uint32_t id) { return f.Id < id; });
+
+		ReaderHint = static_cast<size_t>(it - Frames.begin());
+
+		if ((it == Frames.end()) || (it->Id != Reader))
+		{
+			return nullptr;
+		}
+	}
+
+	// A dead frame, like the echo-only one, has no buffer: it is not a frame a
+	// read can be held to.
+	const Frame& f = Frames[ReaderHint];
+
+	return (f.Base != nullptr) ? &f : nullptr;
 }
 
 int32_t ParseContext::ReadFixLen(uint8_t*& pos, size_t bytes, bool littleEndian, bool isSigned)

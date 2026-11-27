@@ -572,6 +572,16 @@ House rules:
 
 ### Fixed
 
+- **A damaged embedded file can no longer read its neighbour's bytes.** A
+  file inside an archive (a wave archive, a wave, a bank, a sequence) whose
+  own offsets pointed past its end, but still inside the archive, was read
+  from wherever they pointed: a synthetic archive built that way converted
+  "successfully" into a wave made of the next file's samples. Every read is
+  now held to the buffer of the file doing the reading, and such an archive
+  stops with `archive damaged`. Output-identical for every well-formed
+  archive: all output files and both console streams, with and without `-w`,
+  over the 93-archive corpus.
+
 - **A wave archive pushed out of its slot by another with the same file id is
   freed.** The converter and the player both kept wave archives in a table
   keyed by file id and, when a second one arrived with an id already in use,

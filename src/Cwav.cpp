@@ -41,6 +41,8 @@ Cwav::~Cwav()
 
 bool Cwav::Parse()
 {
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint8_t* pos = Data;
 
 	if (!Ctx.Assert(pos, 0x43574156, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -256,6 +258,10 @@ bool Cwav::Parse()
 
 void Cwav::ExportWav()
 {
+	// Nothing here reads through the context; the scope keeps a read added later
+	// held to this wave's own buffer.
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
 	uint32_t fmtLength = 16;
 	uint16_t waveCodec = 1;
 	uint16_t bitsPerSample = 16;

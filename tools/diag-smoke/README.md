@@ -29,9 +29,9 @@ always errors. Two fixtures (`embedded-file-overrun`,
 `unknown-file-record-type`) use a second base that adds a bank record and an
 embedded file. That base has no control of its own, because its 16-byte
 embedded stub is not a valid bank; `-v` shows both fixtures stop at the check
-they name, before the stub is parsed. Every fixture other than the three
-controls (`control`, `group-control`, `group-warc-id-collision`) must exit
-exactly 1 (never a crash) and print its marker.
+they name, before the stub is parsed. Every fixture other than the four
+controls (`control`, `group-control`, `group-warc-id-collision`,
+`direct-war-control`) must exit exactly 1 (never a crash) and print its marker.
 
 Three fixtures (`group-*`) use a third base: the archive's one internal file is
 a group (a `.bcgrp` built by `build_bcgrp`) holding one wave archive per file
@@ -47,10 +47,21 @@ the group must still read its own bytes afterwards (exit 0, nothing skipped).
 declared length past the end of the group file: bounds are still enforced
 against the group after the collision.
 
+Two fixtures (`direct-war-*`) use a fourth base: the archive's one internal
+file is a wave archive of its own (a `.bcwar` holding one four-sample PCM8
+wave, named by an INFO wave-archive record), followed in the FILE block by a
+second, complete wave file with different samples. The wave archive borrows its
+bytes from the archive's buffer, so the neighbouring file lies past the wave
+archive's end but inside the same buffer. `direct-war-control` is the unmutated
+form (exit 0, the one wave decoded). `direct-war-wave-past-end` re-points the
+wave archive's one wave record at the neighbouring file: a read is held to the
+buffer of the object making it, so `Cwar::Export` must reject it
+(`archive damaged`) rather than decode the neighbour's samples as its own.
+
 | Family marker | Printed by | Fixtures |
 |---|---|---|
 | `INSTEAD GOT` | `ParseContext::Assert` (the `Error` block prints the same line; these four hit `Assert`) | `bad-magic`, `bad-bom`, `wrong-declared-length`, `info-length-overrun` |
-| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun`, `group-file-overrun` |
+| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun`, `group-file-overrun`, `direct-war-wave-past-end` |
 | `EXPECTED A valid chunk type` / `... file type` | `ParseContext::Error` (enum default arm) | `unknown-info-chunk-id`, `unknown-file-record-type` |
 | `could not open or read file` | `ParseContext::RequireOpen` | `empty-file`, `missing-file` |
 
@@ -59,7 +70,9 @@ length that overruns the file consistently with its block is not caught at all.
 `info-length-overrun` therefore trips a different check, the `Assert` that the
 header's INFO length equals the INFO block's own length word. The
 `archive damaged` length overruns are a STRG string length, an embedded
-file's own length word, and (inside a group) a wave archive's own length word.
+file's own length word, and (inside a group) a wave archive's own length word;
+`direct-war-wave-past-end` is the one position fault, a read that starts past
+its own object's end.
 
 ## Relation to `tools/diag-goldens`
 
