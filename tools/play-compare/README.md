@@ -1,7 +1,8 @@
 # play-compare
 
 Two scripts that compare an old and a new `caesar-play` build on real archives,
-and one that compares the player with the console.
+one that compares the player with the console, and one that checks the
+converter's MIDI against what the player schedules.
 
 The first two are for the question the render goldens cannot answer: *what did
 this change do, and to how much of the corpus?* The goldens say eight renders
@@ -12,6 +13,9 @@ take two executables. Keep the "before" one by copying
 The third, `tap_compare.py`, is for the other question: *is the player right?*
 It reads a DSP-tap capture of the console playing a sequence and pairs every
 note the player predicts with what the console's DSP was told.
+
+The fourth, `mid_trace_compare.py`, turns the player on the converter's own
+output, which is how a conversion bug is told apart from a playback bug.
 
 ## trace_compare.py: did notes move, or only end elsewhere?
 
@@ -75,6 +79,51 @@ lines are the ones to read first:
 
 Before arming a capture, read the highlighted track title on the console's
 screen. A capture of the wrong track pairs by accident and reports nonsense.
+
+## mid_trace_compare.py: does the converter write the notes the player plays?
+
+    python tools/play-compare/mid_trace_compare.py --caesar CAESAR.exe --play PLAY.exe [ARCHIVE ...] [--list FILE] [--jobs N] [--work DIR] [--out FILE] [--tsv FILE] [--top N]
+    python tools/play-compare/mid_trace_compare.py --mid-dir OUT --trace TRACE.tsv [--out FILE] [--tsv FILE] [--top N]
+
+`caesar` writes one `.mid` per sequence and `caesar-play --trace` prints every
+note its sequence VM schedules; the player is the reference. The first form
+runs both executables itself, on the archives named and on those listed one
+per line in `--list`, `--jobs` of them at a time (a `--work` directory given is
+kept; the default temporary one is removed). The second compares an existing
+converter output directory with an existing trace.
+
+A sequence is paired with its `.mid` through its name, its start offset and
+the bank it binds to, which is the folder the converter writes it into; the
+trace's `# seq` summary lines carry all three, so a sequence that schedules no
+note at all is still compared. Where the converter had to tell two entries of
+one name apart (`name_0x<start>`), the tool pairs only what is unambiguous and
+reports the rest as `unpaired`. Both sides are reduced to a multiset of
+(track, tick, key), dropped notes included, since the converter writes those
+too. Then, per track that has notes on either side:
+
+- **same**: the two multisets for that track are equal.
+- **missing**: the trace has notes on the track, the `.mid` has none.
+- **extra**: the `.mid` has notes on the track, the trace has none.
+- **shifted**: the same notes at the same spacing but starting elsewhere; the
+  number is the `.mid`'s first tick minus the trace's, so negative means the
+  `.mid` plays the track early.
+- **fewer**: every note of the `.mid` is in the trace, which has more.
+- **more**: every note of the trace is in the `.mid`, which has more. Usually
+  a tied voice: the player schedules one note and retunes it, where a `.mid`
+  needs one note per pitch (Kirby's sound effects do this by the hundred). A
+  branch gated on a game variable shows up here too, since the converter
+  writes what a sequence *can* play. Neither is a defect by itself.
+- **differs**: each side has notes the other lacks; both counts are printed.
+
+A sequence's verdict is the first of missing, shifted, differs, fewer, more,
+extra that any of its tracks has, in that order; `match` when every track is
+same. `untraced` means the player could not resolve the sequence, and an
+archive the player has no sequence for is reported as skipped. The summary
+block is the one to read first: verdict counts, the sequences not compared and
+why, the notes on each side, and the `.mid` files no sequence was paired with.
+`--tsv` writes one row per sequence for diffing two runs of the tool, which is
+how a converter change is judged: run it with the old and the new `caesar.exe`
+and compare the verdict columns.
 
 ## What they found (2026-11-26)
 

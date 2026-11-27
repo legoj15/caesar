@@ -26,6 +26,14 @@ House rules:
 
 ### Added
 
+- `tools/play-compare/mid_trace_compare.py`: checks the converter's `.mid`
+  files against what `caesar-play` schedules, sequence by sequence and track
+  by track (the same notes at the same ticks; a track missing, extra or
+  shifted; notes on one side only), for one archive or a list of them in
+  parallel. `caesar-play --trace` now prints each sequence's start offset and
+  bank in its `# seq` summary lines, which is what lets the tool pair every
+  sequence with its file. No effect on converter output or on rendered audio.
+
 - `tools/play-compare/tap_compare.py`: compares a `caesar-play --trace` with a
   DSP-tap capture of the console playing the same sequence, note by note
   (onset, time at full level, release tail and its slope, pitch, lane gains,

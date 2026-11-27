@@ -641,6 +641,8 @@ namespace
 		{
 			uint32_t index = 0;
 			string name;
+			uint32_t startOffset = 0;
+			string bankName;        // the bank the sequence binds to: the converter's output folder for it
 			bool traced = false;
 			size_t notes = 0;
 			size_t fired = 0;
@@ -666,6 +668,12 @@ namespace
 			SeqSummary sum;
 			sum.index = s->index;
 			sum.name = s->name;
+			sum.startOffset = s->startOffset;
+
+			if (s->bankIndex < csar.CbnkRecords.size())
+			{
+				sum.bankName = csar.CbnkRecords[s->bankIndex].FileName;
+			}
 
 			// Release the previous sequence (and its switch banks) before binding the next.
 			play::releaseSequence(*arch);
@@ -827,9 +835,13 @@ namespace
 
 		// '#' summaries: per sequence, then the archive-wide drop-reason histogram. A
 		// trace's "fired" means resolved to a voice (the 24-voice pool is not run).
+		// start= and bank= identify the sequence beyond its name: together with the
+		// name they are what the converter composes a sequence's output path from, so
+		// a tool can find the .mid of a sequence that scheduled no note at all.
 		for (const SeqSummary& sum : summaries)
 		{
-			cout << "# seq " << sum.index << " " << sum.name << ": ";
+			cout << "# seq " << sum.index << " " << sum.name << ": start=" << fmtHex(sum.startOffset)
+				<< " bank=" << sum.bankName << " ";
 
 			if (!sum.traced)
 			{
