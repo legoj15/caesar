@@ -1186,6 +1186,35 @@ PLAZA_MAIN_EXPECT = ExpectScreen(
 )
 
 
+# The plaza has two views and appears to remember the one it was left in
+# (measured 2026-11-26, two more frames): the walkable view (the crowd; top-right
+# "Y Mii Filter") and the quick plaza (your Mii alone; a "Y Switch Icons" tab at
+# the top of the BOTTOM screen). The name-label region above is white in BOTH
+# (the label reads the Mii's name in one, "Plaza" in the other), so it cannot
+# tell them apart; this bottom-screen (320x240) region can:
+#
+#   region (x, y, w, h)          | walkable view   | quick plaza
+#   switch-icons tab (60, 6, ..) | (61, 133, 118)  | (233, 233, 233)
+#
+# Y is "Switch Icons" only in the quick plaza. The green button on the bottom
+# screen's left edge switches views (run live 2026-11-26): from the walkable view
+# ONE touch on it enters the quick plaza; from the quick plaza a touch only
+# selects it ("Go to Plaza") and A then enters the walkable view, which opens
+# with the title card.
+PLAZA_SWITCH_ICONS_TAB_REGION: tuple[int, int, int, int] = (60, 6, 24, 10)
+PLAZA_VIEW_TOGGLE_TOUCH_XY: tuple[int, int] = (22, 125)
+
+QUICK_PLAZA_EXPECT = ExpectScreen(
+    "quick-plaza", "bottom",
+    region=PLAZA_SWITCH_ICONS_TAB_REGION,
+    hints={
+        "mean_rgb": MEAN_RGB_WHITE,
+        "note": "quick plaza: the 'Y Switch Icons' tab on the bottom screen "
+                "(tab region reads white; measured 2026-11-26)",
+    },
+)
+
+
 def plaza_music_player_path(
     ddown_count: int,
     *,
@@ -1195,24 +1224,25 @@ def plaza_music_player_path(
 ) -> list[NavStep]:
     """Build the data-driven navigation path to a plaza music-player track.
 
-    Live-verified flow (2026-07-18): HOME -> select the plaza tile (banner
-    checkpoint) -> A launches (splash + "Please wait", ~11 s) -> A through the
-    "Careful!" modal ("Play" preselected) -> the card clear (see below) -> Y
-    switches the bottom grid to FEATURES -> touch selects Music Player (top
-    screen names it) -> A opens the track list (cursor on Entrance) -> DDOWN * n
-    -> A plays ("A: Stop" appears).
+    Flow (live-verified 2026-07-18 with fixed presses; the closed-loop steps
+    below have run only against measured frames): HOME -> select the plaza tile
+    (banner checkpoint) -> A launches (splash + "Please wait", ~11 s) -> clear
+    whatever stands before the plaza -> make sure the plaza is in its quick
+    view -> Y switches the bottom grid to FEATURES -> touch selects Music
+    Player (top screen names it) -> A opens the track list (cursor on Entrance)
+    -> DDOWN * n -> A plays ("A: Stop" appears).
 
-    The card clear is CLOSED-LOOP by default (``modal_clear_a_presses=None``):
-    on entering the plaza the top screen shows a title card, then zero or more
-    announcement cards -- each dismissed with one A, the count varying per
-    launch -- and then the walkable plaza. The clear-modals step therefore
-    verifies first and presses one A per repeat only while the expectation does
-    not yet hold (see :class:`NavStep.repeat_until_max`), targeting the
-    walkable plaza through :data:`PLAZA_MAIN_EXPECT` -- the name-label region
-    reads white only once the cards are gone. An extra A past the plaza would
-    open the player's own Mii's menu (B backs out of it), which is exactly what
-    the verify-first loop prevents. Pass an integer to keep the old fixed-count
-    step instead, for a caller with no usable eye.
+    The clear is CLOSED-LOOP by default (``modal_clear_a_presses=None``). What
+    stands before the plaza varies per launch: a "Careful!" modal, a title
+    card, zero or more announcement cards, or nothing at all. Each takes one A.
+    The clear-modals step verifies first and presses one A per repeat only
+    while the plaza is not there (see :class:`NavStep.repeat_until_max`),
+    through :data:`PLAZA_MAIN_EXPECT`. An A too many would open the player's
+    own Mii's menu, or the game under the cursor. The enter-quick-plaza step
+    then checks which of its two views the plaza is in
+    (:data:`QUICK_PLAZA_EXPECT`) and touches the view toggle only if it is the
+    walkable one. Pass an integer to keep the old fixed-count steps instead,
+    for a caller with no usable eye.
 
     Every step is a checkpoint so a wrong count/layout fails loudly at its step
     rather than silently mis-navigating. Steps without a ``mean_rgb`` hint only
@@ -1231,39 +1261,53 @@ def plaza_music_player_path(
         "launch-plaza",
         (Tap(("A",), wait_ms=PLAZA_LAUNCH_WAIT_MS),),
         ExpectScreen("careful-modal", "top",
-                     hints={"note": "'Careful!' modal, 'Play' preselected"}),
-        settle_ms=1000,
-    ))
-    steps.append(NavStep(
-        "enter-plaza",
-        (Tap(("A",), wait_ms=5000),),
-        ExpectScreen("plaza-cards", "top",
-                     hints={"note": "unverified -- legitimately any of the three "
-                                    "measured states: title card (name label dark, "
-                                    "card margin dark), announcement card(s) (card "
-                                    "margin white), or the walkable plaza (name "
-                                    "label white); see the table above "
-                                    "PLAZA_MAIN_EXPECT"}),
+                     hints={"note": "'Careful!' modal ('Play' preselected), or the "
+                                    "plaza itself when it opens without one"}),
         settle_ms=1000,
     ))
     if modal_clear_a_presses is None:
-        # Closed loop: look first (an already-clear plaza presses nothing), then
-        # one A per repeat until the name-label region reads white -- the title
-        # card plus up to seven announcement cards, the launch-dependent count
-        # the fixed press list could never know. settle_ms is the wait after
-        # EACH A before the re-grab, and on the press that clears the final card
-        # it is also the load-bearing pause before the next step's taps (a tap
-        # sent sooner is swallowed; see MODAL_CLEAR_SETTLE_MS).
+        # Closed loop: look first (a plaza that is already there presses
+        # nothing), then one A per repeat until the name-label region reads
+        # white. One A each clears the "Careful!" modal, the title card and
+        # every announcement card -- and NONE of them is always there: a launch
+        # into the quick plaza on 2026-11-26 showed no modal and no cards, where
+        # an unconditional A would have opened the game under the cursor. The
+        # bound is the modal, the title card and seven cards. settle_ms is the
+        # wait after EACH A before the re-grab, and on the last press it is also
+        # the load-bearing pause before the next step's taps (a tap sent sooner
+        # is swallowed; see MODAL_CLEAR_SETTLE_MS).
         steps.append(NavStep(
             "clear-modals",
             (Tap(("A",), wait_ms=2500),),
             PLAZA_MAIN_EXPECT,
             settle_ms=MODAL_CLEAR_SETTLE_MS,
-            repeat_until_max=8,
+            repeat_until_max=9,
+        ))
+        # The next step's Y is "Switch Icons" only in the quick plaza; in the
+        # walkable view it opens the Mii filter. Look first, and touch the view
+        # toggle only while the bottom screen is not the quick plaza's. This is
+        # also the gate that stops the path if the step above was satisfied by
+        # anything other than a plaza.
+        steps.append(NavStep(
+            "enter-quick-plaza",
+            (Tap((), touch=PLAZA_VIEW_TOGGLE_TOUCH_XY, hold_ms=120, wait_ms=1500),),
+            QUICK_PLAZA_EXPECT,
+            settle_ms=1000,
+            repeat_until_max=2,
         ))
     else:
-        # Explicit override: the old fixed-count step, for a caller with no
-        # usable eye (kept prose-only -- it cannot verify screen identity).
+        # Explicit override: the old fixed-count steps, for a caller with no
+        # usable eye (prose-only -- they cannot verify screen identity, and
+        # they assume the "Careful!" modal and the quick plaza).
+        steps.append(NavStep(
+            "enter-plaza",
+            (Tap(("A",), wait_ms=5000),),
+            ExpectScreen("plaza-cards", "top",
+                         hints={"note": "unverified -- title card, announcement "
+                                        "card(s) or the plaza; see the table above "
+                                        "PLAZA_MAIN_EXPECT"}),
+            settle_ms=1000,
+        ))
         steps.append(NavStep(
             "clear-modals",
             tuple(Tap(("A",), wait_ms=2500) for _ in range(modal_clear_a_presses)),

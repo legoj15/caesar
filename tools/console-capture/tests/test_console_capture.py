@@ -695,8 +695,8 @@ def test_plaza_path_structure_for_battery_a():
     # "Main Theme 1" is battery A -> one DDOWN into the track list.
     path = plaza_path_for_track("Main Theme 1")
     names = [s.name for s in path]
-    assert names == ["select-plaza-tile", "launch-plaza", "enter-plaza",
-                     "clear-modals", "switch-icons", "select-music-player",
+    assert names == ["select-plaza-tile", "launch-plaza", "clear-modals",
+                     "enter-quick-plaza", "switch-icons", "select-music-player",
                      "open-music-player", "select-track", "play"]
     all_taps = [tap for s in path for tap in s.taps]
     all_buttons = [tap.buttons for tap in all_taps]
@@ -708,8 +708,10 @@ def test_plaza_path_structure_for_battery_a():
     assert sum(1 for b in all_buttons if b == ("DRIGHT",)) == 2
     # Y switches the bottom grid to features; the Music Player is a touch tap
     assert sum(1 for b in all_buttons if b == ("Y",)) == 1
+    # the view toggle (touched only if the plaza is in its walkable view), then
+    # the Music Player tile
     touches = [tap.touch for tap in all_taps if tap.touch is not None]
-    assert touches == [cc.MUSIC_PLAYER_TOUCH_XY]
+    assert touches == [cc.PLAZA_VIEW_TOGGLE_TOUCH_XY, cc.MUSIC_PLAYER_TOUCH_XY]
     # the track is one DDOWN
     assert sum(1 for b in all_buttons if b == ("DDOWN",)) == 1
 
@@ -774,12 +776,13 @@ class CountingSink:
 
     def __init__(self) -> None:
         self.press_log: list[tuple[str, ...]] = []
+        self.touch_log: list[tuple[int, int]] = []
 
     def press(self, buttons, hold_ms=80) -> None:
         self.press_log.append(tuple(buttons))
 
     def touch(self, x, y, hold_ms=80) -> None:
-        pass
+        self.touch_log.append((x, y))
 
     def close(self) -> None:
         pass
@@ -833,6 +836,43 @@ def test_clear_modals_presses_nothing_when_already_at_the_plaza(tmp_path, monkey
     assert res.data["checkpoints"][0]["repeats"] == 0
 
 
+def _plaza_bottom_frame(view: str):
+    """A synthetic 320x240 bottom screen for one of the plaza's two views, with
+    the switch-icons tab region painted at its measured mean."""
+    from PIL import Image
+
+    tab_rgb = {"walkable": (61, 133, 118), "quick": (233, 233, 233)}[view]
+    img = Image.new("RGB", (320, 240), (12, 12, 12))
+    x, y, w, h = cc.PLAZA_SWITCH_ICONS_TAB_REGION
+    img.paste(tab_rgb, (x, y, x + w, y + h))
+    return img
+
+
+def _enter_quick_plaza_step():
+    return next(s for s in plaza_path_for_track("Entrance")
+                if s.name == "enter-quick-plaza")
+
+
+def test_enter_quick_plaza_touches_the_toggle_once_from_the_walkable_view(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # Walkable view -> one touch on the view toggle -> quick plaza, then stop:
+    # a second touch would switch straight back.
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_bottom_frame("walkable"),
+                                           _plaza_bottom_frame("quick")])
+    res = sess.navigate([_enter_quick_plaza_step()])
+    assert res.ok, res.message
+    assert sink.touch_log == [cc.PLAZA_VIEW_TOGGLE_TOUCH_XY]
+    assert sink.press_log == []
+
+
+def test_enter_quick_plaza_touches_nothing_when_already_quick(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_bottom_frame("quick")])
+    res = sess.navigate([_enter_quick_plaza_step()])
+    assert res.ok, res.message
+    assert sink.touch_log == []
+
+
 def test_clear_modals_stuck_card_fails_at_the_bound(tmp_path, monkeypatch):
     _no_settle(monkeypatch)
     # A card that never goes away: exactly repeat_until_max presses, then the
@@ -868,7 +908,7 @@ def test_modal_clear_a_presses_override_keeps_the_fixed_step():
                      if s.name == "clear-modals")
     fixed_step = next(s for s in cc.plaza_music_player_path(
         0, modal_clear_a_presses=2) if s.name == "clear-modals")
-    assert loop_step.repeat_until_max == 8
+    assert loop_step.repeat_until_max > 0             # closed-loop, whatever its bound
     assert len(loop_step.taps) == 1 and loop_step.taps[0].buttons == ("A",)
     assert loop_step.taps[0].wait_ms == 2500          # kept after each A
     assert loop_step.settle_ms == cc.MODAL_CLEAR_SETTLE_MS

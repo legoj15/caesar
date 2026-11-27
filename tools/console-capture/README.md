@@ -67,9 +67,13 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   each; the count varies per launch, so no fixed press list can know it — an
   extra `A` past the last card opens your own Mii's menu, `B` backs out).
   `clear-modals` therefore runs **closed-loop** (`NavStep.repeat_until_max`,
-  bound 8): it grabs a frame and verifies FIRST — an already-clear plaza
-  presses nothing — then presses one `A` per repeat (2500 ms after each A),
-  re-verifying after each, failing at its bound if the cards never clear.
+  bound 9: the "Careful!" modal, the title card and seven cards): it grabs a
+  frame and verifies FIRST — a plaza that is already there presses nothing —
+  then presses one `A` per repeat (2500 ms after each A), re-verifying after
+  each, failing at its bound if the plaza never shows. The modal is part of
+  this loop and not a press of its own, because it is not always there: a
+  launch into the quick plaza on 2026-11-26 showed no modal and no cards, and
+  an unconditional `A` would have opened the game under the cursor.
   **The predicate** (measured 2026-11-26 from three real-console frames off
   the NTR/JPEG stream, so "white" tolerates 225–255 per channel): the
   top-screen **name-label region `(126, 221, 24, 14)`** reads white only on
@@ -80,18 +84,20 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   `RegionMeanVerifier` wrapping `AcceptingVerifier`, identity-checks any step
   carrying a `mean_rgb` hint). Passing an integer `modal_clear_a_presses`
   keeps the old fixed-count press list, for a caller with no usable eye.
-  **Two plaza modes, one of them not handled (measured 2026-11-26).** The
-  plaza opens either in the walkable view (the crowd; top-right "Y Mii
-  Filter") or in the quick plaza (your Mii alone; a "Y Switch Icons" tab on
-  the bottom screen), and it appears to remember which. The name-label region is white
-  in BOTH (the label reads your Mii's name in one and "Plaza" in the other),
-  so the card step passes in either, with zero presses when the plaza opens
-  straight into the quick plaza. The step after it presses `Y`, which is
-  "Switch Icons" only in the quick plaza: in the walkable view it opens the
-  Mii filter. From the walkable view the green button on the left edge of
-  the bottom screen leads to the quick plaza. The two are told apart by the
+  **Two plaza views (measured 2026-11-26).** The plaza opens either in the
+  walkable view (the crowd; top-right "Y Mii Filter") or in the quick plaza
+  (your Mii alone; a "Y Switch Icons" tab on the bottom screen), and it
+  appears to remember which. The name-label region is white in BOTH (the
+  label reads your Mii's name in one and "Plaza" in the other), so the clear
+  step passes in either. The step after it, `enter-quick-plaza`, looks at the
   bottom screen at `(60, 6, 24, 10)`: (233, 233, 233) in the quick plaza,
-  (61, 133, 118) in the walkable view. Not wired in yet (issue #47).
+  (61, 133, 118) in the walkable view. If it reads walkable it touches the
+  green button on the bottom screen's left edge, which enters the quick plaza
+  in one touch (run by hand on the console; from the quick plaza the same
+  button needs touch then `A`, and the walkable view it leads to opens with
+  the title card). Only then is `Y` "Switch Icons"; in the walkable view it
+  opens the Mii filter. The closed-loop steps have run against the measured
+  frames and by hand, not yet as a whole navigation on the console.
 - **Music Player**: press `Y` ("Switch Icons") to swap the bottom grid from
   StreetPass GAMES to plaza FEATURES — the games grid never contains it —
   then touch (52, 172) (row 3 col 1, the music note): touching a tile selects

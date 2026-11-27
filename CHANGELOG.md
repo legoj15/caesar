@@ -378,6 +378,16 @@ House rules:
 
 ### Changed
 
+- **Console capture harness: the plaza path copes with both of the plaza's
+  views and with a launch that shows no warning.** The plaza opens either in
+  its walkable view or in the quick plaza, and only sometimes behind a
+  "Careful!" modal. The path pressed A once for the modal unconditionally
+  (which opens a game when there is no modal) and then Y, which switches icons
+  only in the quick plaza. The modal is now part of the look-first clearing
+  step, and a new step checks which view the plaza is in and touches the view
+  toggle only from the walkable one. Measured from the console on 2026-11-26.
+  Tooling only; no output changes.
+
 - **Console capture harness: the plaza's announcement cards are cleared by
   looking, not by counting.** Entering StreetPass Mii Plaza shows a title card
   and then a varying number of announcement cards, one A press each; the
