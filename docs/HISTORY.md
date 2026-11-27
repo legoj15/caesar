@@ -6290,6 +6290,39 @@ cards were gone after the first visit. And a relaunch in the same session
 opens straight into the quick plaza, which the predicate does not recognise,
 so the step fails at its bound there instead of navigating blind.
 
+### An off-boundary track-open offset skips one track, not the rest of the sequence (2026-11-26, #40)
+
+`advanceToNextTrack` in the MIDI exporter moved to the next opened track by
+looking its start offset up in the command map and handing the result to the
+walk. A `0x88` OpenTrack whose target is not a command boundary (malformed input
+only; no corpus archive has one) made that lookup miss, the walk's loop
+condition ended it, and every later track was dropped with no notice. The
+start-offset and jump-target fallbacks were already noticed; this path was not.
+
+The lookup now happens before any per-track state is reset. A miss raises the
+notice "OpenTrack target is not a command boundary; track skipped" (summary
+category "OpenTrack targets off a command boundary (track skipped)") and the
+scan carries on to the next opened track.
+
+Check (one-off, not a kept test: it protects a malformed-input path nothing in
+the corpus reaches): a copy of the battery-v3 cartridge archive with one
+executed OpenTrack target moved by one byte (file offset 0x1664D, track 1,
+0x329 to 0x32A), converted by the build before and after.
+
+| | notice | `BGM_PEACE_PREVIEW.mid` |
+|---|---|---|
+| undamaged archive | none | 31,649 bytes, 16 track chunks |
+| damaged, before | none | 1,181 bytes, 1 track chunk |
+| damaged, after | 1 | 31,151 bytes, 16 track chunks |
+
+The other 415 MIDIs of the archive are identical before and after. Gate: full
+pass, converter output byte-identical over the corpus.
+
+The wave-archive leak (#46) was tried in the same sitting and backed out: the
+displaced object's destructor pops the top of the parser's shared file stack,
+which belongs to someone else at that moment. That stack popping by position is
+the common cause of #41, #45 and #46; filed as #49.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6398,3 +6431,5 @@ so the step fails at its bound there instead of navigating blind.
   clean tree against HEAD is refused as a vacuous comparison): full pass.
   `7afbff2` after it is output-identical by the comparison tool and the eight
   goldens; it has not had a gate run or a second-family review of its own.
+- orchestrator: #40 off-boundary OpenTrack (17 lines in `src/Cseq.cpp`). Not started at `implement_single`: under the 30-line threshold. Gate full pass.
+- orchestrator: #46 wave-archive leak, attempted and reverted (the fix needs #49 first). No delegation.

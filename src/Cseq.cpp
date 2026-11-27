@@ -1107,6 +1107,20 @@ bool Cseq::Export(uint32_t startOffset)
 		{
 			if (trackOffsets[j] != 0)
 			{
+				// An OpenTrack whose target is not a command boundary (malformed
+				// input only) cannot be started. Skip that one track and say so:
+				// handing the walk an end iterator would stop it here and drop
+				// every later track without a word.
+				auto next = commands.find(trackOffsets[j]);
+
+				if (next == commands.end())
+				{
+					Ctx.Warning(dataOffset + 8 + trackOffsets[j], "OpenTrack target is not a command boundary; track skipped",
+						"OpenTrack targets off a command boundary (track skipped)");
+
+					continue;
+				}
+
 				absTime = 0;
 				track = j;
 				noteWait = true;
@@ -1150,7 +1164,7 @@ bool Cseq::Export(uint32_t startOffset)
 
 				offsetTime.clear();
 
-				i = commands.find(trackOffsets[j]);
+				i = next;
 				redirected = true;
 
 				return true;

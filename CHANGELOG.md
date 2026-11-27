@@ -547,6 +547,12 @@ House rules:
 
 ### Fixed
 
+- A sequence whose track-open command points off a command boundary (malformed
+  input only) no longer loses every later track without a word: that one track
+  is skipped, a notice says so, and the rest convert. A test archive with one
+  such offset went from a 1,181-byte MIDI holding one track to 31,151 bytes
+  (31,649 undamaged). Output-identical for well-formed archives.
+
 - **`caesar-play` — a note's length runs out on the sequencer's tick grid.**
   The player fixed a note's length in samples when the note started, at the
   tempo of that moment. The console counts the length down in ticks, once per
