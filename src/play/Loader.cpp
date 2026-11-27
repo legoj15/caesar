@@ -109,8 +109,16 @@ namespace play
 					continue;
 				}
 
+				// Two wave-archive records can name one file id. Storing over the
+				// earlier record's Cwar would leak it, so free what the store
+				// displaces; nothing holds a pointer into this map yet (no bank is
+				// built and no voice resolved until the load is done). (Whether a
+				// file can be located depends on the id alone, so the branch above
+				// never displaces anything.)
+				Cwar* displaced = csar.Cwars[cwar.Id];
 				Cwar* war = new Cwar(cwar.FileName + ".bcwar", data, length, false, *arch->ctx);
 				csar.Cwars[cwar.Id] = war;
+				delete displaced;
 
 				if (!war->Parse())
 				{

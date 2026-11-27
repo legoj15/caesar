@@ -677,7 +677,16 @@ bool Csar::Export(const string& archiveDir)
 			// own buffer; hand that span to the child instead of re-reading the
 			// file. This Cwar lives in Csar::Cwars, freed before Csar::Data in
 			// ~Csar, so borrowing (ownsData = false) is safe.
+			//
+			// Two INFO wave-archive records can name the same file id, and
+			// storing over the earlier record's Cwar would displace it without
+			// freeing it. Nothing keeps a pointer into this map past the
+			// statement that looks it up (a bank resolves each sample fresh,
+			// positionally, at emit time), so free the displaced object once the
+			// replacement has taken its place.
+			Cwar* displaced = Cwars[cwar.Id];
 			Cwars[cwar.Id] = new Cwar(warcFile, pos, cwarLength, false, Ctx);
+			delete displaced;
 
 			// Parse the model, then write the sub-files and recurse into the child
 			// Cwavs, invoked back to back per file so the .bcwav dumps, the stdout
@@ -689,6 +698,9 @@ bool Csar::Export(const string& archiveDir)
 		}
 		else
 		{
+			// Whether a file is internal is a property of the file the id names,
+			// so every record with this id comes this way and the slot never held
+			// an object: there is nothing to free here.
 			Cwars[cwar.Id] = nullptr;
 		}
 	}

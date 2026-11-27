@@ -572,6 +572,15 @@ House rules:
 
 ### Fixed
 
+- **A wave archive pushed out of its slot by another with the same file id is
+  freed.** The converter and the player both kept wave archives in a table
+  keyed by file id and, when a second one arrived with an id already in use,
+  dropped the first without releasing it or its decoded audio. No known
+  archive does this; a synthetic one now does, in the smoke check, which also
+  gains its first archive with a group in it (three fixtures, run on every
+  platform in CI). Output-identical: every output file and both console
+  streams, with and without `-w`.
+
 - **`-w` warnings name the right file and the right position.** A per-item
   warning took its file name and its position from whichever file the
   converter had opened last, not from the file the warning was about. Over the

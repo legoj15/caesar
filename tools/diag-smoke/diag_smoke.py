@@ -61,22 +61,171 @@ def pad32(buf):
 INFO_TABLE_IDS = (0x2100, 0x2101, 0x2102, 0x2103, 0x2104, 0x2105, 0x2106)
 INFO_END_ID = 0x220B
 INFO_CBNK_ID = 0x2101
+INFO_CGRP_ID = 0x2105
 INFO_FILE_ID = 0x2106
 
 # Size of the 8 (id, offset) reference pairs after the INFO magic and length.
 INFO_REFS_SIZE = 8 * 8
 
 
-def build_archive(bank=False, file_with_embedded=False):
+# ---------------------------------------------------------------------------
+# The synthetic group's contents, innermost first. Each builder says which
+# reader consumes its bytes: Cwav::Parse for the wave, Cwar::Parse/Export for
+# the wave archive, Cgrp::Parse/Export for the group file itself.
+# ---------------------------------------------------------------------------
+
+
+def build_cwav_pcm8(samples=b"\x20\x60\xA0\xE0", sample_rate=16384):
+    # Cwav::Parse: a header whose fields end at 0x2C (magic, BOM, 0x40 header
+    # length, version, the whole-file length Assert'ed against the span, block
+    # count 2, the 0x7000 INFO and 0x7001 DATA placements), then INFO, then
+    # DATA. Inside INFO the channel table hangs off infoOffset + 28 -- four
+    # bytes before the table itself -- and each channel record's sample offset
+    # is relative to DATA + 8. Codec 0 is PCM8: Parse reads loopEnd bytes, one
+    # per sample, so the decode reads exactly the bytes written here.
+    info_off = 0x40
+    data_off = 0x78
+    data_len = 8 + len(samples)
+
+    # INFO: magic, own length (Assert'ed against the header word), codec 0,
+    # sample mode 0, a reserved half-word, the rate, the loop points (loopEnd
+    # is the sample count), one channel, a reserved half-word, one (0x7100,
+    # offset) channel entry, then the 16-byte channel record it names.
+    info = bytearray(b"INFO")
+    info += u32(0x38)
+    info += bytes([0, 0]) + u16(0)
+    info += u32(sample_rate) + u32(0) + u32(len(samples)) + u32(0)
+    info += u16(1) + u16(0)
+    info += u32(0x7100) + u32(0xC)
+    info += u32(0x1F00) + u32(0) + u32(0) + u32(0)
+
+    wav = bytearray(b"CWAV")
+    wav += b"\xFF\xFE" + u16(0x40)
+    wav += u32(0x02010000) + u32(data_off + data_len) + u32(2)
+    wav += u32(0x7000) + u32(info_off) + u32(0x38)
+    wav += u32(0x7001) + u32(data_off) + u32(data_len)
+    wav += b"\0" * (info_off - len(wav))
+    wav += info
+    wav += b"DATA" + u32(data_len) + samples
+
+    return bytes(wav)
+
+
+def build_bcwar(wav_blobs):
+    # Cwar::Parse: the same 0x2C-byte header shape as the wave (block count 2,
+    # the 0x6800 INFO and 0x6801 FILE placements), an INFO chunk whose
+    # (0x1F00, offset, length) records point at the waves relative to FILE + 8,
+    # and a FILE chunk whose own length word must match the header's.
+    # Cwar::Export CheckBounds'es each record's span inside the archive before
+    # handing it to a Cwav.
+    info_off = 0x40
+    info_len = 12 + 12 * len(wav_blobs)     # magic, length, count, then 12 bytes a record
+    file_off = info_off + (info_len + 0x1F) // 0x20 * 0x20
+    file_len = 8 + sum(len(blob) for blob in wav_blobs)
+
+    info = bytearray(b"INFO")
+    info += u32(info_len) + u32(len(wav_blobs))
+
+    rel = 0
+
+    for blob in wav_blobs:
+        info += u32(0x1F00) + u32(rel) + u32(len(blob))
+
+        rel += len(blob)
+
+    war = bytearray(b"CWAR")
+    war += b"\xFF\xFE" + u16(0x40)
+    war += u32(0x02010000) + u32(file_off + file_len) + u32(2)
+    war += u32(0x6800) + u32(info_off) + u32(info_len)
+    war += u32(0x6801) + u32(file_off) + u32(file_len)
+    war += b"\0" * (info_off - len(war))
+    war += info
+    war += b"\0" * (file_off - len(war))
+    war += b"FILE" + u32(file_len)
+
+    for blob in wav_blobs:
+        war += blob
+
+    return bytes(war)
+
+
+def build_bcgrp(files):
+    # Cgrp::Parse: a 0x40-byte header (magic, BOM, header length, version, the
+    # whole-file length Assert'ed against the span, a chunk count) followed by
+    # that many (id, offset, length) chunk entries -- 0x7800 INFO and 0x7801
+    # FILE here, and no 0x7802 INFX, so Cgrp::Export's INFX warning never
+    # fires. The INFO chunk holds one 16-byte record per sub-file: the file id,
+    # a 0x1F00 presence marker, the offset relative to FILE + 8, and the
+    # length. Export switches on each blob's own magic and recurses; a CWAR
+    # blob is dumped and stored in the archive's shared Cwars map. `layout`
+    # carries the offset of each blob's whole-file length word (the one Export
+    # reads at blob + 12), relative to the group.
+    info_off = 0x40
+    info_len = 12 + 24 * len(files)
+    file_off = info_off + (info_len + 0x1F) // 0x20 * 0x20
+    file_len = 8 + sum(len(blob) for _, blob in files)
+
+    layout = {"war_length_words": []}
+
+    info = bytearray(b"INFO")
+    info += u32(info_len) + u32(len(files))
+
+    # The record offsets are relative to INFO + 8, and the records follow the
+    # entry array (count word + one 8-byte entry per file).
+    rel = 4 + 8 * len(files)
+
+    for file_id, _ in files:
+        info += u32(0x7900) + u32(rel)
+
+        rel += 16
+
+    blob_rel = 0
+
+    for file_id, blob in files:
+        info += u32(file_id) + u32(0x1F00) + u32(blob_rel) + u32(len(blob))
+
+        layout["war_length_words"].append(file_off + 8 + blob_rel + 12)
+
+        blob_rel += len(blob)
+
+    grp = bytearray(b"CGRP")
+    grp += b"\xFF\xFE" + u16(0x40)
+    grp += u32(0x02010000) + u32(file_off + file_len) + u32(2)
+    grp += u32(0x7800) + u32(info_off) + u32(info_len)
+    grp += u32(0x7801) + u32(file_off) + u32(file_len)
+    grp += b"\0" * (info_off - len(grp))
+    grp += info
+    grp += b"\0" * (file_off - len(grp))
+    grp += b"FILE" + u32(file_len)
+
+    for _, blob in files:
+        grp += blob
+
+    return bytes(grp), layout
+
+
+def build_archive(bank=False, file_with_embedded=False, group_wars=None):
     """Return (bytearray, layout) for a minimal archive Csar::Parse accepts.
 
     All seven INFO tables are empty (a lone zero count word) unless asked:
     `file_with_embedded` adds one internal file record plus a 16-byte embedded
     file header in the FILE block; `bank` adds one bank record that points at
-    that file (it needs `file_with_embedded`). `layout` carries the absolute
-    offsets the builders below patch.
+    that file (it needs `file_with_embedded`); `group_wars` adds a group
+    instead -- one internal file record whose embedded file is a .bcgrp
+    (build_bcgrp) holding one wave archive per listed file id, plus the INFO
+    group record that makes Csar::Export recurse into it. `layout` carries the
+    absolute offsets the builders below patch.
     """
     layout = {}
+
+    # The group file is built before INFO because the file record carries its
+    # length; one wave archive per id, each holding one tiny PCM8 wave.
+    group = None
+    group_layout = None
+    if group_wars is not None:
+        group, group_layout = build_bcgrp(
+            [(file_id, build_bcwar([build_cwav_pcm8()])) for file_id in group_wars]
+        )
 
     # STRG block: one 2-byte string ("A\0"). Parse reads, after the magic and
     # block length, two (id, offset) refs (0x2400 string table, 0x2401 lookup
@@ -112,15 +261,25 @@ def build_archive(bank=False, file_with_embedded=False):
             + u32(0) + u32(0) + u32(0) + u32(0) + u32(0)
         )
 
+    if group_wars is not None:
+        # Group record: file id 0 (the group blob is the archive's one internal
+        # file), the Assert'ed 1, then the symbol index (a string table exists,
+        # so Parse reads it); index 0 is "A", the group's output name.
+        tables[INFO_CGRP_ID] = (
+            u32(1) + u32(0x2208) + u32(12)
+            + u32(0) + u32(0x1) + u32(0)
+        )
+
     # FILE block layout (decided before INFO is assembled because the file
     # record carries the embedded file's offset relative to FILE + 8).
     embedded_rel = 0x18
-    if file_with_embedded:
+    if file_with_embedded or group_wars is not None:
         # File record 0x220C: type, 0xC, 0, one reserved word, offset relative
         # to FILE + 8, length. The embedded file lands at FILE + 0x20.
         tables[INFO_FILE_ID] = (
             u32(1) + u32(0x220A) + u32(12)
-            + u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(embedded_rel) + u32(16)
+            + u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(embedded_rel)
+            + u32(16 if group is None else len(group))
         )
 
     refs = bytearray()
@@ -148,7 +307,18 @@ def build_archive(bank=False, file_with_embedded=False):
     file_block = bytearray(b"FILE")
     file_block += u32(0)
     file_block += b"\0" * 24
-    if file_with_embedded:
+    if group is not None:
+        embedded_off = file_off + len(file_block)
+        layout["embedded"] = embedded_off
+        # The whole .bcgrp, whose own header carries its length (the field
+        # Csar::Export reads at +12 before slicing the group out). Lift the
+        # group-relative wave-archive length words into absolute offsets for
+        # the overrun fixture below.
+        file_block += group
+        layout["group_war_lengths"] = [
+            embedded_off + rel for rel in group_layout["war_length_words"]
+        ]
+    elif file_with_embedded:
         embedded_off = file_off + len(file_block)
         layout["embedded"] = embedded_off
         # 16 bytes of a bank-file header: magic, byte-order mark, header
@@ -299,6 +469,34 @@ def build_bank_symbol_index_out_of_range():
     return data
 
 
+def build_group_control():
+    # Not a failure fixture: Csar::Export's group loop recurses into a .bcgrp
+    # holding two wave archives with distinct file ids, so both are stored in
+    # the archive's shared Cwars map, dumped as .bcwar, and decoded (one tiny
+    # PCM8 wave each). This is the base the two fixtures below mutate, and it
+    # proves the synthetic group itself converts completely.
+    return build_archive(group_wars=(1, 2))[0]
+
+
+def build_group_warc_id_collision():
+    # Cgrp::Export's wave-archive store: the second archive reuses the first's
+    # file id, so the store into the shared Cwars map displaces the Cwar
+    # already sitting there. A third archive with its own id follows, so the
+    # group must still be able to read its own bytes after the collision --
+    # and the displaced object is freed rather than leaked.
+    return build_archive(group_wars=(1, 1, 2))[0]
+
+
+def build_group_file_overrun():
+    # The collision archive with the last wave archive's whole-file length word
+    # (the one Cgrp::Export reads at blob + 12, then CheckBounds'es against the
+    # group's own span) set to 1 MiB in a group of a few hundred bytes: bounds
+    # are still enforced against the group after the collision.
+    data, layout = build_archive(group_wars=(1, 1, 2))
+    put32(data, layout["group_war_lengths"][-1], 0x00100000)
+    return data
+
+
 def build_empty_file():
     # The Csar constructor: ParseContext::RequireOpen rejects a zero-length file
     # (the other half is the missing-file case below).
@@ -353,6 +551,12 @@ CASES = [
          build_bank_file_id_out_of_range, 1, r"EXPECTED\s+A file index", None),
     Case("bank-symbol-index-out-of-range", "bank record names a string past the string table",
          build_bank_symbol_index_out_of_range, 1, r"EXPECTED\s+A string index", None),
+    Case("group-control", "a group holding two wave archives with distinct file ids",
+         build_group_control, 0, r"\S", r"ERROR IN"),
+    Case("group-warc-id-collision", "two of the group's wave archives share one file id",
+         build_group_warc_id_collision, 0, r"\S", r"ERROR IN"),
+    Case("group-file-overrun", "after the id collision, the last wave archive's length overruns the group",
+         build_group_file_overrun, 1, r"archive damaged", None),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",

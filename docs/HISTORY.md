@@ -6806,6 +6806,59 @@ no difference, and timed the teardown of 200,000 frames at 9.5 ms. Its one
 finding, a bounds test that compared a pointer with a dead frame's null
 bounds, is fixed.
 
+### #46: a displaced wave archive is freed, and the smoke check gets a group (2026-11-27)
+
+A `Csar` keeps every wave archive, its own and those a group builds, in one
+map keyed by file id. A store into an occupied slot overwrote the pointer
+without freeing the object behind it, decoded PCM and all. No archive in the
+corpus has such a collision. Freeing the displaced object was tried on
+2026-11-26 and backed out, because its destructor then popped whatever parse
+frame was newest and the group lost its bounds range; frames with identity
+(#49) removed that obstacle.
+
+**A fixture first.** `tools/diag-smoke`, the corpus-free check that runs in
+the public CI, could not reach a group at all. It now builds one from
+scratch: a `.bcgrp` embedded as the archive's one internal file, holding wave
+archives of one four-sample PCM8 wave each. Three fixtures use it:
+`group-control` (two wave archives, different ids, exit 0),
+`group-warc-id-collision` (two share an id and a third follows, exit 0) and
+`group-file-overrun` (after the collision the last one's length runs past the
+group, exit 1, `archive damaged`). The collision fixture measures the fix:
+built against a converter whose `Cwar` destructor retires the newest frame,
+the old behaviour, it fails with "a file offset points outside the loaded
+data" while the control still passes.
+
+**The fix.** At each store that can displace an object the old pointer is
+held, the replacement stored, and the old object deleted: the group's store in
+`Cgrp::Export`, the archive's own in `Csar::Export` (two records naming one
+file id), and the same loop in the player's loader. The order matters. Freed
+before the replacement is constructed, an in-group collision would have
+retired the right frames by coincidence even under the old pop rule, and the
+fixture would have measured nothing. Nothing keeps a pointer into the map
+past the statement that looks it up; a bank resolves each sample afresh when
+it emits. The archive's branch for a record whose file is not internal stores
+a null and frees nothing: whether a file is internal depends on the id alone,
+so that slot never held an object.
+
+**Evidence.** Under AddressSanitizer and LeakSanitizer, by the implementer and
+by both outside reviewers independently: the unfixed converter leaks on the
+collision fixture at `Cgrp::Export`, and on scratch archives at
+`Csar::Export` and in the player's loader; the fixed builds run clean, with
+the same exit codes and output. Corpus A/B: all 274,598 output files and both
+console streams identical, with and without `-w`. The four other regression
+nets pass. Smoke check: 18 of 18 on MSVC and on GCC.
+
+**Review.** Two outside reviewers, both approve. One found the synthetic
+wave-archive builder declared its INFO chunk four bytes short per wave
+(hidden by padding for one wave, corrupt for two); both noticed that a
+delete in the archive's not-internal branch could never free anything. The
+builder is fixed and that delete removed.
+
+**Still open on the same fixture.** #41 (a child's read that starts past its
+own end is still judged against its parent) and #52 (an offset-form warning
+from a group-resident sequence names the newest frame) both need a group with
+a bank or a sequence in it, which this builder does not make yet.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6945,3 +6998,7 @@ bounds, is fixed.
 - orchestrator: the fixes for that round (a retired frame is marked dead and found by binary search instead of erased; the null-base guard; the diagnostics-harness README). About 40 lines; fixes for review findings on a change in hand.
 - `review_fast` round two on #49 (deepseek-flash only: shop26 had no free slot and no stand-in was left, so degraded): a differential harness over 800,000 operations found no difference from an erase-based model; one low finding (a null guard in `CheckBounds`) fixed.
 - orchestrator: `tools/ab-verify` (local, untracked) kept its lock handle until garbage collection, so a second run chained in the same PowerShell session refused to start; it now lets go of the previous run's handle first.
+- `implement_single` (glm-5.3) on #46: complete in one pass, with both measurements the brief asked for (the collision fixture fails against a converter with the old pop rule; LeakSanitizer shows the leak before and nothing after). It also found the two equivalent stores in `Csar::Export` and reported the player's loader, outside its scope, has the same one.
+- orchestrator: the same hold, store, delete in the player's loader (8 lines).
+- `review_fast` on #46 (shop26 and deepseek-flash, both approve, both under AddressSanitizer and LeakSanitizer, deepseek-flash with two scratch archives of its own): a wrong INFO length in the synthetic wave-archive builder for two waves, and a delete that can never free anything; both fixed by the orchestrator.
+- `review_single` (shop26) on those last edits: timed out after building the converter and passing all 18 fixtures, with nothing filed. The orchestrator checked the one edit a run could decide, the two-wave builder, by converting a group whose wave archives hold two waves each (exit 0, all four decoded); the other two edits remove deletes both first-round reviewers had shown can never run.

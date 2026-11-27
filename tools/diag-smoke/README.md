@@ -29,13 +29,28 @@ always errors. Two fixtures (`embedded-file-overrun`,
 `unknown-file-record-type`) use a second base that adds a bank record and an
 embedded file. That base has no control of its own, because its 16-byte
 embedded stub is not a valid bank; `-v` shows both fixtures stop at the check
-they name, before the stub is parsed. Every fixture other than `control` must
-exit exactly 1 (never a crash) and print its marker.
+they name, before the stub is parsed. Every fixture other than the three
+controls (`control`, `group-control`, `group-warc-id-collision`) must exit
+exactly 1 (never a crash) and print its marker.
+
+Three fixtures (`group-*`) use a third base: the archive's one internal file is
+a group (a `.bcgrp` built by `build_bcgrp`) holding one wave archive per file
+id, each wave archive holding a single four-sample PCM8 wave. That base
+converts completely, so unlike the bank stub it gets controls of its own.
+`group-control` is the unmutated form (two wave archives with distinct file
+ids; exit 0 with both archives written out and both waves decoded).
+`group-warc-id-collision` gives two of the group's wave archives the same file
+id and adds a third with its own id after them: `Cgrp::Export` stores every
+wave archive in one id-keyed map, so the second store displaces the first, and
+the group must still read its own bytes afterwards (exit 0, nothing skipped).
+`group-file-overrun` mutates that again, blowing the last wave archive's
+declared length past the end of the group file: bounds are still enforced
+against the group after the collision.
 
 | Family marker | Printed by | Fixtures |
 |---|---|---|
 | `INSTEAD GOT` | `ParseContext::Assert` (the `Error` block prints the same line; these four hit `Assert`) | `bad-magic`, `bad-bom`, `wrong-declared-length`, `info-length-overrun` |
-| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun` |
+| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun`, `group-file-overrun` |
 | `EXPECTED A valid chunk type` / `... file type` | `ParseContext::Error` (enum default arm) | `unknown-info-chunk-id`, `unknown-file-record-type` |
 | `could not open or read file` | `ParseContext::RequireOpen` | `empty-file`, `missing-file` |
 
@@ -43,8 +58,8 @@ No code path compares a section's declared length with the file size: a header
 length that overruns the file consistently with its block is not caught at all.
 `info-length-overrun` therefore trips a different check, the `Assert` that the
 header's INFO length equals the INFO block's own length word. The
-`archive damaged` length overruns are a STRG string length and an embedded
-file's own length word.
+`archive damaged` length overruns are a STRG string length, an embedded
+file's own length word, and (inside a group) a wave archive's own length word.
 
 ## Relation to `tools/diag-goldens`
 

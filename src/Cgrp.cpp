@@ -217,7 +217,19 @@ bool Cgrp::Export()
 				// stack-local Cgrp's Data, which is freed when this Cgrp is
 				// destroyed at the end of Csar's group loop -- so it must own a
 				// private copy (ownsData = true), not borrow.
+				//
+				// The id can already be occupied -- a direct wave archive of the
+				// archive, or an earlier group's -- and storing over it would
+				// displace that Cwar without freeing it, leaking the object and
+				// its decoded PCM. Nothing keeps a pointer into this map past the
+				// statement that looks it up (a bank resolves each sample fresh,
+				// positionally, at emit time), so free the displaced object once
+				// the replacement has taken its place. Every object retires its
+				// own parse frame, so this cannot take the group's or a sibling's
+				// bounds range with it.
+				Cwar* displaced = (*Cwars)[Files[i].Id];
 				(*Cwars)[Files[i].Id] = new Cwar(warcFile, pos, cwarLength, true, Ctx);
+				delete displaced;
 
 				// Parse the model, then write the sub-files and recurse into the
 				// child Cwavs, back to back per file (see the Csar call site) so
