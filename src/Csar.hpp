@@ -115,7 +115,10 @@ struct CsarCseq
 	// word 8 bytes before StartOffset): bit i = track i exists. The engine's
 	// sequence start loads it from here for an INFO-started sound (MiiPlaza
 	// 0x18F95C); the 0xFE command in the data is read only when a sound is started
-	// from a label. Read for caesar-play; the converter does not use it yet.
+	// from a label. caesar-play and the MIDI exporter both honour it: a 0x88 to a
+	// track outside the mask opens nothing.
+	// The default is never converted with: only a record whose word was read
+	// reaches the exporter (Convertible is set in the same branch).
 	uint32_t AllocateTrackFlags = 1;
 	uint32_t BankIndex = 0;      // index into CbnkRecords whose directory hosts the .bcseq
 };

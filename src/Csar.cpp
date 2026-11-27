@@ -746,6 +746,13 @@ bool Csar::Export(const string& archiveDir)
 	// already on disk.
 	map<string, pair<uint32_t, uint32_t>> claimedSeqFiles;
 
+	// The track mask each claimed path was converted with. The mask is part of
+	// what a .mid is made from, so two entries that share name, file and start
+	// offset but not their mask are not the exact duplicates the rule below
+	// takes them for: the first entry's mask is kept, which keeps the rewrite
+	// identical, and the difference is reported.
+	map<string, uint32_t> claimedSeqMasks;
+
 	for (const CsarCseq& cseq : CseqRecords)
 	{
 		Ctx.Analyse("Cseq 0x04", cseq.Word04);
@@ -824,6 +831,24 @@ bool Csar::Export(const string& archiveDir)
 
 					claimedSeqFiles[seqFile] = make_pair(cseq.Id, cseq.StartOffset);
 
+					// Track 0 is kept whatever the word says: the sound starts on it,
+					// later SDKs force its bit on, and no corpus sound clears it (the
+					// player does the same; docs/NW4C-disasm-handoff.md, Session 8 Q1).
+					uint32_t seqMask = cseq.AllocateTrackFlags | 1u;
+					auto firstMask = claimedSeqMasks.find(seqFile);
+
+					if (firstMask == claimedSeqMasks.end())
+					{
+						claimedSeqMasks[seqFile] = seqMask;
+					}
+					else if (firstMask->second != seqMask)
+					{
+						Ctx.Warning(pos, "sequence entry repeats an earlier one with a different track mask; the first entry's mask is kept",
+							"repeated sequence entries with a different track mask (first one's mask kept)");
+
+						seqMask = firstMask->second;
+					}
+
 					ofstream ofs(seqFile, ofstream::binary);
 					ofs.write(reinterpret_cast<const char*>(pos), cseqLength);
 					ofs.close();
@@ -841,7 +866,7 @@ bool Csar::Export(const string& archiveDir)
 					// diagnostics via stored offsets, so the phase boundary stays
 					// per-file and the -w positions are the true DATA-relative
 					// offsets.
-					if (!seq.Parse() || !seq.Export(cseq.StartOffset))
+					if (!seq.Parse() || !seq.Export(cseq.StartOffset, seqMask))
 					{
 						return false;
 					}

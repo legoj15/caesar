@@ -145,7 +145,11 @@ struct Cseq
 	// startOffset is the entry's start position within the sequence data,
 	// relative to DATA+8 (the same space the command map is keyed in). These
 	// archives pack many entries into one shared sequence bank, each beginning
-	// at its own offset; 0 (the default) starts from the top of the data. Call
-	// only after a successful Parse().
-	bool Export(uint32_t startOffset = 0);
+	// at its own offset; 0 (the default) starts from the top of the data.
+	// allocMask is the sound's track allocation mask from its INFO record (bit
+	// i = track i exists): a 0x88 aimed at a track outside it is not converted,
+	// as the console does not run it. The default allocates all sixteen, for a
+	// sequence with no INFO record at hand (a group-resident one). Call only
+	// after a successful Parse().
+	bool Export(uint32_t startOffset = 0, uint32_t allocMask = 0xFFFF);
 };

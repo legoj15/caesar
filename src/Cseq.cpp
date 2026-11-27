@@ -217,8 +217,11 @@ Cseq::~Cseq()
 // use, which would relocate track 9 or emit a rhythm-off SysEx and materialise
 // empty SMF tracks the old converter never wrote. Track 0 (the entry's own
 // start) is always in use. Over-approximates only along dead conditional
-// branches, which is harmless for channel assignment.
-static void collectEntryTracks(const map<uint32_t, CseqCmd>& commands, uint32_t startOffset, bool trackUsed[16])
+// branches, which is harmless for channel assignment. A 0x88 aimed at a track
+// the sound's allocation mask leaves out, or at an index past 15, is neither
+// marked nor followed: the engine finds no such track and does nothing, and
+// Export does not convert it.
+static void collectEntryTracks(const map<uint32_t, CseqCmd>& commands, uint32_t startOffset, uint32_t allocMask, bool trackUsed[16])
 {
 	trackUsed[0] = true;
 
@@ -240,11 +243,14 @@ static void collectEntryTracks(const map<uint32_t, CseqCmd>& commands, uint32_t 
 
 			if (!cmd.Extended && (cmd.Cmd == 0x88))
 			{
-				if (!cmd.Args.empty() && (cmd.Args[0] >= 0) && (cmd.Args[0] < 16))
+				bool allocated = !cmd.Args.empty() && (cmd.Args[0] >= 0) && (cmd.Args[0] < 16)
+					&& ((allocMask & (1u << cmd.Args[0])) != 0);
+
+				if (allocated)
 				{
 					trackUsed[cmd.Args[0]] = true;     // OpenTrack: this index plays
 				}
-				if (cmd.Args.size() >= 2)
+				if (allocated && (cmd.Args.size() >= 2))
 				{
 					stack.push_back(cmd.Args[1]);      // explore the opened track
 				}
@@ -863,7 +869,7 @@ vector<uint8_t> Cseq::Serialize()
 	return out;
 }
 
-bool Cseq::Export(uint32_t startOffset)
+bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 {
 	// The parsed command map plus DataOffset are the whole input to the emit
 	// walk; Data is never read here. Every diagnostic below locates via stored
@@ -1024,7 +1030,7 @@ bool Cseq::Export(uint32_t startOffset)
 	static constexpr int DRUM_CHANNEL = 9;
 
 	bool trackUsed[16] = { false };
-	collectEntryTracks(commands, i->first, trackUsed);
+	collectEntryTracks(commands, i->first, allocMask, trackUsed);
 
 	int channelOf[16];
 
@@ -1479,7 +1485,19 @@ bool Cseq::Export(uint32_t startOffset)
 				// No real archive uses an index >= 16 (verified across the corpus),
 				// so guard the array write rather than let a malformed one corrupt
 				// the stack, and surface it like other skipped content.
-				if (i->second.Args[0] < 16)
+				//
+				// A track the sound's allocation mask leaves out does not exist on
+				// the console: the engine's OpenTrack arm (MiiPlaza 0x2E37E4) finds
+				// no track object and returns, so the commands at that target never
+				// run. Converting them would put notes in the .mid that the console
+				// does not play.
+				if ((i->second.Args[0] >= 0) && (i->second.Args[0] < 16)
+					&& ((allocMask & (1u << i->second.Args[0])) == 0))
+				{
+					Ctx.Warning(here, "OpenTrack to a track the sound does not allocate; track not converted (the console does not play it)",
+						"OpenTrack to unallocated tracks (not converted; the console does not play them)");
+				}
+				else if (i->second.Args[0] < 16)
 				{
 					trackOffsets[i->second.Args[0]] = i->second.Args[1];
 				}

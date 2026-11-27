@@ -6557,6 +6557,62 @@ Every render starts 9.8 ms earlier at 120 bpm (the first tick no longer waits
 two frames), so seven of the eight pinned renders moved and are re-pinned; the
 eighth is a single-note render with no clock in it. Gate: full pass.
 
+### #39, converter half: the MIDI exporter honours the track allocation mask (2026-11-27)
+
+The player has ignored a `0x88` aimed at a track the sound does not allocate
+since `3eded5a`. The converter still converted every opened track, so some
+`.mid` files held notes the console never plays. The earlier write-up left that
+as a decision for the owner. It was explained to them with the numbers below;
+this is the change, with a notice.
+
+**The change.** `Cseq::Export` takes the sound's mask (`CsarCseq::AllocateTrackFlags`
+with track 0's bit forced on, as in the player; the default is all sixteen, for
+a group-resident sequence that has no INFO record at hand). A `0x88` to a track
+outside the mask raises "OpenTrack to a track the sound does not allocate; track
+not converted (the console does not play it)" and is not registered.
+`collectEntryTracks`, which decides which track indices a sound uses for MIDI
+channel assignment, neither marks nor follows such a target, so it and the
+exporter still agree on which tracks exist.
+
+**Corpus effect** (93 archives, 274,598 output files): 92 `.mid` files change, in
+18 archives, and nothing else; the same 18 archives gain the notice line,
+which counts 170 track-open commands between them.
+
+| archive | changed `.mid` |
+|---|---|
+| Luigi's Mansion (`GreenCube`) | 37 |
+| Majora's Mask 3D (`JokerSound`) | 30 |
+| Tri Force Heroes (`Alice`) | 4 |
+| Mii Plaza games (`MEET4_FSH`, `MEET5_NJA`, `mgSht`, `mgTrd`) | 3, 1, 1, 1 |
+| Pokémon Sun, Ultra Sun (three dumps of `niji_sound`) | 2 each |
+| Pokémon Omega Ruby (`sango_sound`) | 2 |
+| A Link Between Worlds, Kirby Triple Deluxe, Team Kirby Clash, Mario Kart 7, Ocarina of Time 3D, `cplay` (two dumps) | 1 each |
+
+Every one of the 92 was converted with both builds and compared chunk by chunk
+(`MTrk` by `MTrk`): each changed chunk either lost all its notes or is no longer
+written, and every other chunk is byte-identical. 144 tracks and 468 notes are
+gone in total. No surviving track changed channel, which the relocation of
+track 9 could in principle have caused. Koume's flying sound in Majora's Mask,
+for one, went from four tracks to one.
+
+**Repeated entries.** The exporter's path rule treats a second INFO entry with
+the same name, file and start offset as an exact duplicate and lets it rewrite
+the same `.mid`. With the mask now part of what a `.mid` is made from, two such
+entries with different masks would have written different files to one path.
+The first entry's mask is kept, so the rewrite stays identical, and the
+difference raises its own notice.
+
+**Gate.** The diagnostics, render, console-tolerance and round-trip nets pass.
+The corpus A/B net reports the 92 files and 18 notice changes above, as it must
+for a change that is meant to alter output; that report, with the chunk check,
+is the evidence here rather than a pass.
+
+**What it rests on.** The engine's OpenTrack arm (MiiPlaza `0x2E37E4`) finding no
+track object for a clear bit, read in the binary and matched in two other
+system titles. No console capture has yet shown a masked-off track staying
+silent; that probe is listed on #28. Review also turned up that the exporter
+has never honoured the tick or the track from which a `0x88` runs (#50).
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6677,3 +6733,7 @@ eighth is a single-note render with no clock in it. Gate: full pass.
 - orchestrator: the envelope constants in `src/play/Dsp.cpp`. Not started at `implement_single`: three constants and one loop, with the evidence already in hand; the brief would have been longer than the edit. Gate full pass.
 - orchestrator: the tick clock in `src/play/SeqRuntime.cpp`. Not started at `implement_single`: one loop of about fifteen lines, written from a simulation that had already been fitted to the capture. Gate full pass.
 - `reviewer` + `review_fast` (glm-flash only: shop26 had no free slot and deepseek-flash was at its daily cap, so the group ended degraded) on the envelope and tick-clock commits, after they were committed on the gate and the console data: no correctness defect from either; three comments and one clamp followed. One false nit from the `reviewer` (a correct frame-duration label).
+- `scout`: where the track mask is parsed and how per-sequence data reaches the MIDI exporter (#39). Complete and exact; it also pointed out that group-resident sequences get no mask and that the exporter only walks forward through track indices.
+- orchestrator: #39 converter half (about 25 lines of code in `src/Cseq.cpp` and `src/Csar.cpp`). Not started at `implement_single`: under the 30-line threshold with the scout's facts in hand.
+- `reviewer` on #39: pass with nits; caught a changelog line the change made false and the forward-only track walk (filed as #50).
+- `review_fast` on #39: deepseek-flash, standing in for shop26 (no free slot), built its own harness and found that two repeated entries with different masks would overwrite one `.mid` (fixed: first mask kept, with a notice; it fires nowhere in the corpus). glm-flash was cut off by a rate limit part-way and filed nothing, so the group ended degraded.

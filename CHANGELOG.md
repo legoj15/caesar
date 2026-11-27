@@ -384,6 +384,17 @@ House rules:
 
 ### Changed
 
+- **The MIDI exporter no longer converts tracks a sound does not allocate.**
+  Each sound's archive entry carries a mask of the tracks the console creates
+  for it, and the engine ignores a track-open command aimed at any other; the
+  converter used to convert those tracks anyway. Over the 93-archive corpus 92
+  `.mid` files lose whole tracks the console never plays (144 tracks, 468
+  notes; 37 files in Luigi's Mansion and 30 in Majora's Mask 3D); every other
+  track in them, and every other output file, is byte-identical. The affected
+  archives print a new notice, "OpenTrack to unallocated tracks (not converted;
+  the console does not play them)". Changes `.mid` output for those 92 files
+  only.
+
 - **Console capture harness: the plaza path copes with both of the plaza's
   views and with a launch that shows no warning.** The plaza opens either in
   its walkable view or in the quick plaza, and only sometimes behind a
@@ -663,7 +674,8 @@ House rules:
   corpus (34,994 sequences) 78 sounds open a track their mask does not allocate (those tracks now stay
   silent, as on the console) and 1,360 open their own track (now a no-op).
   Changes `caesar-play` renders of those sounds only; converter outputs
-  identical (the converter still opens every `0x88` target).
+  identical in that change (the MIDI exporter got the same mask rule later, in
+  its own entry).
 
 - **`caesar-play` — a note written with length 0 now rings instead of being cut
   at once.** The disassembly shows the engine turning a length of 0 into −1, a
