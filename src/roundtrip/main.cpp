@@ -102,6 +102,20 @@ namespace
 		return v;
 	}
 
+	// Whether the `length` bytes starting at `data` all lie inside the loaded
+	// archive. A child's length is the word in its own header, so a damaged file
+	// can name bytes the archive does not hold; copying or parsing that span
+	// would read past the buffer. The remaining size is compared, never
+	// data + length, so a length near 2^32 cannot wrap or form a pointer past
+	// the allocation.
+	bool spanInArchive(const Csar& csar, const uint8_t* data, uint32_t length)
+	{
+		const uint8_t* base = csar.Data;
+		const uint8_t* end  = csar.Data + csar.Length;
+
+		return (data >= base) && (data <= end) && (static_cast<size_t>(end - data) >= length);
+	}
+
 	string formatForMagic(uint32_t magic)
 	{
 		switch (magic)
@@ -163,6 +177,15 @@ namespace
 			out.push_back({ formatForMagic(magic), "CSAR", blob, len, file.Offset });
 
 			if (magic != MagicCgrp)
+			{
+				continue;
+			}
+
+			// The group's reader holds its reads to the length the group declares, so
+			// a length that runs past the archive would let it follow an offset into
+			// memory the archive does not own. Its files stay unenumerated; the group
+			// itself, listed above, is reported as damaged when it is verified.
+			if (!spanInArchive(csar, blob, len))
 			{
 				continue;
 			}
@@ -307,10 +330,25 @@ namespace
 		// buffer), then compare a re-serialisation against it.
 		auto verifyOne = [&](const string& format, uint8_t* data, uint32_t length)
 		{
+			FormatTally& t = tallies[format];
+
+			// A span that runs past the archive cannot be copied, let alone
+			// re-serialised: report it and count it as a unit that was not verified.
+			if (!spanInArchive(csar, data, length))
+			{
+				++t.skipped;
+
+				cout << "DAMAGED\t" << archivePath << "\t" << format
+					<< "\toffset=0x" << hex << (data - csar.Data) << dec
+					<< "\tdeclaredlen=" << length
+					<< "\tarchivelen=" << csar.Length << "\n";
+
+				return;
+			}
+
 			vector<uint8_t> saved(data, data + length);
 			optional<vector<uint8_t>> produced = trySerialize(format, data, length, csar.Ctx, &csar);
 
-			FormatTally& t = tallies[format];
 			if (!produced.has_value())
 			{
 				++t.skipped;
@@ -436,6 +474,11 @@ namespace
 		// its result into proven/allOk.
 		auto proveOne = [&](const string& format, uint8_t* data, uint32_t length)
 		{
+			if (!spanInArchive(csar, data, length))
+			{
+				return; // a span the archive does not hold: try the next candidate of this format
+			}
+
 			vector<uint8_t> saved(data, data + length);
 			optional<vector<uint8_t>> produced = trySerialize(format, data, length, csar.Ctx, &csar);
 			if (!produced.has_value())
@@ -643,6 +686,11 @@ namespace
 					continue;
 				}
 
+				if (!spanInArchive(csar, child.data, child.length))
+				{
+					continue; // the sequence's own length runs past the archive: it stays unscanned
+				}
+
 				CoutSilencer hush;
 				Cseq seq("<scan-seq>", child.data, child.length, csar.Ctx);
 				if (!seq.Parse())
@@ -844,6 +892,10 @@ namespace
 				try
 				{
 					uint32_t grpLen = readU32(base, end, blob + 12, false);
+					if (!spanInArchive(csar, blob, grpLen))
+					{
+						continue; // the group's own length runs past the archive: its files stay unscanned
+					}
 					CoutSilencer hush;
 					map<int, Cwar*> noCwars;
 					map<int, bool> noSeqs;

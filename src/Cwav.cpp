@@ -202,7 +202,22 @@ bool Cwav::Parse()
 
 					for (uint32_t k = 0; k < samplesToRead; ++k)
 					{
-						int32_t adpcm = k % 2 == 0 ? nibbles[*pos >> 4] : nibbles[Ctx.ReadFixLen(pos, 1) & 0xF];
+						int32_t adpcm;
+
+						if (k % 2 == 0)
+						{
+							// The first sample of a pair reads its byte without moving past
+							// it (the second sample reads the same byte and advances), so
+							// the bounds check has to come from here.
+							Ctx.CheckBounds(pos, 1);
+
+							adpcm = nibbles[*pos >> 4];
+						}
+						else
+						{
+							adpcm = nibbles[Ctx.ReadFixLen(pos, 1) & 0xF];
+						}
+
 						int32_t distance = (scal * adpcm) << 11;
 						int32_t predicted = (coef1 * hist1) + (coef2 * hist2);
 						int32_t corrected = predicted + distance;

@@ -74,12 +74,17 @@ jobs:
       # harness cannot run here (copyrighted data stays on the dev machine), so
       # this writes small synthetic .bcsar files from scratch and asserts only the
       # exit code (1, never a crash) and the error-family marker per failure
-      # mechanism. Python 3 ships on every hosted image; Git Bash on Windows
-      # exposes it as `python`, not `python3`.
+      # mechanism. The same files are also fed to caesar-roundtrip and caesar-play,
+      # which the Build step compiles next to caesar (same directory, `.exe` on
+      # Windows), and any run of those that crashes fails the step. Python 3 ships
+      # on every hosted image; Git Bash on Windows exposes it as `python`, not
+      # `python3`.
       - name: Smoke test (malformed-input diagnostics)
         shell: bash
         env:
           CAESAR_BIN: ${{ matrix.bin }}
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then PY=python; else PY=python3; fi
-          "$PY" tools/diag-smoke/diag_smoke.py --caesar "$CAESAR_BIN"
+          if [ "$RUNNER_OS" = "Windows" ]; then PY=python; EXE=.exe; else PY=python3; EXE=; fi
+          BIN_DIR="$(dirname "$CAESAR_BIN")"
+          "$PY" tools/diag-smoke/diag_smoke.py --caesar "$CAESAR_BIN" \
+            --roundtrip "$BIN_DIR/caesar-roundtrip$EXE" --play "$BIN_DIR/caesar-play$EXE"

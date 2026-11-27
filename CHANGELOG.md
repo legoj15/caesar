@@ -572,6 +572,22 @@ House rules:
 
 ### Fixed
 
+- **A DSP-ADPCM wave cut one byte short is rejected.** The decoder read every
+  other sample's byte without checking it was there; a wave missing its last
+  byte was decoded from whatever followed it in memory and converted
+  "successfully" with one garbage sample. It now stops with `archive damaged`.
+  Output-identical for every well-formed archive (all output files and both
+  console streams, with and without `-w`).
+
+- **`caesar-roundtrip` no longer crashes on an archive whose embedded file
+  declares more bytes than exist.** It copied the declared length before
+  checking it. Such a unit is now reported on a `DAMAGED` line and skipped, in
+  every mode. The smoke check also runs `caesar-roundtrip` and `caesar-play`
+  on each of its synthetic archives and fails a run that crashes, on all three
+  platforms in CI. No effect on converter output; round-trip results for
+  well-formed archives are unchanged (33,790 parts still re-serialise
+  byte-identically).
+
 - **A damaged embedded file can no longer read its neighbour's bytes.** A
   file inside an archive (a wave archive, a wave, a bank, a sequence) whose
   own offsets pointed past its end, but still inside the archive, was read

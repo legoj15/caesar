@@ -8,9 +8,13 @@ into the public three-OS CI (`.github/workflows/build.yml`, after the usage
 smoke step).
 
 ```
-python tools/diag-smoke/diag_smoke.py --caesar <caesar binary> [--keep <dir>] [-v]
+python tools/diag-smoke/diag_smoke.py --caesar <caesar binary>
+    [--roundtrip <caesar-roundtrip binary>] [--play <caesar-play binary>]
+    [--keep <dir>] [-v]
 ```
 
+- `--roundtrip` and `--play` add the crash check described below; both are
+  optional, and the CI step passes them.
 - `--keep <dir>` writes the fixtures and caesar's output there and leaves them;
   the default is a fresh temp directory that is removed afterwards.
 - `-v` prints every fixture's captured output (a failing fixture always does).
@@ -29,11 +33,12 @@ always errors. Two fixtures (`embedded-file-overrun`,
 `unknown-file-record-type`) use a second base that adds a bank record and an
 embedded file. That base has no control of its own, because its 16-byte
 embedded stub is not a valid bank; `-v` shows both fixtures stop at the check
-they name, before the stub is parsed. Every fixture other than the four
+they name, before the stub is parsed. Every fixture other than the five
 controls (`control`, `group-control`, `group-warc-id-collision`,
-`direct-war-control`) must exit exactly 1 (never a crash) and print its marker.
+`direct-war-control`, `direct-adpcm-control`) must exit exactly 1 (never a crash)
+and print its marker.
 
-Three fixtures (`group-*`) use a third base: the archive's one internal file is
+Four fixtures (`group-*`) use a third base: the archive's one internal file is
 a group (a `.bcgrp` built by `build_bcgrp`) holding one wave archive per file
 id, each wave archive holding a single four-sample PCM8 wave. That base
 converts completely, so unlike the bank stub it gets controls of its own.
@@ -45,7 +50,11 @@ wave archive in one id-keyed map, so the second store displaces the first, and
 the group must still read its own bytes afterwards (exit 0, nothing skipped).
 `group-file-overrun` mutates that again, blowing the last wave archive's
 declared length past the end of the group file: bounds are still enforced
-against the group after the collision.
+against the group after the collision. `group-length-past-end` starts from the
+unmutated group instead and declares the group's own length 256 MiB, with the
+group's INFO offset moved out to 128 MiB: `Csar::Export` rejects the length
+(`archive damaged`), and `caesar-roundtrip` must not follow that offset out of
+the archive when it walks the group's file table.
 
 Two fixtures (`direct-war-*`) use a fourth base: the archive's one internal
 file is a wave archive of its own (a `.bcwar` holding one four-sample PCM8
@@ -58,10 +67,41 @@ wave archive's one wave record at the neighbouring file: a read is held to the
 buffer of the object making it, so `Cwar::Export` must reject it
 (`archive damaged`) rather than decode the neighbour's samples as its own.
 
+Two fixtures (`direct-adpcm-*`) reuse that base with the wave archive's one wave
+swapped for a DSP-ADPCM wave (`build_cwav_dsp_adpcm`) and the neighbouring file
+left out, so the wave is the last thing in the wave archive and the wave archive
+the last thing in the `.bcsar`: the wave's final byte is the file's final byte.
+`direct-adpcm-control` declares 16 samples, a full 14-sample frame and a frame
+of two, which take exactly the ten bytes the wave holds (exit 0).
+`direct-adpcm-odd-sample-past-end` declares 17 (one word differs): the last
+frame then holds three samples, and the third is the first of its pair, the
+read that does not advance, so it needs an eleventh byte, one past the end of
+the wave and of the file. `Cwav::Parse` must reject it (`archive damaged`)
+rather than read the byte.
+
+## The crash check
+
+With `--roundtrip` and `--play` every fixture that was written is also given to
+`caesar-roundtrip --verify` and `caesar-play --list` (read-only invocations).
+The check asserts only that each run ends on its own with an ordinary exit
+status: a negative status (a POSIX signal), a status above 255 (a Windows
+NTSTATUS such as `0xC0000005`), and a hang past 30 s fail it. Neither tool's
+output nor which ordinary status it returned is asserted -- `caesar-roundtrip`
+exits `2` on most damaged archives, and that is fine -- so the check is about
+crashes, not diagnostics. `embedded-file-overrun`, `group-file-overrun` and
+`group-length-past-end` carry the case that matters: a child whose own length
+word names bytes the archive does not hold, which `caesar-roundtrip` has to
+report instead of copying or parsing.
+
+On Windows the harness sets the process error mode so that a crashing child
+reports its status instead of raising a dialog. A sanitizer build only fails
+the check if it aborts with a signal (`ASAN_OPTIONS=abort_on_error=1`); its
+default exit status of 1 is an ordinary one.
+
 | Family marker | Printed by | Fixtures |
 |---|---|---|
 | `INSTEAD GOT` | `ParseContext::Assert` (the `Error` block prints the same line; these four hit `Assert`) | `bad-magic`, `bad-bom`, `wrong-declared-length`, `info-length-overrun` |
-| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun`, `group-file-overrun`, `direct-war-wave-past-end` |
+| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `embedded-file-overrun`, `group-file-overrun`, `group-length-past-end`, `direct-war-wave-past-end`, `direct-adpcm-odd-sample-past-end` |
 | `EXPECTED A valid chunk type` / `... file type` | `ParseContext::Error` (enum default arm) | `unknown-info-chunk-id`, `unknown-file-record-type` |
 | `could not open or read file` | `ParseContext::RequireOpen` | `empty-file`, `missing-file` |
 
@@ -70,9 +110,11 @@ length that overruns the file consistently with its block is not caught at all.
 `info-length-overrun` therefore trips a different check, the `Assert` that the
 header's INFO length equals the INFO block's own length word. The
 `archive damaged` length overruns are a STRG string length, an embedded
-file's own length word, and (inside a group) a wave archive's own length word;
+file's own length word, a group's own length word, and (inside a group) a wave
+archive's own length word;
 `direct-war-wave-past-end` is the one position fault, a read that starts past
-its own object's end.
+its own object's end, and `direct-adpcm-odd-sample-past-end` is the same fault
+reached by a decoder's own read rather than by a record.
 
 ## Relation to `tools/diag-goldens`
 

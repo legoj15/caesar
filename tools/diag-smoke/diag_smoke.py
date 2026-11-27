@@ -10,8 +10,14 @@ Nothing here pins prose beyond those markers. For the byte-exact diagnostic
 goldens against private corpus fixtures see tools/diag-goldens; this check runs
 anywhere, including the public three-OS CI.
 
+With --roundtrip and --play it also runs `caesar-roundtrip --verify` and
+`caesar-play --list` on every fixture written and fails any run that crashes (a
+signal, a Windows NTSTATUS exit, or a hang); their output is not asserted.
+
 Usage:
-    python tools/diag-smoke/diag_smoke.py --caesar <caesar binary> [--keep <dir>] [-v]
+    python tools/diag-smoke/diag_smoke.py --caesar <caesar binary>
+        [--roundtrip <caesar-roundtrip binary>] [--play <caesar-play binary>]
+        [--keep <dir>] [-v]
 
 Exit codes: 0 every fixture passed, 1 at least one failed, 2 harness problem
 (binary missing, cannot write the work directory, binary cannot be launched).
@@ -112,6 +118,66 @@ def build_cwav_pcm8(samples=b"\x20\x60\xA0\xE0", sample_rate=16384):
     return bytes(wav)
 
 
+# Where the first wave of a one-wave build_bcwar archive starts inside it: the
+# 0x40-byte header, the 0x20-byte INFO chunk (a 24-byte one-record chunk padded
+# to the block boundary), then the 8-byte FILE head.
+BCWAR_FIRST_WAVE = 0x40 + 0x20 + 8
+
+# The two DSP-ADPCM frames behind the 16-sample wave below, as the codec lays
+# them out: one header byte (predictor in the high nibble, scale in the low one)
+# and seven data bytes (two 4-bit samples each, high nibble first) cover 14
+# samples; the last frame here holds two samples, so one header and one data byte.
+ADPCM_FRAMES = bytes([0x01, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE]) + bytes([0x01, 0x1F])
+
+
+def build_cwav_dsp_adpcm(sample_count, frames=ADPCM_FRAMES, sample_rate=16384, container_lead=BCWAR_FIRST_WAVE):
+    # Cwav::Parse, codec 2 (DSP-ADPCM). The header, the INFO prefix and the channel
+    # table are the PCM8 wave's; what differs is the channel record, which is four
+    # words (the 0x1F00 marker, the sample offset relative to DATA + 8, the ADPCM
+    # type, and the offset of the coefficient block relative to the record itself),
+    # and the 44-byte block that offset names: 16 signed coefficient half-words,
+    # then twice (initial, loop) a predictor/scale byte, a zero byte, and two
+    # history half-words. DATA holds `frames` verbatim, which Parse decodes 14
+    # samples to the frame until `sample_count` (the loopEnd word) is reached.
+    #
+    # The wave is last in whatever holds it, with nothing after its final byte:
+    # `container_lead` is where it starts inside that container, and the INFO block
+    # carries zero padding (the block's own length word and the header's both
+    # count it, as the real files' do) so the wave ends on a 0x20 boundary of the
+    # container. Padding after the samples would be part of the wave, and the byte
+    # a too-large sample count reaches for would no longer be missing.
+    info_off = 0x40
+
+    info = bytearray(b"INFO")
+    info += u32(0)  # block length, patched once the padding is known
+    info += bytes([2, 0]) + u16(0)
+    info += u32(sample_rate) + u32(0) + u32(sample_count) + u32(0)
+    info += u16(1) + u16(0)
+    info += u32(0x7100) + u32(0xC)
+    info += u32(0x1F00) + u32(0) + u32(0) + u32(16)
+    info += b"".join(u16(value) for value in [0x0800] + [0] * 15)
+    info += bytes([0x01, 0x00]) + u16(0) + u16(0)
+    info += bytes([0x01, 0x00]) + u16(0) + u16(0)
+
+    data_len = 8 + len(frames)
+    pad = -(container_lead + info_off + len(info) + data_len) % 0x20
+    info += b"\0" * pad
+    info[4:8] = u32(len(info))
+
+    data_off = info_off + len(info)
+
+    wav = bytearray(b"CWAV")
+    wav += b"\xFF\xFE" + u16(0x40)
+    wav += u32(0x02010000) + u32(data_off + data_len) + u32(2)
+    wav += u32(0x7000) + u32(info_off) + u32(len(info))
+    wav += u32(0x7001) + u32(data_off) + u32(data_len)
+    wav += b"\0" * (info_off - len(wav))
+    wav += info
+    wav += b"DATA" + u32(data_len) + frames
+
+    return bytes(wav)
+
+
 def build_bcwar(wav_blobs):
     # Cwar::Parse: the same 0x2C-byte header shape as the wave (block count 2,
     # the 0x6800 INFO and 0x6801 FILE placements), an INFO chunk whose
@@ -205,7 +271,8 @@ def build_bcgrp(files):
     return bytes(grp), layout
 
 
-def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_war=False):
+def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_war=False,
+                  war_wave=None, war_sibling=True):
     """Return (bytearray, layout) for a minimal archive Csar::Parse accepts.
 
     All seven INFO tables are empty (a lone zero count word) unless asked:
@@ -219,7 +286,11 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     whose embedded file is a .bcwar holding one wave, plus the INFO wave-archive
     record that makes Csar::Export build a Cwar over that file's bytes -- and a
     second, complete wave file laid out after it in the FILE block, so there
-    are bytes past the wave archive's end that still belong to the archive.
+    are bytes past the wave archive's end that still belong to the archive;
+    `war_wave` replaces the archive's PCM8 wave with another wave file, and
+    `war_sibling=False` leaves out the second wave file, so the wave archive is
+    the last thing in the .bcsar (its end is the file's end when it ends on the
+    block boundary, which `layout["war_end"]` lets a fixture assert).
     `layout` carries the absolute offsets the builders below patch.
     """
     layout = {}
@@ -239,8 +310,9 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     war = None
     sibling = None
     if direct_war:
-        war = build_bcwar([build_cwav_pcm8()])
-        sibling = build_cwav_pcm8(samples=b"\x11\x55\x99\xDD")
+        war = build_bcwar([war_wave if war_wave is not None else build_cwav_pcm8()])
+        if war_sibling:
+            sibling = build_cwav_pcm8(samples=b"\x11\x55\x99\xDD")
 
     # STRG block: one 2-byte string ("A\0"). Parse reads, after the magic and
     # block length, two (id, offset) refs (0x2400 string table, 0x2401 lookup
@@ -355,6 +427,8 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
         file_block += war
         pad32(file_block)
 
+        layout["war_end"] = embedded_off + len(war)
+
         # The sibling wave file starts on the next 0x20 boundary, after the wave
         # archive's last byte. Two values the fixture patches: where the wave
         # archive's one INFO wave record keeps its offset word (the record's
@@ -362,11 +436,12 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
         # FILE + 8, and the length; the INFO chunk sits at 0x40, behind a 12-byte
         # head), and the value of that word which names the sibling instead of
         # the archive's own wave.
-        sibling_off = file_off + len(file_block)
-        war_file_off = struct.unpack_from("<I", war, 36)[0]
-        layout["war_record_offset"] = embedded_off + 0x40 + 12 + 4
-        layout["war_sibling_record_offset"] = (sibling_off - embedded_off) - (war_file_off + 8)
-        file_block += sibling
+        if sibling is not None:
+            sibling_off = file_off + len(file_block)
+            war_file_off = struct.unpack_from("<I", war, 36)[0]
+            layout["war_record_offset"] = embedded_off + 0x40 + 12 + 4
+            layout["war_sibling_record_offset"] = (sibling_off - embedded_off) - (war_file_off + 8)
+            file_block += sibling
     elif file_with_embedded:
         embedded_off = file_off + len(file_block)
         layout["embedded"] = embedded_off
@@ -567,6 +642,53 @@ def build_direct_war_wave_past_end():
     return data
 
 
+def build_group_length_past_end():
+    # Csar::Export, the group slice: the group's own length word (read at +12 of
+    # the file) is 256 MiB in a file of under a kilobyte, so the CheckBounds
+    # before the slice fails. The group's INFO chunk offset is also moved to
+    # 128 MiB, inside the declared length and far outside the archive: a reader
+    # that trusts the declared length as the group's extent follows that offset
+    # into memory the archive does not own, which is what caesar-roundtrip does
+    # when it walks the group's file table.
+    data, layout = build_archive(group_wars=(1, 2))
+    put32(data, layout["embedded"] + 12, 0x10000000)
+    put32(data, layout["embedded"] + 24, 0x08000000)
+    return data
+
+
+def build_adpcm_wave_archive(sample_count):
+    # The direct wave archive base with its one wave swapped for a DSP-ADPCM wave
+    # of `sample_count` samples and no neighbouring file: the wave is the last
+    # thing in the wave archive and the wave archive the last thing in the .bcsar,
+    # so the wave's final byte is the file's final byte. The same ten bytes of
+    # frames back every count; only the loopEnd word differs between fixtures.
+    data, layout = build_archive(
+        direct_war=True, war_wave=build_cwav_dsp_adpcm(sample_count), war_sibling=False)
+
+    if layout["war_end"] != len(data):
+        raise HarnessError("the wave archive does not end where the .bcsar does")
+
+    return data
+
+
+def build_direct_adpcm_control():
+    # Not a failure fixture: Cwav::Parse decodes 16 DSP-ADPCM samples, a full
+    # 14-sample frame and a frame of two, which takes exactly the ten bytes the
+    # wave holds (exit 0, one decoded wave). This is the base the fixture below
+    # mutates.
+    return build_adpcm_wave_archive(16)
+
+
+def build_direct_adpcm_odd_sample_past_end():
+    # Cwav::Parse, the DSP-ADPCM decode: the wave declares 17 samples, so its
+    # last frame holds three. The first sample of each pair reads its byte, the
+    # second reads the same byte again and moves on, so the third sample reads a
+    # byte of its own -- the eleventh, one past the wave's last byte, which is
+    # also the .bcsar's last byte. That third sample is the first of its pair, the
+    # read that does not advance. Nothing else changes from the control.
+    return build_adpcm_wave_archive(17)
+
+
 def build_empty_file():
     # The Csar constructor: ParseContext::RequireOpen rejects a zero-length file
     # (the other half is the missing-file case below).
@@ -627,10 +749,16 @@ CASES = [
          build_group_warc_id_collision, 0, r"\S", r"ERROR IN"),
     Case("group-file-overrun", "after the id collision, the last wave archive's length overruns the group",
          build_group_file_overrun, 1, r"archive damaged", None),
+    Case("group-length-past-end", "a group declares a length far past the archive, with its INFO offset out there",
+         build_group_length_past_end, 1, r"archive damaged", None),
     Case("direct-war-control", "a wave archive of the archive's own, with a neighbouring wave file after it",
          build_direct_war_control, 0, r"\S", r"ERROR IN"),
     Case("direct-war-wave-past-end", "the wave archive's wave record points past its end, at the neighbouring file",
          build_direct_war_wave_past_end, 1, r"archive damaged", None),
+    Case("direct-adpcm-control", "a DSP-ADPCM wave of 16 samples that ends the wave archive and the file",
+         build_direct_adpcm_control, 0, r"\S", r"ERROR IN"),
+    Case("direct-adpcm-odd-sample-past-end", "the wave declares 17 samples: the odd one's byte is past the wave, at the file's end",
+         build_direct_adpcm_odd_sample_past_end, 1, r"archive damaged", None),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -644,18 +772,22 @@ def ascii_safe(text):
 
 
 def run_case(case, caesar, work, out_dir):
-    """Run one fixture; return (passed, summary line, combined output)."""
-    path = os.path.join(work, "fixtures", case.name + ".bcsar")
+    """Run one fixture; return (passed, summary line, combined output, fixture path).
+
+    The path is None for a fixture that writes no file (the missing-file case).
+    """
+    fixture = os.path.join(work, "fixtures", case.name + ".bcsar")
     data = case.build()
     if data is not None:
-        with open(path, "wb") as handle:
+        with open(fixture, "wb") as handle:
             handle.write(bytes(data))
+    path = fixture if data is not None else None
 
     # cwd is the work directory so any stray relative output lands there, never
     # in the caller's checkout.
     try:
         proc = subprocess.run(
-            [caesar, "-o", out_dir, path],
+            [caesar, "-o", out_dir, fixture],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -665,7 +797,7 @@ def run_case(case, caesar, work, out_dir):
     except subprocess.TimeoutExpired:
         line = "FAIL %-26s exit=timeout(%ds)  marker=n/a  %s" % (
             case.name, TIMEOUT_SECONDS, case.mechanism)
-        return False, line, ""
+        return False, line, "", path
     except OSError as exc:
         raise HarnessError("cannot launch %s: %s" % (caesar, exc))
 
@@ -693,13 +825,85 @@ def run_case(case, caesar, work, out_dir):
     line = "%s %-26s exit=%s (want %d)  marker=%s  %s" % (
         "PASS" if passed else "FAIL", case.name, exit_label,
         case.expect_exit, marker_label, case.mechanism)
+    return passed, line, combined, path
+
+
+def is_crash(returncode):
+    """True for an exit status that is not an ordinary one.
+
+    POSIX reports a fatal signal as a negative code. Windows reports an access
+    violation as its NTSTATUS value (0xC0000005, which Python gives back as
+    3221225477, or -1073741819 on a signed reading); every ordinary exit status
+    of these programs is a small number, so anything above 255 is a crash too.
+    """
+    return returncode < 0 or returncode > 255
+
+
+def run_crash_check(label, argv_prefix, case, path, work):
+    """Run one read-only tool on one fixture; return (passed, line, output).
+
+    Only that the tool ends on its own with an ordinary exit status is asserted:
+    not its output, and not which ordinary status.
+    """
+    try:
+        proc = subprocess.run(
+            argv_prefix + [path],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            cwd=work,
+            timeout=TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        line = "FAIL %-22s %-26s exit=timeout(%ds)" % (label, case.name, TIMEOUT_SECONDS)
+        return False, line, ""
+    except OSError as exc:
+        raise HarnessError("cannot launch %s: %s" % (argv_prefix[0], exc))
+
+    combined = (proc.stdout.decode("utf-8", errors="replace") + "\n"
+                + proc.stderr.decode("utf-8", errors="replace"))
+
+    if proc.returncode < 0:
+        exit_label = "signal %d (crash)" % -proc.returncode
+    elif proc.returncode > 255:
+        exit_label = "0x%X (crash)" % (proc.returncode & 0xFFFFFFFF)
+    else:
+        exit_label = "%d" % proc.returncode
+
+    passed = not is_crash(proc.returncode)
+    line = "%s %-22s %-26s exit=%s" % ("PASS" if passed else "FAIL", label, case.name, exit_label)
     return passed, line, combined
+
+
+def suppress_crash_dialogs():
+    """Keep a crashing child from raising a modal dialog on Windows.
+
+    A fixture that sends a tool into an access violation would otherwise wait on
+    Windows Error Reporting until the timeout. The mode is inherited by the
+    children, and only the dialogs are suppressed: the exit status is unchanged.
+    """
+    if os.name != "nt":
+        return
+
+    import ctypes
+
+    SEM_FAILCRITICALERRORS = 0x0001
+    SEM_NOGPFAULTERRORBOX = 0x0002
+    SEM_NOOPENFILEERRORBOX = 0x8000
+    ctypes.windll.kernel32.SetErrorMode(
+        SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)
 
 
 def main(argv):
     parser = argparse.ArgumentParser(
         description="Corpus-free smoke check of caesar's malformed-input diagnostics.")
     parser.add_argument("--caesar", required=True, help="path to the caesar binary")
+    parser.add_argument("--roundtrip", metavar="BINARY",
+                        help="also run `BINARY --verify <fixture>` on every fixture written "
+                             "and fail any that crashes (caesar-roundtrip)")
+    parser.add_argument("--play", metavar="BINARY",
+                        help="also run `BINARY --list <fixture>` on every fixture written "
+                             "and fail any that crashes (caesar-play)")
     parser.add_argument("--keep", metavar="DIR",
                         help="write fixtures and output into DIR and keep it (debugging)")
     parser.add_argument("-v", "--verbose", action="store_true",
@@ -710,6 +914,21 @@ def main(argv):
     if not os.path.isfile(caesar):
         print("diag-smoke: caesar binary not found: %s" % ascii_safe(caesar), file=sys.stderr)
         return 2
+
+    # The extra programs, each as (label, argv before the fixture path).
+    tools = []
+    for flag, option, mode in (("--roundtrip", args.roundtrip, "--verify"),
+                               ("--play", args.play, "--list")):
+        if option is None:
+            continue
+        binary = os.path.abspath(option)
+        if not os.path.isfile(binary):
+            print("diag-smoke: %s binary not found: %s" % (flag, ascii_safe(binary)),
+                  file=sys.stderr)
+            return 2
+        tools.append(("%s %s" % (os.path.basename(binary), mode), [binary, mode]))
+
+    suppress_crash_dialogs()
 
     created_temp = None
     try:
@@ -729,9 +948,12 @@ def main(argv):
         return 2
 
     passed_count = 0
+    written = []
+    crash_total = 0
+    crash_passed = 0
     try:
         for case in CASES:
-            passed, line, combined = run_case(case, caesar, work, out_dir)
+            passed, line, combined, path = run_case(case, caesar, work, out_dir)
             print(ascii_safe(line))
             if args.verbose or not passed:
                 # A failing fixture always shows its output: that is the evidence.
@@ -739,6 +961,21 @@ def main(argv):
                     print("    | " + ascii_safe(text))
             if passed:
                 passed_count += 1
+            if path is not None:
+                written.append((case, path))
+
+        # The crash check: every other program reads the same fixtures, and none
+        # may die on one. A tool's own verdict on a damaged archive is not asserted.
+        for label, argv_prefix in tools:
+            for case, path in written:
+                passed, line, combined = run_crash_check(label, argv_prefix, case, path, work)
+                crash_total += 1
+                print(ascii_safe(line))
+                if args.verbose or not passed:
+                    for text in combined.strip().splitlines():
+                        print("    | " + ascii_safe(text))
+                if passed:
+                    crash_passed += 1
     except (HarnessError, OSError) as exc:
         print("diag-smoke: harness problem: %s" % ascii_safe(str(exc)), file=sys.stderr)
         return 2
@@ -747,9 +984,12 @@ def main(argv):
             shutil.rmtree(created_temp, ignore_errors=True)
 
     print("diag-smoke: %d/%d passed" % (passed_count, len(CASES)))
+    if tools:
+        print("diag-smoke: %d/%d tool runs ended on their own" % (crash_passed, crash_total))
     if args.keep:
         print("diag-smoke: fixtures and output kept in %s" % ascii_safe(work))
-    return 0 if passed_count == len(CASES) else 1
+    all_passed = passed_count == len(CASES) and crash_passed == crash_total
+    return 0 if all_passed else 1
 
 
 if __name__ == "__main__":

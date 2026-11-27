@@ -6920,6 +6920,69 @@ three findings are all older than this change: the ADPCM dereference (#53),
 `caesar-roundtrip --verify` copying a blob's self-declared length before any
 check (#55), and libsmfc never freeing its track structures (#54).
 
+### #53 and #55: two unchecked reads, and a crash check for all three programs (2026-11-27)
+
+Both were found while #41 was being fixed and reviewed, and both are reads the
+bounds rules could not see.
+
+**#53, the DSP-ADPCM decoder.** `Cwav::Parse` decodes two samples to the byte.
+The first of each pair read its byte straight through the pointer and only the
+second went through `ReadFixLen`. With an odd number of samples left in the
+last frame the final read was the unchecked one, so a wave one byte short was
+decoded from the byte after its buffer: a neighbour's, or one past the
+archive's allocation when the wave is last in the file. A `CheckBounds` now
+precedes that read.
+
+The fixture came first. `tools/diag-smoke` gained a DSP-ADPCM wave builder and
+two fixtures on the direct wave archive base; they differ in one byte, the
+sample count (16 and 17), and the wave ends on the file's last byte. On the
+unfixed converter `direct-adpcm-odd-sample-past-end` exited 0 and wrote a
+17-sample `.wav`. Under AddressSanitizer on Linux the same run reported a
+one-byte heap read, zero bytes after the archive's allocation, in
+`Cwav::Parse`; `caesar-play --list` hit the same read. 270 random well-formed
+ADPCM waves, 141 of them with an odd last frame, decode identically before
+and after.
+
+**#55, the round-trip tool.** `verifyOne` copied a source span before
+anything was parsed, with the length taken from the embedded file's own
+header. On the smoke fixtures that declare far more bytes than the archive
+holds, the copy ran off the buffer and `caesar-roundtrip --verify` died with
+an access violation. A helper that compares the bytes remaining, never a
+pointer past the end, now guards that copy and four more places found the
+same way: the same copy in `--selftest`, a group built over its own
+overrunning length in `--verify` and in `--scan-gaps`, and a sequence in
+`--scan-varlen`. A damaged unit prints a `DAMAGED` line and counts as skipped.
+
+**A crash check.** `diag_smoke.py` takes `--roundtrip` and `--play`. After its
+normal run it feeds every fixture to `caesar-roundtrip --verify` and
+`caesar-play --list` and fails any run that crashes or hangs; ordinary exit
+codes are not judged. Against the unfixed programs three round-trip runs
+failed (`embedded-file-overrun`, `group-file-overrun`, and a new
+`group-length-past-end`), all with 0xC0000005. The CI smoke step passes the
+two extra programs on all three platforms.
+
+**Evidence.** Smoke check on MSVC: 23 of 23 fixtures and 44 of 44 tool runs.
+On Linux with AddressSanitizer: the old sources fail exactly five runs (the
+ADPCM fixture in the converter and in the player, and the three round-trip
+ones), the new sources none. Corpus A/B with and
+without `-w`: all 274,598 output files and both console streams identical.
+The round-trip net still re-serialises 33,790 parts byte-identically, and the
+other regression nets pass.
+
+**Left open.** `Csar::Serialize` writes each string at a placement taken from
+the file, with nothing tying it to the output buffer (#56). `direct-war-control`
+does not round-trip, because the neighbouring wave file in it is named by no
+record; the crash check does not judge exit codes, so this is noted, not
+fixed.
+
+**Review.** shop26: approve, no findings. It built the parent and this change
+with and without AddressSanitizer and confirmed both crashes where claimed,
+the silent exit 0 of the old converter on the ADPCM fixture, and identical
+output on well-formed input. glm-flash stopped with a lane error ten minutes
+in and filed nothing. What a Linux container cannot check, the crash
+check's reading of Windows exit codes and the placement of the three
+programs in a Visual Studio build, was run here on Windows.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7065,3 +7128,7 @@ check (#55), and libsmfc never freeing its track structures (#54).
 - `review_single` (shop26) on those last edits: timed out after building the converter and passing all 18 fixtures, with nothing filed. The orchestrator checked the one edit a run could decide, the two-wave builder, by converting a group whose wave archives hold two waves each (exit 0, all four decoded); the other two edits remove deletes both first-round reviewers had shown can never run.
 - `impl` (Sonnet) on #41: complete in one pass. Not started at `implement_single`: the Z.ai quota gate refused the launch (5-hour window at 90%). It wrote the fixture first and showed it failing on the unfixed converter (exit 0, a `.wav` made of the neighbouring file's samples), then built a baseline from `git archive` and compared old against new over all fixtures in both modes, plus throwaway mutants for every other scope. It corrected two claims in the brief (the round-trip tool does not call `CheckBounds`; `Cbnk::Export` makes no context reads).
 - `review_fast` on #41 (glm-flash; shop26 had no free slot, so degraded): approve, no defect in the change, three older ones filed as #53, #54, #55.
+- `implement_single` (glm-5.3) on #53 and #55: the run died with a lane error after ten minutes, while still building the unfixed programs, and left no patch. Not a failed attempt by the model; escalated as the ladder says.
+- `impl` (Sonnet) on #53 and #55: complete in one pass, fixtures and crash check written and shown failing first. It built old and new with AddressSanitizer on the Linux VM (five failing runs before, none after), compared 270 random well-formed ADPCM waves, and found and fixed three more unchecked spans of the same kind in the round-trip tool beyond the one in the brief, plus a destination-offset write in `Csar::Serialize` it rightly left alone (#56).
+- orchestrator: the one remaining unchecked span it listed, in `--scan-varlen` (4 lines).
+- `review_fast` on #53 and #55 (shop26: approve, no findings; glm-flash: lane error, nothing filed; degraded).
