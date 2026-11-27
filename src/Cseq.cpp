@@ -1147,7 +1147,9 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 
 		tieHeld = false;
 
-		if (end > tieStart)
+		// As at the plain-note site: only a segment the writer accepts sounds
+		// in the .mid.
+		if ((end > tieStart) && (tieVel > 0) && (tieVel <= 127))
 		{
 			trackRuns[currentRun].noteEnd = max(trackRuns[currentRun].noteEnd, end);
 		}
