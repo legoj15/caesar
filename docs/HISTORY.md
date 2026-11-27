@@ -6554,3 +6554,4 @@ no plugin reboots), but no run has isolated it.
 - `review_fast` with `implemented_by: glm`: deepseek-flash only (shop26 had no free slot, so the group ended degraded). Twelve findings, three medium, all acted on.
 - `reviewer` twice more (the whole change, then the three edits made after it): pass with nits both times; the nits that were defects are fixed. Round three ended the loop.
 - orchestrator: the first exit fix (events as stop conditions) and the three rounds of review fixes. Not started at `implement_single`: defect fixes on code already in hand, each under 30 lines.
+- orchestrator: `tools/play-compare/tap_compare.py` (about 300 lines). Not delegated, against the ladder: it grew a column at a time while the captures were being read, each addition answering what the last run showed. A brief would have had to be rewritten after every run.

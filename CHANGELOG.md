@@ -26,6 +26,12 @@ House rules:
 
 ### Added
 
+- `tools/play-compare/tap_compare.py`: compares a `caesar-play --trace` with a
+  DSP-tap capture of the console playing the same sequence, note by note
+  (onset, time at full level, release tail and its slope, pitch, lane gains,
+  attack curves against the player's own envelope constants). No effect on
+  converter or player output.
+
 - **`tools/play-compare` — compare two `caesar-play` builds on whole
   archives.** `trace_compare.py` pairs the two builds' `--trace` rows and says
   whether any note moved or changed, and how far note ends moved (equal, within
