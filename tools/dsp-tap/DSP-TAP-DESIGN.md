@@ -11,10 +11,10 @@ This document is the research deliverable: the license verdict, the plugin's
 concrete mechanism, the on-disk dump contract, the build story, and exactly what
 could not be verified without a devkitARM toolchain or a live console.
 
-> **Status: SCAFFOLD + design.** The sources under `src/` are complete and
-> self-consistent but were **not compiled or run** — no devkitARM toolchain and
-> no console were available in the authoring session. Every place that needs a
-> device or the real toolchain to confirm is marked `VERIFY` in the code.
+> **Status: built and running.** The sources under `src/` build with devkitARM
+> and have captured on a New 3DS since 2026-11-26 (section 6, "Verification
+> status", has what the first runs changed). What no console run has confirmed
+> yet is still marked `VERIFY` in the code.
 
 ---
 
@@ -201,7 +201,8 @@ copy path and the write path are split across two threads (`src/ring.c`):
   latency spikes (about 4 s of records at the no-final-mix size).
 - **Sampler makes NO FS or other blocking IPC call while capturing** — a blocked
   sampler loses frames. Its only stop inputs are plain memory reads:
-  `config[0]` and the ring's volatile `disarm` flag. Consequently the arm-file
+  `config[0]`, the ring's volatile `disarm` flag, and the loader's exit event.
+  Consequently the arm-file
   watch (see (e)) lives on the writer thread, which polls the path every ≥250 ms
   between writes and publishes the flag.
 - **Writer thread**: drains ring chunks to the open file via libctru FS on an
@@ -298,8 +299,10 @@ silently if the probe failed — unusable for a first on-console run, where
   counters, then poll every 5 ms until the newer counter moves, for up to
   `DSPTAP_PROBE_TIMEOUT_MS` (default 180 s, `make PROBE_TIMEOUT_MS=...`). The
   plugin starts at process entry, **before** the game has loaded the DSP
-  firmware, so a fixed 30 ms window could only ever fail. On timeout the plugin
-  logs and leaves; it never touches the game.
+  firmware, so a fixed 30 ms window could only ever fail. On a timeout it logs
+  `probe timeout` and stays parked until a stop condition; when the loader's
+  exit event arrives mid-wait it logs `probe abort` and leaves at once. Either
+  way it never touches the game.
 - **Three states** (`src/main.c`): *idle* (poll `/luma/staging/dsptap.arm`
   every 250 ms), *capture* (see (c)), *wait-release* (after a capture, wait for
   the arm file to be gone so a cap-ended capture does not restart at once).
@@ -310,17 +313,30 @@ silently if the probe failed — unusable for a first on-console run, where
   exactly one capture runs immediately (cap `AUTOSTART_SECONDS`, default 20 s,
   no arm file involved — the zero-interaction first-run path). Armed captures
   are additionally capped at `MAX_SECONDS` (default 90 s; records =
-  ⌈seconds × 32728/160⌉) and everything stops on `config[0] != 0`.
+  ⌈seconds × 32728/160⌉) and everything stops on `config[0] != 0` or on the
+  title exiting (the loader's `PLG_ABOUT_TO_EXIT`; a capture hit by it is
+  abandoned — see the log bullet below).
 - **Breadcrumb log** (`src/diag.c`): a plain-text line per event — sixteen hex
   digits of `svcGetSystemTick()`, a space, the message — at
   `/luma/plugins/<TitleID>/dsptap.log`, recreated each plugin start, flushed
-  per line. Keywords (grepped by the PC side): `start fmt=… rec_bytes=…`,
-  `probe wait|ok|timeout c0=… c1=… waited_ms=…`, `idle`, `capture start
-  reason=arm|autostart`, `capture stop reason=disarm|cap|config|openfail
+  per line. Keywords (grepped by the PC side): `start fmt=… final=… rec_bytes=…`,
+  `loader connect`, `loader arbiter=1|0 rc=…`,
+  `probe wait c0=… c1=…`, `probe ok|timeout|abort c0=… c1=… waited_ms=…`,
+  `idle`, `capture start
+  reason=arm|autostart`, `capture stop reason=disarm|cap|config|title|openfail
   records=… missed=… rebases=… torn=… drop_bytes=… ring_peak=… io_error=…`,
-  `threads sampler_prio=… main_prio=…`, `exit`. No
+  `threads sampler_prio=… main_prio=…`, `exit` / `exit reason=title`. No
   heap/stdio (no crt0 ran): digits are hand-rolled into a static-sized buffer.
-  A failed log open makes logging a no-op, never a failed run. `missed` is the
+  A failed log open makes logging a no-op, never a failed run. `reason=title`
+  is a capture abandoned because the title is exiting: the writer is stopped
+  without draining, flushing or closing (the game is parked in its exit call
+  until the plugin answers the loader), so what was still queued is lost and
+  counted in `drop_bytes`, and `records` is what had been handed to the file.
+  A capture already stopped for another reason is abandoned the same way if
+  the exit arrives while its writer is still draining or before its final
+  flush starts; a flush already under way runs to its end. An abandoned dump
+  can end part-way through a record, which `dsptap_inspect.py` reports as
+  trailing bytes. `missed` is the
   sum over consecutive recorded frames of (16-bit counter delta − 1); `torn`
   counts `DSPTAP_REC_TORN` records; `ring_peak` is the largest ring fill the
   producer saw at push time.
@@ -329,7 +345,23 @@ silently if the probe failed — unusable for a first on-console run, where
   `header_bytes`/`record_bytes`/`section_flags`, reports counter gaps, torn and
   dropped records, the tick-derived frame period, per-source enable counts and
   the first/last gain matrix of every source that ever played, and cross-checks
-  the log's `capture stop records=` figure. `--selftest` builds a synthetic
+  the log's `capture stop records=` figure (an abandoned capture, `reason=title`,
+  may hold fewer records than logged; only more is an anomaly).
+- **Title exit** (`src/main.c`, the comment above `loader_wants_out`): the
+  loader parks the game inside its own exit call, posts `PLG_ABOUT_TO_EXIT` in
+  the header's `plgldrEvent` word and waits for an answer on its address
+  arbiter before letting the exit proceed; up to 2.5 s later it unmaps the
+  plugin. The plugin therefore treats the event as a stop condition everywhere,
+  takes the arbiter once at start from the loader's `plg:ldr` named port
+  (command 9), and on exit writes its log line, answers (`PLG_OK` in
+  `plgldrReply`, then an arbiter signal) and exits its thread with no other
+  service call. The 500 ms `waitForReplyTimeout` it writes into the header is
+  the fallback when it cannot answer, which includes a plugin stopped earlier
+  by `config[0]`: its thread is gone, so the title's exit waits the 500 ms.
+  `EventsSelfManaged` must stay false in the plgInfo or the loader posts
+  nothing. Verified on the console for a
+  normal close and a close during a capture; a console reboot with the title
+  open is not verified. `--selftest` builds a synthetic
   dump in memory and asserts the structural figures (record size and count,
   continuity, gaps, torn and dropped counts, one source's enable count and gains).
 
@@ -452,7 +484,9 @@ runs, full narrative in HISTORY. What they settled:
   566,988 bytes, through the whole plaza load.
 - **No libctru light primitives.** `LightEvent` and `LightLock` rest on an
   address arbiter that crt0 creates. A no-crt0 plugin has none, so a wait cannot
-  be trusted to block. The writer polls on `svcSleepThread`; nothing signals.
+  be trusted to block. The writer polls on `svcSleepThread`; no plugin thread
+  waits on an arbiter. (The one arbiter call the plugin makes is a signal on
+  the loader's own arbiter when the title exits.)
 - **The tap does not disturb the audio (issue #27).** Two analog recordings of
   the same battery pass, one with the tap capturing and one with it idle: every
   probe within 0.003 dB, except the two quietest (0.03 and 0.11 dB), which sit

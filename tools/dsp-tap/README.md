@@ -77,7 +77,10 @@ The plugin does **not** capture at boot. At process entry it brings up its own
 to load the DSP firmware (the frame counters to move) for up to
 `PROBE_TIMEOUT_MS` (default 180 s; the plugin starts before the game has
 touched the DSP, so this wait is expected). After a successful probe it idles
-until a capture is requested:
+until a capture is requested. On a timeout it logs `probe timeout` and stays
+parked until a stop condition (`config[0]` or the title exiting) instead of
+leaving; if the title starts exiting during the wait it logs `probe abort` and
+leaves at once.
 
 - **Armed capture** — create the empty arm file `/luma/staging/dsptap.arm` to
   start, delete it to stop. `/luma/staging/` is the one folder the n3ds-mcp
@@ -85,9 +88,12 @@ until a capture is requested:
   start/stop signal needs. While capturing, the *writer* thread (never the
   sampler) checks the arm file every ≥250 ms; the sampler makes no FS call at
   all while sampling. A capture also ends on its record cap
-  (`MAX_SECONDS`, default 90 s) or on `config[0] != 0` (`stop reason=config`);
-  after a cap- or openfail-ended capture the plugin waits for the arm file to
-  be gone before idling again, so it does not restart at once.
+  (`MAX_SECONDS`, default 90 s), on `config[0] != 0` (`stop reason=config`), or
+  when the title exits (`stop reason=title`: the capture is abandoned — what
+  was still queued is lost and counted in `drop_bytes`; this also happens to a
+  capture that had already been stopped and was still writing out); after a cap- or
+  openfail-ended capture the plugin waits for the arm file to be gone before
+  idling again, so it does not restart at once.
 - **Autostart capture** — if `/luma/plugins/0004001000021800/dsptap.autostart`
   exists, exactly one capture runs right after the probe (cap
   `AUTOSTART_SECONDS`, default 20 s, no arm file needed). This is the
@@ -95,11 +101,15 @@ until a capture is requested:
 
 Each capture recreates `/luma/plugins/0004001000021800/dsptap.bin`. Every run
 recreates `/luma/plugins/0004001000021800/dsptap.log` — one flushed line per
-event (`start`, `probe wait/ok/timeout`, `idle`, `capture start/stop`, `exit`),
-so a silent exit, a hang and a crash are told apart by the last line. The
+event (`start`, `loader connect` then `loader arbiter=1` or
+`loader arbiter=0 rc=…`, `probe wait/ok/timeout/abort`, `idle`, `capture
+start/stop`, `exit` or `exit reason=title`), so a silent exit, a hang and a
+crash are told apart by the last line. The
 `capture stop` line carries
 `records/missed/rebases/torn/drop_bytes/ring_peak/io_error`: `records` is what
-is in the file, `missed` the frames the sampler did not see, and `rebases` the
+is in the file (for `reason=title`, what had been handed to the file when the
+capture was abandoned; the dump may hold that many or fewer), `missed` the
+frames the sampler did not see, and `rebases` the
 times the game restarted its frame counter (it does when it re-initialises
 sound for a scene; that is not a loss).
 
@@ -139,6 +149,16 @@ same sequence.
    with a larger `MAX_SECONDS`.
 5. Read the log's `capture stop` line, then fetch `dsptap.bin` (about 1 MB per
    second of capture; about 270 KB/s over the file service with NTR streaming).
+6. Close Mii Plaza from the HOME menu when done, and turn the Plugin Loader off
+   again. **Do not reboot or power off from the Luma overlay while the title is
+   open with the plugin loaded: the console hangs and has to be power-cycled.**
+   That is not the plugin (it logs `exit reason=title` and leaves; with the
+   loader off the same reboot takes 16 s); it is the loader's unload step on
+   this Luma build. Closing the title first is always safe.
+
+Before arming, read the highlighted track title on the screen. The music
+player's list has shifted by a row before, and a capture of the wrong track
+still looks like a capture.
 
 ## Route-a dependency
 

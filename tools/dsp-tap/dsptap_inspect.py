@@ -556,6 +556,7 @@ def attach_log(rep, log_path):
                       "match": None}
         return
     reported = None
+    reason = None
     for line in lines:
         toks = line.split()
         if len(toks) >= 3 and toks[1] == "capture" and toks[2] == "stop":
@@ -565,12 +566,21 @@ def attach_log(rep, log_path):
                         reported = int(tok[8:])
                     except ValueError:
                         pass
+                elif tok.startswith("reason="):
+                    reason = tok[7:]
     count = rep["records"]["count"]
+    # A capture abandoned on a title exit (reason=title) logs what had been
+    # handed to the file; the unflushed end of that may not have reached the
+    # card, so fewer records in the dump is expected. More never is.
+    abandoned = reason == "title"
+    match = None
+    if reported is not None:
+        match = (count <= reported) if abandoned else (reported == count)
     rep["log"] = {"lines": lines, "records_reported": reported,
-                  "records_in_dump": count,
-                  "match": (reported == count) if reported is not None else None}
-    if reported is not None and reported != count:
-        rep["anomalies"].append("log records=%d != dump records=%d" % (reported, count))
+                  "records_in_dump": count, "stop_reason": reason, "match": match}
+    if match is False:
+        rep["anomalies"].append("log records=%d %s dump records=%d" % (
+            reported, "<" if abandoned else "!=", count))
         rep["status"] = "anomalies"
 
 

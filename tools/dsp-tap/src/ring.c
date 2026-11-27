@@ -47,6 +47,12 @@ static uint8_t              g_writer_stack[RING_STACK_BYTES] __attribute__((alig
 /* Sleep when there is nothing to do yet — keeps the tick-driven rules
  * above responsive without spinning. */
 #define WRITER_WAKE_NS      (2ll * 1000ll * 1000ll)
+/* ring_abandon's join bound: how long the writer may take to notice `stop`
+ * before it is presumed stuck inside a file-system call (see ring.h). */
+#define RING_ABANDON_JOIN_NS (300ll * 1000ll * 1000ll)
+/* ring_close's join slice: how soon a close that is draining notices that the
+ * title has started to exit. */
+#define RING_CLOSE_SLICE_NS  (25ll * 1000ll * 1000ll)
 
 static inline uint64_t ms_to_ticks(uint64_t ms) {
     return ms * TICKS_PER_SEC / 1000u;
@@ -66,6 +72,8 @@ struct DspTapRing {
     volatile uint64_t drops;      /* bytes the producer could not enqueue */
     volatile uint32_t peak_used;  /* largest fill (bytes) seen at push time */
     volatile int      stop;       /* writer exits after draining when set */
+    volatile int      abandon;    /* title exit: skip the drain, the tail is
+                                   * lost and counted in drops (ring_abandon) */
     volatile int      disarm;     /* writer saw the arm file disappear */
 
     Handle     writer;            /* raw kernel thread (not libctru Thread) */
@@ -146,6 +154,9 @@ static void writer_main(DspTapRing* r) {
             ring_file_write(r, r->buf + idx, chunk, 0);
             dsptap_dmb();
             r->tail = t + (uint32_t)chunk; /* on I/O error keep draining (see below) */
+            /* A stop that arrived during the write: start no flush and no
+             * arm-file poll, go straight to the stop handling below. */
+            if (r->stop) break;
             now = svcGetSystemTick(); /* the write blocked: time the windows from its end */
             last_write = now;
             if (now - last_flush >= WRITER_FLUSH_SEC * TICKS_PER_SEC) {
@@ -172,11 +183,24 @@ static void writer_main(DspTapRing* r) {
         }
     }
 
-    /* Stop requested: drain everything left (the final FSFILE_Flush happens in
+    /* Stop requested. On a title exit (abandon) the drain is skipped, or cut
+     * short at the next chunk if it had begun — it is card-speed work and the
+     * game sits parked in its exit call — and the bytes still in the ring are
+     * counted as dropped so the run summary stays honest; nobody flushes or
+     * closes the file after an abandon (see ring.h). On every other stop,
+     * drain everything left (the final FSFILE_Flush happens in
      * ring_close, just before FSFILE_Close). On I/O error, keep draining the
      * ring so the producer never wedges, but stop writing; the run summary
      * reports io_error. */
     for (;;) {
+        /* Tested before every chunk: an abandon can arrive while a normal
+         * stop is already draining (ring_close gives up when the title starts
+         * to exit). */
+        dsptap_dmb();      /* pairs with the barriers around the flag stores */
+        if (r->abandon) {
+            r->drops += (uint64_t)ring_readable(r);
+            break;
+        }
         size_t avail = ring_readable(r);
         if (avail == 0) break;
         uint32_t t = r->tail;
@@ -204,9 +228,10 @@ DspTapRing* ring_open(FS_Archive archive,
                       size_t capacity_bytes, int32_t writer_priority) {
     DspTapRing* r = &g_ring;
     /* Fresh control state every capture: indices, drops, peak, flags.
-     * Safe because ring_close joined the previous writer before returning, so
-     * nothing references the old state (and the writer's static stack is dead
-     * and reusable). */
+     * Safe because a ring_close that returned 0 joined the previous writer,
+     * so nothing references the old state (and the writer's static stack is
+     * dead and reusable). After a ring_close that returned 1, or a
+     * ring_abandon, the ring is never reopened. */
     memset(r, 0, sizeof(*r));
 
     if (capacity_bytes > DSPTAP_RING_CAPACITY_BYTES) capacity_bytes = DSPTAP_RING_CAPACITY_BYTES;
@@ -284,13 +309,53 @@ uint64_t ring_drops(const DspTapRing* r)      { return r->drops; }
 uint32_t ring_peak_used(const DspTapRing* r)  { return r->peak_used; }
 int      ring_disarm_seen(const DspTapRing* r){ return r->disarm; }
 int      ring_io_error(const DspTapRing* r)   { return r->io_error; }
+uint64_t ring_file_bytes(const DspTapRing* r) { return r->file_off; }
 
-void ring_close(DspTapRing* r) {
-    if (!r) return;
+/* The abandon half shared by ring_abandon and a ring_close that gave up: tell
+ * the writer to drop what it holds and wait a bounded time for it to leave.
+ * The writer starts no further file-system call once it sees the stop; one
+ * already under way cannot be recalled. */
+static void abandon_and_join(DspTapRing* r) {
+    r->abandon = 1;
+    dsptap_dmb();          /* the writer must not see stop without abandon */
     r->stop = 1;
-    svcWaitSynchronization(r->writer, U64_MAX);
+    dsptap_dmb();
+    /* Compare with 0, not R_SUCCEEDED: the kernel's timeout result is a
+     * non-negative code, so a timed-out join would pass for a finished one. */
+    if (svcWaitSynchronization(r->writer, RING_ABANDON_JOIN_NS) == 0) {
+        svcCloseHandle(r->writer);
+        r->writer = 0;
+    }
+    /* On a join timeout the writer is inside a file-system call and nothing
+     * more can be done here: its handle and the file are left to the kernel,
+     * which closes them with the process. That writer is still a plugin
+     * thread; see ring.h for what that means. */
+}
+
+int ring_close(DspTapRing* r, int (*give_up)(void)) {
+    if (!r) return 0;
+    r->stop = 1;
+    /* Join in short slices so a title exit that arrives while the writer
+     * drains is acted on within one slice instead of after the whole drain. */
+    for (;;) {
+        Result rc = svcWaitSynchronization(r->writer, RING_CLOSE_SLICE_NS);
+        if (rc == 0) break;            /* the writer has exited */
+        /* A non-negative result is the kernel's timeout code: still draining.
+         * A negative one is a wait that failed outright, which leaves no way
+         * to know the writer is gone: treat the ring as abandoned rather than
+         * report a join that did not happen. */
+        if (R_FAILED(rc) || (give_up && give_up())) {
+            abandon_and_join(r);
+            return 1;
+        }
+    }
     svcCloseHandle(r->writer);
     r->writer = 0;
+    /* The flush is card-speed work too: skip it, and the close, if the title
+     * started to exit as the drain finished. Nothing was dropped on this path
+     * (the writer drained everything); the file is simply left to the kernel
+     * like an abandoned one. */
+    if (give_up && give_up()) return 1;
     /* One flush before close so everything the writer drained is on the card
      * even if the process dies right after. */
     if (R_FAILED(FSFILE_Flush(r->file))) r->io_error = 1;
@@ -298,4 +363,12 @@ void ring_close(DspTapRing* r) {
     r->file = 0;
     /* The archive is deliberately NOT closed: main.c owns it for the whole
      * run, so the next ring_open reuses it without stacking sessions. */
+    return 0;
+}
+
+/* The title is exiting: stop NOW, with none of ring_close's card-speed work
+ * (the whole contract is in ring.h). */
+void ring_abandon(DspTapRing* r) {
+    if (!r) return;
+    abandon_and_join(r);
 }

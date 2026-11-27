@@ -33,7 +33,15 @@ Description: >-
 
 Compatibility: console
 MemorySize: 5mib
-EventsSelfManaged: true
+# EventsSelfManaged MUST stay false. With it true the loader posts no events
+# to the plugin and waits for no reply (plgloader.c: PLG__NotifyEvent and
+# PLG__WaitForReply both return early), yet it still unmaps the plugin 2.5 s
+# after the title starts to exit. The sampler thread then wakes into unmapped
+# code: the two prefetch aborts of 2026-11-26. With it false the loader posts
+# PLG_ABOUT_TO_EXIT, which main.c treats as a stop condition and answers (it
+# writes PLG_OK to *plgldrReply and signals the loader's arbiter) before its
+# thread exits.
+EventsSelfManaged: false
 SwapNotNeeded: true
 
 # StreetPass Mii Plaza (US/EU/JP share the low word 0x00021800; VERIFY per-region).

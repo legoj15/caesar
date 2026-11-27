@@ -6323,6 +6323,121 @@ displaced object's destructor pops the top of the parser's shared file stack,
 which belongs to someone else at that moment. That stack popping by position is
 the common cause of #41, #45 and #46; filed as #49.
 
+### The DSP tap answers the loader when the title exits (2026-11-26, #48)
+
+Rebooting the console from the Luma overlay with Mii Plaza open and the tap
+loaded ended in an exception screen twice (process MEET, prefetch abort at
+`0x07001E30` and `0x07001F38`, both the instruction after a sleep call in the
+plugin). Getting from there to a plugin that leaves cleanly took four builds and
+one freeze, and the cause was in a different place each time.
+
+**1. The plugin was never told.** `dsp-tap.plgInfo` had
+`EventsSelfManaged: true`. With that flag the loader posts no event and waits
+for no reply (`PLG__NotifyEvent` and `PLG__WaitForReply` both return at once),
+but its unload task still unmaps the plugin up to 2.5 s after the title starts
+to exit. A plugin thread that was asleep wakes into unmapped code. The first two
+fix builds polled for an event that could never arrive. With the flag false and
+every loop treating `PLG_ABOUT_TO_EXIT` as a stop condition, a normal close from
+HOME logged `exit reason=title` for the first time.
+
+**2. Not answering froze the console.** The third test (reboot, title open)
+did not crash: the log ends with `exit reason=title`, no dump was written, and
+the console sat on a frozen plaza frame until it was powered off. The source of
+the Luma3DS fork the console runs (commit 35e5371; it differs from upstream,
+which has a terminate hook this fork lacks) gives the sequence:
+
+- the game's own `svcExitProcess` is hooked (`k11_extension/source/svc/ExitProcess.c`);
+  the calling thread publishes notification 0x1001 and waits, with no timeout,
+  for Rosalina to publish 0x1002 (`globals.c`, `PLG_SignalEvent`);
+- Rosalina's handler (`plgloader.c`, `PluginLoader__HandleKernelEvent`) stores
+  the event, then waits on its address arbiter for the plugin's reply for
+  `waitForReplyTimeout`, read from the plugin's mapped header (10 s by default;
+  the plugin had shortened it to 2 s), starts the unload task, and only then
+  publishes 0x1002;
+- on a reboot the process manager (`sysmodules/pm/source/termination.c`) gives
+  every process its timeout ("3s, what NS is using"), force-terminates what is
+  left, and then waits for those with no timeout. The same file carries a
+  comment about a kernel deadlock between `svcExitProcess` and
+  `svcTerminateProcess`.
+
+A plugin that does not answer keeps the game inside its exit call for the whole
+reply timeout, which on a reboot is most of the process manager's 3 s. This
+reading matches the log, the missing dump and the frozen frame; it is not
+confirmed by a run.
+
+**3. Asking for the arbiter the wrong way hung the plugin at start.** The very
+first fix build requested `plg:ldr` from the service manager. In this fork
+`plg:ldr` is a kernel named port (`svcCreatePort`, one session), so the service
+manager never learns the name and the request waited forever.
+
+**What shipped.** At start the plugin connects to the named port, asks for the
+loader's arbiter (command 9) and closes the port again (`loader connect`, then
+`loader arbiter=1` or `loader arbiter=0 rc=…` in the log). On a title exit it
+writes its log line, writes `PLG_OK` to the reply word, signals the arbiter and
+exits its thread, with no other service call on that path. A capture in
+progress is abandoned rather than drained: the writer drops what is queued,
+counts it in `drop_bytes`, and the file is neither flushed nor closed
+(`capture stop reason=title`). A capture that had already been stopped and was
+still writing out is abandoned the same way. The reply timeout is 500 ms and is
+only the fallback for a plugin that could not get the arbiter.
+
+The first-tier implementer (GLM-5.3, no build in its container) wrote the reply
+and the abandon from a brief; one line was wrong (it tested a join with
+`R_SUCCEEDED`, which is true for the kernel's timeout result). Three review
+rounds followed, and their findings are in the code: an ordinary stop that is
+already draining did not notice a title exit (the close now joins in 25 ms
+slices, asks again before its final flush, and gives up); `records` on an
+abandoned capture counted what was queued, not what reached the file; a stop
+that arrives during a write no longer runs a flush and an arm-file poll first;
+a wait on the writer that fails outright is never reported as a join. One risk
+is real and stays, and is now written down in `ring.h`: a writer stuck inside
+one file-system call for longer than the 300 ms the abandon waits is left
+behind, the loader is answered anyway, and if the unmap comes before that call
+returns the writer faults.
+
+**Console results** (New 3DS, final build b6006297, all without rebooting):
+
+| test | log |
+|---|---|
+| start | `loader connect`, `loader arbiter=1` 11 ms later |
+| stop by disarm | `capture stop reason=disarm records=1283 ... drop_bytes=0` |
+| close during a capture | `capture stop reason=title records=5219 ... drop_bytes=40864`, `exit reason=title` 17 ms later |
+| normal close, idle (first answering build) | `exit reason=title`; HOME back within 2.5 s of the confirm |
+
+After the close during a capture the dump on the card was 26,658,780 bytes,
+exactly the header plus 5,219 records: the kernel's close of the dying
+process's handle committed everything that had been handed to the file. The
+same held on the two earlier builds (7,975 and 22,160 records).
+
+**The reboot itself still hangs, and it is not the plugin.** Two more runs,
+with the console's owner present to power-cycle:
+
+| plugin loader | title open | result |
+|---|---|---|
+| on, final build | Mii Plaza, music player | log ends `exit reason=title`; no crash dump; console frozen, never rebooted |
+| off | Mii Plaza, music player | file service down after 1.5 s, back after 16.2 s: a clean reboot |
+
+So with the plugin answering the loader within tens of milliseconds the reboot
+still does not complete, and without a plugin it does. The 2 s stall of the
+earlier build was not the cause, or not the only one. What is left is the
+loader's own unload step, which runs only when a plugin was loaded.
+
+The rule for this console and this Luma build: **close the title before
+rebooting or powering off from the Luma overlay while the plugin loader is
+on.** `tools/dsp-tap/README.md` says so.
+
+The suspect, in the fork's Rosalina and not in this repo: `TaskRunner_Terminate`
+sets its terminate flag and then queues a no-op, which first waits for the
+runner to report ready. A runner that is mid-task when the flag is set leaves
+its loop without reporting ready, so the caller waits forever. The
+plugin-unload task polls the game process every 50 ms, and on a reboot the
+process manager tells Rosalina to terminate the moment the game is gone, so
+Rosalina's main thread arrives while that task is still inside its last poll.
+Rosalina then never exits, and the process manager waits for it without a
+timeout once its forced terminate has not taken. That fits all three outcomes
+(a plugin that never left crashed at the unmap first; one that leaves hangs;
+no plugin reboots), but no run has isolated it.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -6433,3 +6548,9 @@ the common cause of #41, #45 and #46; filed as #49.
   goldens; it has not had a gate run or a second-family review of its own.
 - orchestrator: #40 off-boundary OpenTrack (17 lines in `src/Cseq.cpp`). Not started at `implement_single`: under the 30-line threshold. Gate full pass.
 - orchestrator: #46 wave-archive leak, attempted and reverted (the fix needs #49 first). No delegation.
+- `researcher`: the loader's exit protocol from upstream Luma3DS. Useful on the kernel hook and the reply wait, but its quotes came through a summarising fetcher, and upstream differs from the fork the console runs (upstream has a terminate hook). The fork's source was on this machine the whole time; the orchestrator should have sent a `scout` there first.
+- `reviewer` + `review_fast` (shop26, glm-flash) on the first exit fix (orchestrator-written): all three found the unbounded capture drain; the `reviewer` also found the local Luma source and used it.
+- `implement_single` (glm-5.3, `no_build`): loader reply, `ring_abandon`, stop reasons, docs, from a brief. Accepted on the first attempt with one orchestrator fix (a join tested with `R_SUCCEEDED`). Cross-built warning-free.
+- `review_fast` with `implemented_by: glm`: deepseek-flash only (shop26 had no free slot, so the group ended degraded). Twelve findings, three medium, all acted on.
+- `reviewer` twice more (the whole change, then the three edits made after it): pass with nits both times; the nits that were defects are fixed. Round three ended the loop.
+- orchestrator: the first exit fix (events as stop conditions) and the three rounds of review fixes. Not started at `implement_single`: defect fixes on code already in hand, each under 30 lines.

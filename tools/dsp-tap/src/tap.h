@@ -38,9 +38,12 @@ void tap_probe_read(TapProbeInfo* info);
 
 /* Poll every 5 ms until the NEWER bank counter differs from its first value
  * (i.e. the DSP is alive and producing frames), for at most timeout_ms.
- * Fills info->last_* and info->waited_ms. Returns 1 on advance, 0 on timeout.
+ * Fills info->last_* and info->waited_ms. Returns 1 on advance, 0 on timeout,
+ * -1 when `should_abort` (may be NULL) returned nonzero: the wait can last
+ * minutes, and the title can be told to exit during it. Each poll tests the
+ * counter first, so an advance seen in the same poll as an abort returns 1.
  * Never touches the game beyond the shared-memory reads. */
-int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms);
+int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms, int (*should_abort)(void));
 
 /* The newer bank's frame counter right now. Used to baseline a capture so the
  * first recorded frame is simply the next one the game produces. */

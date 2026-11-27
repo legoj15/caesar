@@ -36,8 +36,9 @@
  * DSPTAP_PROBE_TIMEOUT_MS). Afterwards the sampler idles, starts a capture
  * when /luma/staging/dsptap.arm appears (or immediately, once, when the
  * dsptap.autostart marker exists), and stops it on arm-file removal, the
- * record cap, or config[0]. Every transition leaves a line in dsptap.log.
- * The PC-side validator is dsptap_inspect.py.
+ * record cap, config[0], or the title exiting (the loader's exit event; see
+ * the exit protocol note above loader_wants_out). Every transition leaves a
+ * line in dsptap.log. The PC-side validator is dsptap_inspect.py.
  *
  * This is a barebones 3GX (NOT CTRPluginFramework) — see DSP-TAP-DESIGN.md for
  * the license verdict. It links libctru only (permissive, GPL-compatible).
@@ -134,10 +135,93 @@ void* __service_ptr = NULL;
  * ring can open/close per capture without stacking archive sessions. */
 static FS_Archive g_arch;
 
-/* config[0] convention (set via plg:ldr SetPluginLoadParameters — n3ds-mcp can
- * toggle it without a rebuild): nonzero => stop capturing. */
+/* The loader's exit protocol (Luma3DS rosalina: plgldr.h for the values,
+ * plgloader.c PluginLoader__HandleKernelEvent / PLG__WaitForReply /
+ * WaitForProcessTerminated for the sequence). When the game calls
+ * svcExitProcess, a kernel hook parks that game thread and notifies the
+ * loader, which then, on its single service thread:
+ *   1. stores PLG_ABOUT_TO_EXIT (4) in *plgldrEvent; no wake-up is sent, the
+ *      plugin polls for it (that is loader_wants_out below);
+ *   2. stores PLG_WAIT (-1) in *plgldrReply and waits on its own address
+ *      arbiter, at the address plgldrReply: if the word is still below
+ *      PLG_OK (0) it sleeps until that address is signalled or until
+ *      waitForReplyTimeout — read from the plugin's mapped header at that
+ *      moment — runs out;
+ *   3. starts a background task that polls the game process for up to 2.5 s
+ *      and then unmaps the plugin's memory whether or not the process has
+ *      ended;
+ *   4. releases the parked game thread, whose exit then proceeds.
+ *
+ * The game is therefore parked INSIDE its own exit call until the plugin
+ * answers or the timeout runs out, so the answer must be quick: on a reboot
+ * the system's process manager gives every process about 3 s to exit and then
+ * force-terminates it, and a force-terminate that lands on a process parked
+ * in its exit call hangs the whole console. The answer, sent by
+ * plugin_shutdown below as the sampler's last act: write PLG_OK (0) to
+ * *plgldrReply, then
+ * svcArbitrateAddress(arbiter, (u32)plgldrReply, ARBITRATION_SIGNAL, 1, 0),
+ * then exit the thread — once the loader is answered the unmap of step 3 can
+ * land at any moment, so nothing may run after the signal but the return to
+ * sampler_thread_entry and its svcExitThread.
+ *
+ * The arbiter handle comes from the loader's `plg:ldr` port, command 9.
+ * `plg:ldr` is a kernel NAMED port: it must be opened with svcConnectToPort —
+ * srvGetServiceHandle is wrong here, the service manager does not know the
+ * name and that call waits forever. The port accepts ONE session at a time
+ * and other tools use it, so the connection is closed as soon as its reply is
+ * read and only the arbiter handle is kept (g_loader_arbiter). The request is
+ * made once at start-up, before any capture.
+ *
+ * waitForReplyTimeout is set to 500 ms in plugin_main. It is only the
+ * fallback for a plugin that could not get the arbiter or cannot answer — the
+ * longest the plugin can hold up the game's exit. The unmap comes up to 2.5 s
+ * after the answer, or earlier if the process ends first, so the event is a
+ * stop condition for every loop and every join the plugin has: the sampler
+ * shuts down, answers, and exits, and the unmap then finds no plugin thread
+ * running. The one exception is a capture's writer stuck inside a single
+ * file-system call for longer than ring_abandon waits: it is left behind and
+ * the loader is answered anyway (ring.h says why).
+ *
+ * PLG_ABOUT_TO_SWAP is deliberately NOT a stop condition: with
+ * SwapNotNeeded: true in the plgInfo the loader never posts event 3 to this
+ * plugin, and if it ever did, exiting would be wrong — the loader resumes a
+ * swapped plugin, it does not restart a thread that exited. EventsSelfManaged
+ * must stay false, or the loader posts no events at all (the plgInfo comment
+ * has the detail). */
+#define PLG_OK            0
+#define PLG_ABOUT_TO_EXIT 4
+#define LOADER_REPLY_TIMEOUT_NS (500ull * 1000ull * 1000ull)
+
+/* The loader's address arbiter, taken once at start-up (see the protocol
+ * above); 0 = none, and the plugin then cannot answer the loader's reply
+ * wait. */
+static Handle g_loader_arbiter = 0;
+
+static int loader_wants_out(void) {
+    const PluginHeader* h = (const PluginHeader*)PLUGIN_HEADER_VADDR;
+    if (!h->plgldrEvent) return 0;
+    int32_t ev = *(volatile const int32_t*)h->plgldrEvent;
+    return ev == PLG_ABOUT_TO_EXIT;
+}
+
+/* Stop conditions shared by every loop: config[0] nonzero (set via plg:ldr
+ * SetPluginLoadParameters — n3ds-mcp can toggle it without a rebuild), or the
+ * loader announcing that the title is going away. */
 static int should_stop(const PluginHeader* h) {
-    return h && h->config[0] != 0;
+    return (h && h->config[0] != 0) || loader_wants_out();
+}
+
+/* The idle loops' wait: one control interval (250 ms), slept as ten 25 ms
+ * slices so a stop condition is acted on within one slice. An exiting title
+ * may be gone a moment after the loader's event, and the plugin has to be out
+ * before the unmap. Returns nonzero when a stop condition arrived. */
+#define STOP_POLL_NS (25ll * 1000ll * 1000ll)
+static int idle_wait(const PluginHeader* h) {
+    for (int64_t slept = 0; slept < CONTROL_POLL_NS; slept += STOP_POLL_NS) {
+        if (should_stop(h)) return 1;
+        svcSleepThread(STOP_POLL_NS);
+    }
+    return should_stop(h);
 }
 
 /* Fill the file header from the compile-time geometry + route-a section set. */
@@ -182,12 +266,18 @@ static int fs_file_exists(const char* path) {
  * its disappearance (an armed capture); 0 = autostart capture, cap only.
  *
  * NO FS or other blocking IPC from the sampling loop itself: disarm arrives as
- * the ring's volatile flag, config[0] is a plain memory read, and the dump's
+ * the ring's volatile flag, config[0] and the loader's event word are plain
+ * memory reads, and the dump's
  * FS traffic all belongs to the writer thread.
  */
 static void run_capture(const PluginHeader* ph, uint16_t section_flags,
                         const char* reason, uint32_t cap_records, int watch_arm) {
     DiagMsg m;
+
+    /* A stop condition already standing (a title exit that landed between
+     * captures, or config[0]) must not open a capture: ring_open would delete
+     * the previous dump and start a writer only to stop it at once. */
+    if (should_stop(ph)) return;
 
     /* Log the state change BEFORE touching the FS, so even a failed open is
      * bracketed (capture start ... capture stop reason=openfail). */
@@ -233,9 +323,15 @@ static void run_capture(const PluginHeader* ph, uint16_t section_flags,
     uint16_t last_counter = tap_current_counter();
     int pending_drop = 0;
     int stop_config = 0;
+    int stop_title = 0;
 
     while (frame_index < cap_records) {
-        if (should_stop(ph)) { stop_config = 1; break; }
+        if (should_stop(ph)) {
+            /* The title's exit wins when both are set: it bounds the stop. */
+            if (loader_wants_out()) stop_title = 1;
+            else stop_config = 1;
+            break;
+        }
         if (watch_arm && ring_disarm_seen(ring)) break;
         int r = tap_snapshot(rec, section_flags, frame_index, last_counter);
         if (r == 0) {
@@ -275,15 +371,30 @@ static void run_capture(const PluginHeader* ph, uint16_t section_flags,
     }
 
     /* Close first (joins the writer; drains + flushes the tail), then read the
-     * final stats off the static control struct and log them. */
-    ring_close(ring);
-    const char* stop_reason = stop_config ? "config"
-                          : (frame_index >= cap_records ? "cap" : "disarm");
+     * final stats off the static control struct and log them. On a title exit
+     * ring_abandon replaces the close: no drain, no flush, no close — all
+     * card-speed work, and the game is parked in its exit call — so the
+     * unflushed tail is lost and counted in drop_bytes. The re-check covers an
+     * exit that arrived after the loop's break, and ring_close itself gives up
+     * the same way if one arrives while it drains. */
+    int abandoned = stop_title || loader_wants_out();
+    if (abandoned) ring_abandon(ring);
+    else abandoned = ring_close(ring, loader_wants_out);
+    const char* stop_reason = abandoned ? "title"
+                            : stop_config ? "config"
+                            : (frame_index >= cap_records ? "cap" : "disarm");
+    /* An abandoned capture's file holds only what the writer had handed over;
+     * the rest of what was queued is in drop_bytes. */
+    if (abandoned) {
+        uint64_t in_file = ring_file_bytes(ring);
+        queued = in_file > sizeof(fh) ? (uint32_t)((in_file - sizeof(fh)) / rec_bytes) : 0;
+    }
 
     diag_reset(&m);
     diag_str(&m, "capture stop reason="); diag_str(&m, stop_reason);
-    /* records = what is in the file. A frame the ring refused shows up as a
-     * frame_index gap in the dump and in drop_bytes, not here. */
+    /* records = what is in the file (for reason=title: what was handed to it
+     * before the abandon). A frame the ring refused shows up as a frame_index
+     * gap in the dump and in drop_bytes, not here. */
     diag_str(&m, " records=");    diag_u32(&m, queued);
     diag_str(&m, " missed=");     diag_u32(&m, missed);
     diag_str(&m, " rebases=");    diag_u32(&m, rebases);
@@ -294,8 +405,46 @@ static void run_capture(const PluginHeader* ph, uint16_t section_flags,
     diag_msg(&m);
 }
 
+/* Close everything the plugin opened — unless the title is exiting. On that
+ * path nothing may run after the arbiter signal but the return to
+ * sampler_thread_entry and its svcExitThread: the loader's unmap can land at
+ * any moment once the plugin is answered. */
+static void plugin_shutdown(void) {
+    const PluginHeader* h = (const PluginHeader*)PLUGIN_HEADER_VADDR;
+    if (loader_wants_out()) {
+        /* The flushing write is the only evidence of how an exit went; keep
+         * it ahead of the answer. No diag_close, FSUSER_CloseArchive, fsExit
+         * or srvExit here: each is a blocking request to a service at a time
+         * when the game is parked in its exit call waiting for the plugin,
+         * and the kernel closes a dying process's handles itself. */
+        diag_line("exit reason=title");
+        if (h->plgldrReply) {
+            *(volatile int32_t*)h->plgldrReply = PLG_OK;
+            if (g_loader_arbiter)
+                svcArbitrateAddress(g_loader_arbiter, (u32)h->plgldrReply,
+                                    ARBITRATION_SIGNAL, 1, 0);
+        }
+        return;
+    }
+    diag_line("exit");
+    diag_close();
+    if (g_loader_arbiter) {
+        svcCloseHandle(g_loader_arbiter);
+        g_loader_arbiter = 0;
+    }
+    FSUSER_CloseArchive(g_arch);
+    fsExit();
+    srvExit();
+}
+
 static void plugin_main(void) {
     const PluginHeader* ph = (const PluginHeader*)PLUGIN_HEADER_VADDR;
+
+    /* Shorten the loader's exit wait before anything else can go wrong: the
+     * loader reads this from the mapped header at the moment it waits, and it
+     * bounds how long the game stays parked in its exit call when the plugin
+     * cannot answer (see the exit protocol note above loader_wants_out). */
+    ((PluginHeader*)PLUGIN_HEADER_VADDR)->waitForReplyTimeout = LOADER_REPLY_TIMEOUT_NS;
 
     /* Our own additive service sessions — never touch the game's handles.
      * srvInit gives us the service broker; fsInit opens OUR fs:USER session on
@@ -338,6 +487,40 @@ static void plugin_main(void) {
     diag_str(&m, " main_prio=");           diag_u32(&m, (uint32_t)g_main_prio);
     diag_msg(&m);
 
+    /* The loader's address arbiter, for answering the exit protocol (see the
+     * note above loader_wants_out). plg:ldr is a kernel named port that
+     * accepts one session at a time and other tools use, so the connection is
+     * closed as soon as its reply is read; only the arbiter handle is kept.
+     * `loader connect` goes to the log first, so a hang inside the request is
+     * visible as the log's last line. A failure is not fatal: the plugin
+     * carries on without an arbiter, and the loader's wait falls back to its
+     * 500 ms timeout. */
+    diag_line("loader connect");
+    Handle port = 0;
+    Result rc = svcConnectToPort(&port, "plg:ldr");
+    if (R_SUCCEEDED(rc)) {
+        u32* cmdbuf = getThreadCommandBuffer();
+        cmdbuf[0] = IPC_MakeHeader(9, 0, 0);
+        rc = svcSendSyncRequest(port);
+        if (R_SUCCEEDED(rc)) {
+            /* cmdbuf[1] = result (0 = ok), cmdbuf[2] = the shared-handle
+             * descriptor, cmdbuf[3] = the arbiter handle, valid in this
+             * process. */
+            if (cmdbuf[1] != 0) rc = (Result)cmdbuf[1];
+            else if (cmdbuf[2] != IPC_Desc_SharedHandles(1)) rc = (Result)0xD9001830;
+            else g_loader_arbiter = cmdbuf[3];
+        }
+        svcCloseHandle(port);
+    }
+    diag_reset(&m);
+    if (g_loader_arbiter) {
+        diag_str(&m, "loader arbiter=1");
+    } else {
+        diag_str(&m, "loader arbiter=0 rc=");
+        diag_hex32(&m, (uint32_t)rc);
+    }
+    diag_msg(&m);
+
     /* Confirm the DSP region really is live before anything else — and WAIT:
      * at process entry the game has not loaded the DSP firmware yet, so the
      * counters stand still for a while (up to DSPTAP_PROBE_TIMEOUT_MS). */
@@ -347,17 +530,19 @@ static void plugin_main(void) {
     diag_str(&m, "probe wait c0="); diag_hex32(&m, pi.first_c0);
     diag_str(&m, " c1=");           diag_hex32(&m, pi.first_c1);
     diag_msg(&m);
-    if (!tap_probe_wait(&pi, DSPTAP_PROBE_TIMEOUT_MS)) {
+    int probed = tap_probe_wait(&pi, DSPTAP_PROBE_TIMEOUT_MS, loader_wants_out);
+    if (probed <= 0) {
         diag_reset(&m);
-        diag_str(&m, "probe timeout c0="); diag_hex32(&m, pi.last_c0);
+        diag_str(&m, probed < 0 ? "probe abort c0=" : "probe timeout c0=");
+        diag_hex32(&m, pi.last_c0);
         diag_str(&m, " c1=");               diag_hex32(&m, pi.last_c1);
         diag_str(&m, " waited_ms=");        diag_u32(&m, pi.waited_ms);
         diag_msg(&m);
-        diag_line("exit");
-        diag_close();
-        FSUSER_CloseArchive(g_arch);
-        fsExit(); srvExit();
-        return; /* never touch the game: leave the thread, that is all */
+        /* Never touch the game. The thread stays, asleep, until a stop
+         * condition, so that every way out goes through plugin_shutdown. */
+        while (!idle_wait(ph)) { }
+        plugin_shutdown();
+        return;
     }
     diag_reset(&m);
     diag_str(&m, "probe ok c0=");    diag_hex32(&m, pi.last_c0);
@@ -375,7 +560,8 @@ static void plugin_main(void) {
         ran_autostart = 1;
     }
 
-    /* Idle <-> capture <-> wait-release, until config[0] says leave.
+    /* Idle <-> capture <-> wait-release, until a stop condition (config[0] or
+     * the title exiting).
      *
      *   idle          not sampling; poll the arm file every 250 ms
      *   wait-release  a capture just ended; wait for the arm file to be gone
@@ -412,14 +598,10 @@ static void plugin_main(void) {
                 continue;
             }
         }
-        svcSleepThread(CONTROL_POLL_NS);
+        if (idle_wait(ph)) break;
     }
 
-    diag_line("exit");
-    diag_close();
-    FSUSER_CloseArchive(g_arch);
-    fsExit();
-    srvExit();
+    plugin_shutdown();
 }
 
 /* Sampler thread entry. svcCreateThread targets must exit explicitly — a

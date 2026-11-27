@@ -19,8 +19,9 @@
  * while the copy is a few microseconds, so retries are essentially never needed;
  * the seqlock is belt-and-suspenders correctness.
  *
- * BUILD SCOPE: needs <3ds.h> (svcSleepThread, svcGetSystemTick). SCAFFOLD —
- * not compiled/run here. Console-confirm items are marked VERIFY.
+ * BUILD SCOPE: needs <3ds.h> (svcSleepThread, svcGetSystemTick). Built with
+ * devkitARM and run on a New 3DS since 2026-11-26; what is still unconfirmed
+ * on a console is marked VERIFY.
  *
  * caesar (GPLv3).
  */
@@ -68,7 +69,7 @@ void tap_probe_read(TapProbeInfo* info) {
     info->waited_ms = 0;
 }
 
-int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms) {
+int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms, int (*should_abort)(void)) {
     /* The plugin starts at process entry, before the game has loaded the DSP
      * firmware — the counters legitimately stand still for seconds. Wait for
      * the NEWER counter to move from its first value instead of the old 30 ms
@@ -86,6 +87,7 @@ int tap_probe_wait(TapProbeInfo* info, uint32_t timeout_ms) {
         uint16_t hi = counter_newer(info->last_c0, info->last_c1)
                           ? info->last_c0 : info->last_c1;
         if (hi != start_hi) { info->waited_ms = waited; return 1; }
+        if (should_abort && should_abort()) { info->waited_ms = waited; return -1; }
         if (waited >= timeout_ms) { info->waited_ms = waited; return 0; }
     }
 }

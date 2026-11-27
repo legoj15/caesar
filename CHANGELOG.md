@@ -547,6 +547,19 @@ House rules:
 
 ### Fixed
 
+- `tools/dsp-tap`: the plugin now leaves when its title exits. It had declared
+  that it manages loader events itself, so the loader never told it the title
+  was going and then unmapped it under a running thread (two console crashes on
+  a reboot with Mii Plaza open). It now receives the exit event, answers the
+  loader through its address arbiter and exits its thread; a capture in
+  progress is abandoned in bounded time (`capture stop reason=title`, the lost
+  tail counted in `drop_bytes`). Verified on the console for a normal close
+  and a close during a capture. A reboot from the Luma overlay with the title
+  open and a plugin loaded still hangs the console after the plugin has left
+  (with the plugin loader off the same reboot takes 16 s), so close the title
+  first. New log lines: `loader connect`, `loader arbiter=…`, `probe abort`,
+  `exit reason=title`. No effect on converter or player output.
+
 - A sequence whose track-open command points off a command boundary (malformed
   input only) no longer loses every later track without a word: that one track
   is skipped, a notice says so, and the rest convert. A test archive with one
