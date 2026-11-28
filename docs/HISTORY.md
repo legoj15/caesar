@@ -7579,6 +7579,179 @@ four passes; the player's trace net is unaffected.
 **Review.** The outside gate was still reading this step at the commit; what
 it finds follows as its own commit.
 
+### #51, stage 1b, step 3: the exporter emits from the VM, and its own walk is deleted (2026-11-28)
+
+The step the two before it were for, and the first one allowed to change
+output. `Cseq::Export` no longer walks the command map. It runs `SeqVm` under
+`SeqVmPolicy::exporter()` and writes what the VM reports, so the converter and
+the player now execute a sequence with one implementation of the sequencing
+rules, in the same order: all sixteen tracks, tick by tick, in index order.
+
+**Two passes.** A note is written to the SMF with its length, and a note whose
+track is opened again has to be cut at the re-open. The old walk knew its
+cut-offs because it converted a whole run before picking the next; a tick
+driver meets the re-open after the note. So the VM runs twice. The first pass
+drives `SeqEventRecorder`, which writes nothing and raises nothing and logs
+every open (target, opener, tick, offset, outcome, whether the target had
+finished) and every stop. The second drives `CseqExportDriver`, which works
+out from that log, before it starts, where each routine of each track is cut,
+and passes the cut to `CseqMidiSink::beginRun` exactly as the walk did. The VM
+is deterministic and neither sink feeds anything back into it, so the passes
+meet the same events in the same order; the driver compares every event of the
+second pass with the log anyway, and on a mismatch raises one internal notice
+and applies no further cut-offs.
+
+The design panel's plan had the driver simulate the old walk's pick order to
+reproduce its output even where it was wrong. That was dropped before the
+brief: where the old walk and the VM disagree, the VM is the console's order
+(batteries v4 to v6), and reproducing the walk would have kept the defect the
+issue is about.
+
+**Warnings.** With `-w`, a sequence's per-item warnings used to come out in
+walk order: all of one run, then the next. A tick driver raises them
+interleaved. `ParseContext` gained a deferral (`DeferredWarningsScope`): while
+it is open a warning is held with the reader's file name as it was when
+raised and a (track, routine) tag the driver sets, and at the end the held
+warnings are replayed sorted by track, then routine, then raise order. That is
+the old order whenever tracks are opened in index order. Notice tallies are
+counted when a warning is raised and do not depend on the deferral. The
+start-offset warning is raised before the scope opens and the "already ended"
+notices after it closes, so both keep their place.
+
+**Deleted.** The run list (`TrackRun`, the pick loop, the cut-off scan,
+`TrackKept`, the re-judging of refused opens, the overlap scan and its
+notice), the walk's program counter and loop, the convert-time variables and
+compare flag, its call stack, its loop bookkeeping and gated-exit records, its
+budgets. Three files, 603 lines added and 1,179 removed. `Cseq::Export` is 71
+lines (it was 1,174 after step 2 and 2,121 before it): the reader scope, the
+start-offset check, the sink, the two passes, the gone-open notices, the write.
+
+**What changed in the output, all of it.** Corpus A/B against the committed
+tree, 274,598 files in 93 archives, with and without `-w`: 63 `.mid` differ,
+nothing added or removed, stdout and exit codes unchanged, stderr differs for
+13 archives. The implementer classified every changed file with a flagged
+build of the converter (whose `.mid` output it showed to be byte-identical to
+the real one over the 18 affected archives) and a decoder that lists, per SMF
+track, the notes and events added, removed and moved:
+
+| Cause | Files | Archives |
+|---|---|---|
+| A re-open the old walk met too late (all carried the overlap notice) | 31 | 11 |
+| Variables shared between tracks, now in tick order | 32 | 14 |
+| Anything else | 0 | 0 |
+
+Ten of the late re-open files also share variables and are counted in the
+first row. Three of them (JokerSound `NA_SE_EV_CLOCK_TOWER_UP`,
+`NA_SE_EV_UFO_APPEAR`, `NA_SE_EV_UFO_FLY`) change on a track that is not
+re-opened: the part of the lower track that the old walk converted past its
+re-open had itself opened another track, and that open no longer happens.
+
+- Late re-open, battery v5 `BGM_MAIN_Mii_Only_One` (probe A2, which the console
+  was measured on): track 2's note ran from tick 372 to 472; it now ends at
+  392, where track 3 re-opens track 2, the new routine starts at 393, and the
+  end of the track moves from 572 to 513.
+- Late re-open, JokerSound `NA_SE_EV_UFO_FLY`: track 1's note ran 48 to 32,048;
+  it now ends at 32,000 and the routine the over-walk started at 32,048 is
+  gone, on track 1 and on the track it opened.
+- Shared variables, MeetSound `SE_LEGEND_ENEMY_HEAL`: track 2 sent CC6 62 at
+  tick 21 and 63 at tick 28, track 1 CC6 63 at tick 24; now 60, 62 and 61. The
+  tracks count in one variable, and each now sees the other's writes up to the
+  tick it is on.
+
+The notice counts move with the files. The overlap notice goes (53). "Rnd
+midpoint" falls by 5,279, the two loop-break notices by 3,079 and 1,018, and a
+dozen small categories by a few each: nearly all of that is one sequence,
+GardenSound `SE_OBJ_GROUP_AUD_D`, whose over-walked routine looped to its
+budget raising them. "Variables read before any write" rises by 18, 11 of them
+in MEET4_FSH `SE_ANIM_CRUISER_JUMP_IN_MY_MII`, whose `.mid` is unchanged: the
+read order across tracks changed and the value is 0 either way.
+
+With `-w`, 40 sequences' warning blocks differ: 39 in content, following the
+changes above, and one in order only (JokerSound `NA_SE_EV_FLOWER_ROLLING`,
+`.mid` unchanged: track 2 re-opens track 1 long after it stopped, and the
+second routine's three warnings now follow track 1's first routine instead of
+sitting inside track 2's block). Every block is at the same place in its
+archive's stream.
+
+**Against the player.** `mid_trace_compare.py` over the corpus, old and new
+converter, keyed by archive, sequence, name and start offset:
+
+| Verdict | Old | New |
+|---|---|---|
+| match | 30,629 | 30,644 |
+| differs | 402 | 394 |
+| more | 3,422 | 3,415 |
+| extra, fewer, missing, shifted, skipped, untraced | unchanged | |
+
+Ten sequences go from `differs` to `match` (the CAVE_olive main loops, the
+System Settings and mcopy `BGM_CTR_MSET_TWL`, `BGM_SOLV3_MAIN_LOOP`) and five
+from `more` to `match` (MEET4_FSH `SE_CATCHED_*`). None leaves `match`. One
+goes from `differs` to `more` (JokerSound `NA_SE_EN_MB_MOTH_FLY`), which is
+closer. Three go from `more` to `differs`: MEET4_FSH `SE_ENV_09A`,
+`SE_ENV_09C` and `SE_ENV_14D`. The orchestrator read `SE_ENV_09A`: its track 4
+plays a zero-length note, which on the console holds the track until the
+voice ends, so track 4 never reaches the commands that re-open tracks 2 and 3.
+The converter does not make a track wait for a zero-length note yet, so its
+track 4 goes on and the re-opens, which the old walk met too late to apply,
+now really cut tracks 2 and 3. These three are worse until the last stage of
+this issue gives the converter that wait; the checker row for them is the
+acceptance check for that stage.
+
+**Kept on purpose, because bytes depend on it.** A routine whose last command
+is a waited note or rest ends at the tick after the wait, tie close and end
+timing included, even past a re-open (its notes are still clipped at the
+re-open). The room left for a clipped note never goes below one tick. A tie
+closes at the later of its release and one tick after it started. The
+end-of-track fold uses the routine's start tick, which is the open tick plus
+one when the opener has the higher index. A routine that never executed a
+command adds nothing to the end of track. The revisit-budget notice is raised
+once per track, labelled with the command that tripped it.
+
+**Checks.** By the implementer and again by the orchestrator on the final
+source: the A/B numbers above in both modes; the gate's four other nets pass
+with the goldens manifest fully verified (the corpus net is replaced by the
+classified A/B, so this is a reduced pass by construction); the player's trace
+net is 93 of 93 archives identical (the player only relinked); the smoke check
+is 32 of 32 and 62 of 62; the Fin-release acceptance script is at four passes;
+the three battery archives change only in the probes built to show these two
+causes, and `BGM_DEN_EMPTY_LANDSCAPE` is unchanged in all three.
+
+**Review.** glm-flash built old and new and compared about 95 synthetic
+sequences (single-track and track-0-opens-the-rest cases across notes, ties,
+loops, variables, Rnd, bad targets, the open cap, all sixteen tracks):
+identical outside the named causes; approve, three lows. One was taken: the
+comparison of the two passes now includes the open's target offset. One was
+checked and needs nothing: a sequence whose data section holds no command at
+all used to read the map's end position for its channel map, which is
+undefined; the new code guards it. Run through both programs, such an archive
+gives the same 26-byte file either way, so there is no output change to
+record. The third (the execution budget can trip with the read position at the
+end) is already guarded. shop26 was killed by its container while building.
+
+dgx built both programs and compared `.mid`, both console streams and exit
+codes, with and without `-w`, over about 640 synthetic archives (56 curated,
+10 edge cases, 160 fuzzed without a higher track opening a lower one and with
+track-local variables only, 420 fuzzed freely): no difference except two of
+the free ones, both a higher track opening a lower one. Its verdict was
+"request changes", for the documentation: it read the tree before this
+section and the changelog entry existed, and it found an older entry in the
+unreleased changelog still announcing the overlap notice as new. That entry
+is corrected. Two smaller points were taken. The comment on the two-pass
+comparison now says what the fallback leaves out: after a mismatch only the
+clipping of notes is dropped, because a routine's close is always taken from
+the open the emitting pass itself meets. And beginning a warning deferral
+while one is open now prints what the open one holds instead of dropping it
+(nothing nests them today). The rebuilt converter was compared with the
+verified one over the whole corpus with `-w`: no difference.
+
+**Left over.** The corpus conversion is about a quarter slower (283 s to 355 s
+on eight workers), because the VM runs twice. The cheap way out is to emit on
+the first pass and run a second only when the log shows an open that closes a
+running track, which needs the warning deferral to be able to discard a pass
+and the notice tallies to be counted once. No diagnostics golden covers a
+sequence whose `-w` order changed, so a later ordering regression would pass
+the gate.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7762,3 +7935,7 @@ it finds follows as its own commit.
 - `review_fast` on step 1: degraded. glm-flash approve, four lows, all taken by the orchestrator (the escape flag, 6 lines; three comments). shop26 timed out with nothing filed.
 - `impl-opus` on stage 1b step 2 (the emission hoisted into `CseqMidiSink`), the same agent continued: complete in one pass, the corpus A/B run by the agent itself as the brief allowed (zero difference, both modes), with the equivalence argument for the state hand-off written out case by case.
 - `review_fast` on step 2: still running at the commit.
+- `review_fast` on step 2, in after its commit: degraded. The deepseek-flash stand-in approved after about 3,000 differential cases through old and new; glm-flash was killed by its container; shop26 timed out with nothing filed.
+- `impl-opus` on stage 1b step 3 (the driver swap), the same agent continued: complete in one pass, 63 changed files all classified, with its own flagged build to attribute causes. It restarted its A/B once after editing a comment mid-run and reported that itself.
+- `review_fast` on step 3: degraded. glm-flash approve after about 95 synthetic sequences through old and new, three lows; one taken by the orchestrator (6 lines), one checked by a run and left, one already guarded. shop26 was killed by its container (exit 137) while building.
+- `review_single` (dgx) on step 3: request changes, all of it documentation or comment. No behavioural finding after about 640 synthetic archives through old and new. One medium (a stale changelog sentence) and two smaller points, all taken by the orchestrator (about 15 lines); its note on the doubled VM cost is the follow-up already recorded.

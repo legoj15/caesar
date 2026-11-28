@@ -165,7 +165,7 @@ struct ParseContext
 	// Offset-taking overload: the caller supplies the AT POSITION value directly
 	// (a buffer-relative offset) instead of a raw pointer, so the position never
 	// depends on resolving a frame. Where a reader locates a warning by a stored
-	// offset it already knows (e.g. Cseq's emit walk over a parsed command map,
+	// offset it already knows (e.g. Cseq's export over a parsed command map,
 	// which holds no live pointer at all), pass it here and the AT POSITION line
 	// is the true in-file offset. IN names the current reader's frame (the walk's
 	// own object, see ReaderScope), or the newest frame when no reader is set, so
@@ -173,6 +173,41 @@ struct ParseContext
 	// pointer into the buffer is in hand. Identical output format to the pointer
 	// form.
 	void Warning(uint32_t position, std::string msg, const std::string& noticeCategory = "");
+
+	// Holding back the per-item -w lines of one stretch of work so they can be
+	// printed in an order of the caller's choosing rather than the order they are
+	// raised in. Between BeginDeferredWarnings and FlushDeferredWarnings, every
+	// Warning that would print is kept instead, with the tag last set by
+	// SetWarningTag and everything it prints (the reader's name and the position
+	// are taken when it is raised, not when it is printed). The flush prints them
+	// in tag order -- major, then minor -- and in the order they were raised within
+	// one tag, in exactly the format Warning prints. Notice counts are taken when
+	// a warning is raised, as always, so they never depend on the deferral; and
+	// without -w nothing is kept at all.
+	void BeginDeferredWarnings();
+	void SetWarningTag(uint32_t major, uint32_t minor);
+	void FlushDeferredWarnings();
+
+	// Defers warnings for the length of a block and flushes them however the
+	// block is left.
+	struct DeferredWarningsScope
+	{
+		ParseContext& Ctx;
+
+		explicit DeferredWarningsScope(ParseContext& ctx) : Ctx(ctx)
+		{
+			ctx.BeginDeferredWarnings();
+		}
+
+		~DeferredWarningsScope()
+		{
+			Ctx.FlushDeferredWarnings();
+		}
+
+		DeferredWarningsScope(const DeferredWarningsScope&) = delete;
+		DeferredWarningsScope& operator=(const DeferredWarningsScope&) = delete;
+	};
+
 	void FlushNotices(const std::string& inputName);
 	uint32_t Push(std::string fileName, uint8_t* data, std::streamoff length);
 	void Pop(uint32_t frame);
@@ -183,4 +218,25 @@ struct ParseContext
 
 	int32_t ReadFixLen(uint8_t*& pos, size_t bytes, bool littleEndian = true, bool isSigned = false);
 	int32_t ReadVarLen(uint8_t*& pos);
+
+private:
+	// One warning held back by the deferral: its tag, and the three things it
+	// prints, already formatted.
+	struct DeferredWarning
+	{
+		uint32_t Major;
+		uint32_t Minor;
+		std::string In;
+		std::string Position;
+		std::string Message;
+	};
+
+	bool DeferringWarnings = false;
+	uint32_t WarningTagMajor = 0;
+	uint32_t WarningTagMinor = 0;
+	std::vector<DeferredWarning> Deferred;
+
+	// Print one warning block, or keep it while warnings are deferred. position
+	// is the AT POSITION value already formatted (eight upper-case hex digits).
+	void EmitWarning(const std::string& in, const std::string& position, const std::string& msg);
 };

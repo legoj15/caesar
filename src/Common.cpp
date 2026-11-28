@@ -193,11 +193,10 @@ void ParseContext::Warning(uint8_t* pos, string msg, const string& noticeCategor
 	{
 		const Frame* frame = DiagFrame(pos);
 
-		cerr << hex << setfill('0') << uppercase << endl;
-		cerr << "WARNING IN\t" << (frame != nullptr ? frame->Name : string()) << endl;
-		cerr << "AT POSITION\t0x" << setw(8) << (((frame != nullptr) && (frame->Base != nullptr)) ? pos - frame->Base : static_cast<ptrdiff_t>(0)) << endl;
-		cerr << "MESSAGE\t\t" << msg << endl;
-		cerr << endl;
+		ostringstream position;
+		position << hex << setfill('0') << uppercase << setw(8) << (((frame != nullptr) && (frame->Base != nullptr)) ? pos - frame->Base : static_cast<ptrdiff_t>(0));
+
+		EmitWarning(frame != nullptr ? frame->Name : string(), position.str(), msg);
 	}
 }
 
@@ -223,12 +222,69 @@ void ParseContext::Warning(uint32_t position, string msg, const string& noticeCa
 	{
 		const Frame* reader = ReaderFrame();
 
-		cerr << hex << setfill('0') << uppercase << endl;
-		cerr << "WARNING IN\t" << (reader != nullptr ? reader->Name : (Frames.empty() ? string() : Frames.back().Name)) << endl;
-		cerr << "AT POSITION\t0x" << setw(8) << position << endl;
-		cerr << "MESSAGE\t\t" << msg << endl;
-		cerr << endl;
+		ostringstream positionText;
+		positionText << hex << setfill('0') << uppercase << setw(8) << position;
+
+		EmitWarning(reader != nullptr ? reader->Name : (Frames.empty() ? string() : Frames.back().Name), positionText.str(), msg);
 	}
+}
+
+// The one place a warning block is printed. The stream is left in hex,
+// upper-case, zero-filled, as it always has been (FlushNotices restores it).
+void ParseContext::EmitWarning(const string& in, const string& position, const string& msg)
+{
+	if (DeferringWarnings)
+	{
+		Deferred.push_back({ WarningTagMajor, WarningTagMinor, in, position, msg });
+
+		return;
+	}
+
+	cerr << hex << setfill('0') << uppercase << endl;
+	cerr << "WARNING IN\t" << in << endl;
+	cerr << "AT POSITION\t0x" << position << endl;
+	cerr << "MESSAGE\t\t" << msg << endl;
+	cerr << endl;
+}
+
+void ParseContext::BeginDeferredWarnings()
+{
+	// One stretch at a time: beginning another while one is open prints what
+	// the open one holds, so nothing held is ever dropped.
+	if (DeferringWarnings)
+	{
+		FlushDeferredWarnings();
+	}
+
+	DeferringWarnings = ShowWarnings;
+	WarningTagMajor = 0;
+	WarningTagMinor = 0;
+	Deferred.clear();
+}
+
+void ParseContext::SetWarningTag(uint32_t major, uint32_t minor)
+{
+	WarningTagMajor = major;
+	WarningTagMinor = minor;
+}
+
+void ParseContext::FlushDeferredWarnings()
+{
+	DeferringWarnings = false;
+
+	// The list is in the order the warnings were raised, so a stable sort on the
+	// tag keeps that order within each tag.
+	stable_sort(Deferred.begin(), Deferred.end(), [](const DeferredWarning& a, const DeferredWarning& b)
+	{
+		return (a.Major != b.Major) ? (a.Major < b.Major) : (a.Minor < b.Minor);
+	});
+
+	for (const DeferredWarning& w : Deferred)
+	{
+		EmitWarning(w.In, w.Position, w.Message);
+	}
+
+	Deferred.clear();
 }
 
 // Print the "content skipped or approximated" summary gathered while processing

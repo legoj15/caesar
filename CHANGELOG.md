@@ -405,6 +405,29 @@ House rules:
 
 ### Changed
 
+- **The MIDI exporter converts from the same sequencing VM the player runs.**
+  `Cseq::Export` used to walk the command data itself, one track at a time
+  from its start to its end, with its own copy of the sequencing rules. It now
+  runs the shared VM, which steps all sixteen tracks tick by tick the way the
+  console does. Two things change in the output. A track that a
+  higher-numbered track opens again while it is still running now ends its
+  earlier part at that moment, as the console does (batteries v4 and v5); the
+  converter used to let the earlier part play on beside the new one and print
+  the notice "OpenTrack restarts that overlap an earlier part of the same
+  track", which no longer exists. And tracks that share variables now see each
+  other's writes in tick order, not a whole track at a time. Over the
+  93-archive corpus 63 `.mid` files in 18 archives change (31 for the first
+  reason, 32 for the second) and every other output file is byte-identical.
+  Checked against the player's own schedule, 15 more sequences match (30,629
+  to 30,644) and none stops matching; three sound effects in one archive
+  (MEET4_FSH `SE_ENV_09A`, `SE_ENV_09C`, `SE_ENV_14D`) are further from the
+  player than before, until the converter also makes a track wait for a
+  zero-length note. With `-w`, a sequence's warnings come out grouped by
+  track, which is a different order than before only where a higher track
+  opens a lower one. Converting the corpus takes about a quarter longer (the
+  VM runs twice per sequence). Changes `.mid` output for those 63 files, and
+  the notice counts printed for 13 archives.
+
 - **The MIDI exporter no longer converts tracks a sound does not allocate.**
   Each sound's archive entry carries a mask of the tracks the console creates
   for it, and the engine ignores a track-open command aimed at any other; the
@@ -731,11 +754,12 @@ House rules:
   file does. Checked against the player's own schedule, sequences with a track
   starting at the wrong tick fall from 233 to 2 and sequences missing a track
   from 21 to 13 (the rest wait on zero-length notes being timed), and none
-  that matched stops matching. A new notice says where a `.mid` cannot follow
-  the console: "OpenTrack restarts that overlap an earlier part of the same
-  track". (A second notice this change first shipped with, about a track's
-  state being reset at each open, is gone again: the console keeps it, see the
-  entry under Fixed.) Changes `.mid` output for those 390 files only.
+  that matched stops matching. (Two notices this change first shipped with are
+  gone again. One said where a `.mid` could not follow the console, "OpenTrack
+  restarts that overlap an earlier part of the same track": the converter now
+  follows it there, see the entry on the sequencing VM above. The other was
+  about a track's state being reset at each open: the console keeps it, see
+  the entry under Fixed.) Changes `.mid` output for those 390 files only.
 
 - `caesar-play`: the tick clock follows the console's rule. It carries the
   time to the next tick and re-reads the tempo after every tick, so a tempo

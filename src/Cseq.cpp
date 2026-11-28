@@ -1,5 +1,6 @@
 #include "Cseq.hpp"
 #include "Common.hpp"
+#include "SeqVm.hpp"
 
 #include "libsmfc/libsmfc.h"
 #include "libsmfc/libsmfcx.h"
@@ -11,7 +12,6 @@
 #include <iterator>
 #include <map>
 #include <set>
-#include <stack>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -24,35 +24,15 @@ using namespace std;
 // and DAWs display on the timeline.
 static constexpr int SMF_META_MARKER = 0x06;
 
-// Convert-time variable-VM policy: all three sequence-variable scopes (player,
-// global, track) start at 0. This is a deliberate CONVERTER policy, not the
-// hardware power-on value -- NW4R's DEFAULT_VARIABLE_VALUE is -1 for every
-// scope, and on hardware the globals are static, seeded by the game via
-// SetGlobalVariable and persisting across songs, neither of which a standalone
-// converter can reproduce. 0 is the "game at rest / default section" value, so
-// game-driven globals default to the same section the retired dispatcher
-// heuristic aimed for and every conversion is deterministic. Kept a named
-// constant so the init-policy A/B is a one-line flip.
+// The value the sequencing VM reads from a variable the sequence never wrote:
+// all three scopes (player, global, track) start at 0 (see SeqVm). This is a
+// deliberate CONVERTER policy, not the hardware power-on value -- NW4R's
+// DEFAULT_VARIABLE_VALUE is -1 for every scope, and on hardware the globals are
+// static, seeded by the game via SetGlobalVariable and persisting across songs,
+// neither of which a standalone converter can reproduce. 0 is the "game at rest
+// / default section" value, and every conversion is deterministic. Named here
+// for the notice that reports such a read.
 static constexpr int16_t kVarInit = 0;
-
-// Safety budgets. kCondRetakeBudget caps the backward retakes per conditional
-// jump-site (see the 0x89 [If] handling): a counted loop unrolls until its
-// comparison flips cmpFlag, but a state-churning loop can spin without
-// settling. A GENUINE counted loop above the budget is truncated at 1024
-// passes -- the refusal notice surfaces it, and no corpus loop counts that
-// high. kTrackExecBudget caps total commands executed per track, checked once
-// per walk iteration: it is the terminal backstop for any cycle the other
-// guards cannot see (a Call that reaches itself recursed unboundedly before
-// this guard existed). Neither budget binds on real data.
-static constexpr uint32_t kCondRetakeBudget = 1024;
-static constexpr uint32_t kTrackExecBudget = 1u << 20;
-
-// kMaxTrackRuns bounds how many OpenTracks one sequence may record: every one
-// the walk meets appends a run, and a re-open of an index is deliberately a
-// NEW run rather than a replacement, so two tracks that open each other grow
-// the list without end. Past this many, an open is refused with a notice
-// instead of recorded. No real sequence approaches it.
-static constexpr size_t kMaxTrackRuns = 256;
 
 // The libsmfc writer silently returns false and drops an event when an argument
 // is outside MIDI range (a control/program/master-volume value above 127, a
@@ -159,7 +139,7 @@ vector<int32_t> ReadArgs(ParseContext& Ctx, uint8_t*& pos, ArgType argType, pair
 		// low-then-high -- corpus files carry both orders); the engine rolls a
 		// fresh value between them per execution. The raw pair is retained in
 		// the model (handed back through rndBounds), keeping the bytes lossless
-		// and leaving the exporter's midpoint decision to the emit walk rather
+		// and leaving the exporter's midpoint decision to the sequencing VM rather
 		// than welding it into the parsed model here. A deterministic converter
 		// must still pick one stand-in; caesar's is the range midpoint
 		// ((lo + hi) / 2, C++ truncation toward zero), computed at emit in
@@ -920,13 +900,13 @@ namespace
 	static const uint8_t gsRhythmPartOff[] =
 		{ 0xF0, 0x41, 0x10, 0x42, 0x12, 0x40, 0x10, 0x15, 0x00, 0x1B, 0xF7 };
 
-	// The plain notes the run being walked wrote without waiting for them
-	// (note-wait off): each goes on sounding after the command that wrote it,
-	// so it can still be sounding when the track reaches Fin, where the console
-	// releases it. The Fin's tick is not known when a note is written, so the
-	// note's span is kept here and its end moved at the Fin (see releaseNotesAtFin).
-	// A note the track waits for ends at or before any later Fin and is not
-	// kept. The list starts empty for every run.
+	// The plain notes the running routine of a track wrote without waiting for
+	// them (note-wait off): each goes on sounding after the command that wrote
+	// it, so it can still be sounding when the track reaches Fin, where the
+	// console releases it. The Fin's tick is not known when a note is written, so
+	// the note's span is kept here and its end moved at the Fin (see
+	// releaseNotesAtFin). A note the track waits for ends at or before any later
+	// Fin and is not kept. The list starts empty for every routine.
 	struct UnwaitedNote
 	{
 		uint32_t start;
@@ -939,11 +919,12 @@ namespace
 
 	// The MIDI side of Cseq::Export: everything that turns an executed command
 	// into events in the .mid, or into a notice about what the .mid cannot carry.
-	// The walk decides which command runs on which track at which tick (the run
-	// list, the cut-offs, the convert-time VM, the [If] gate, argument resolution
-	// and control flow) and hands each one here. Every SMF event for track index k
-	// goes to SMF track k, so the state behind those events is kept per index, for
-	// the whole sequence: only a run of index k ever changes emit[k].
+	// The sequencing VM decides which command runs on which track at which tick
+	// (opens and their outcomes, the [If] gate, the variables, argument
+	// resolution and control flow); CseqExportDriver hands each command here.
+	// Every SMF event for track index k goes to SMF track k, so the state behind
+	// those events is kept per index, for the whole sequence: only a routine of
+	// index k ever changes emit[k].
 	class CseqMidiSink
 	{
 	public:
@@ -956,10 +937,10 @@ namespace
 		CseqMidiSink(const CseqMidiSink&) = delete;
 		CseqMidiSink& operator=(const CseqMidiSink&) = delete;
 
-		// A run of `track` starts executing commands: its own bookkeeping (the
-		// notes it wrote without waiting, the ticks its commands were reached at,
-		// its latest note end) starts empty. cutOffActive/release: the 0x88 that
-		// will close this run, and the tick the console releases its notes at.
+		// `track` starts a new routine: its own bookkeeping (the notes it wrote
+		// without waiting, the ticks its commands were reached at) starts empty.
+		// cutOffActive/release: whether a later 0x88 closes this routine, and the
+		// tick of that 0x88, where the console releases what the track sounds.
 		void beginRun(int track, bool cutOffActive, uint32_t release);
 
 		// `track` reached the command at `it` (before the [If] gate): its tick is
@@ -967,8 +948,8 @@ namespace
 		void reach(int track, uint32_t tick, CseqCmdIt it);
 
 		// `track` executed the command at `it` at `tick`. arg is its primary
-		// argument as the walk resolved it (before any clamp); noteWait is the
-		// track's note-wait flag as the command starts. Commands the walk consumes
+		// argument as the VM resolved it (before any clamp); noteWait is the
+		// track's note-wait flag as the command starts. Commands the VM consumes
 		// (rest time, OpenTrack, Jump, Call, note-wait, Return, AllocTrack, Fin,
 		// the variable ops and comparisons) come here too and emit only what they
 		// share with every command (the _t notice, a negative-length notice).
@@ -977,7 +958,7 @@ namespace
 		// Close the open tie segment of `track` at `end`.
 		void closeTie(int track, uint32_t end);
 
-		// The console closes `track` at the 0x88 behind its next run, at `release`:
+		// The console closes `track` at a 0x88 that opens it again, at `release`:
 		// a held tie closes there, one tick later if it only began there.
 		void closeTieAtRelease(int track, uint32_t release);
 
@@ -988,20 +969,16 @@ namespace
 		// `tick`: mark the loop span.
 		void wholeSongLoop(int track, uint32_t tick, CseqCmdIt jump);
 
-		// A run of `track` ended (or was skipped) at endTick: fold it into the
-		// index's end-tick maximum.
+		// A routine of `track` ended at endTick: fold it into the index's end-tick
+		// maximum.
 		void foldEnd(int track, uint32_t endTick);
 
 		// Set the end timing of SMF track `track` from that maximum.
 		void setEndTiming(int track);
 
-		// The latest tick any note of the current run of `track` sounds to.
-		uint32_t runNoteEnd(int track) const;
-
 		// The OpenTrack notices, at the 0x88's position (pos).
 		void openUnallocated(uint32_t pos);
 		void openCapRefused(uint32_t pos);
-		void openOverlap(uint32_t pos);
 		void openIndexRange(uint32_t pos);
 
 		// An open whose target (at pos) is no command boundary.
@@ -1061,7 +1038,7 @@ namespace
 			int32_t tieKey = 0;
 			int32_t tieVel = 0;
 
-			// Per run: reset by beginRun.
+			// Per routine: reset by beginRun.
 			vector<UnwaitedNote> unwaitedNotes;
 			// Entries that have ended are swept out when the list has doubled since the
 			// last sweep, so the sweep costs a constant per note however many are
@@ -1069,17 +1046,14 @@ namespace
 			// only looks at notes still sounding.
 			size_t unwaitedSweepAt = 64;
 
-			// The tick each command offset was reached at in this run, so a
+			// The tick each command offset was reached at in this routine, so a
 			// whole-song loop's start marker lands where the loop target played.
 			map<uint32_t, uint32_t> offsetTime;
 
-			// The run's cut-off (see beginRun): a note crossing the release tick
-			// is written only up to it.
+			// The routine's cut-off (see beginRun): a note crossing the release
+			// tick is written only up to it.
 			bool cutOffActive = false;
 			uint32_t release = 0;
-
-			// The latest tick any note this run wrote sounds to.
-			uint32_t noteEnd = 0;
 		};
 
 		ParseContext& Ctx;
@@ -1089,9 +1063,9 @@ namespace
 		int channelOf[16];
 		bool rhythmOffPending = false;
 
-		// The highest end tick of any finished run of each index. Runs of one
-		// index share one SMF track, so this -- not the last end alone -- is what
-		// that track's end timing must cover.
+		// The highest end tick of any finished routine of each index. Routines of
+		// one index share one SMF track, so this -- not the last end alone -- is
+		// what that track's end timing must cover.
 		uint32_t maxEndTick[16] = { 0 };
 
 		TrackEmit emit[16];
@@ -1161,7 +1135,6 @@ namespace
 		e.offsetTime.clear();
 		e.cutOffActive = cutOffActive;
 		e.release = release;
-		e.noteEnd = 0;
 	}
 
 	void CseqMidiSink::reach(int track, uint32_t tick, CseqCmdIt it)
@@ -1199,13 +1172,6 @@ namespace
 
 		tieHeld = false;
 
-		// As at the plain-note site: only a segment the writer accepts sounds
-		// in the .mid.
-		if ((end > tieStart) && (tieVel > 0) && (tieVel <= 127))
-		{
-			e.noteEnd = max(e.noteEnd, end);
-		}
-
 		if ((end > tieStart)
 			&& !smfInsertNote(smf, tieStart, channelOf[track], track, tieKey, tieVel, end - tieStart)
 			&& (tieVel > 127))
@@ -1224,19 +1190,14 @@ namespace
 	}
 
 	// The track has reached Fin: the console closes it and releases every note
-	// it is still sounding, at this tick. Each note the run wrote without
-	// waiting for it that would still sound now ends here instead, and the
-	// run's latest note end comes down with them. A note that began in this very
-	// tick keeps one tick: a note-off written at its own note-on tick sorts
-	// ahead of it and would leave it sounding. Notes that end at or before this
-	// tick, and notes of other runs, are not touched.
+	// it is still sounding, at this tick. Each note the routine wrote without
+	// waiting for it that would still sound now ends here instead. A note that
+	// began in this very tick keeps one tick: a note-off written at its own
+	// note-on tick sorts ahead of it and would leave it sounding. Notes that end
+	// at or before this tick, and notes of earlier routines, are not touched.
 	void CseqMidiSink::releaseNotesAtFin(int track, uint32_t absTime)
 	{
-		TrackEmit& e = emit[track];
-		const vector<UnwaitedNote>& unwaitedNotes = e.unwaitedNotes;
-
-		bool released = false;
-		uint32_t latestEnd = 0;
+		const vector<UnwaitedNote>& unwaitedNotes = emit[track].unwaitedNotes;
 
 		for (const UnwaitedNote& note : unwaitedNotes)
 		{
@@ -1246,20 +1207,11 @@ namespace
 			}
 
 			uint32_t newEnd = max(absTime, note.start + 1);
-			uint32_t endNow = note.end;
 
-			if ((newEnd < note.end) && smfMoveNoteEnd(smf, track, note.channel, note.key, note.end, newEnd))
+			if (newEnd < note.end)
 			{
-				endNow = newEnd;
+				smfMoveNoteEnd(smf, track, note.channel, note.key, note.end, newEnd);
 			}
-
-			latestEnd = max(latestEnd, endNow);
-			released = true;
-		}
-
-		if (released)
-		{
-			e.noteEnd = latestEnd;
 		}
 	}
 
@@ -1267,7 +1219,7 @@ namespace
 	{
 		// The format's whole-song loop. A MIDI file cannot loop on
 		// its own, so mark the loop span (target..here) with
-		// "loopStart"/"loopEnd"; the walk ends the track instead of
+		// "loopStart"/"loopEnd"; the VM ends the track instead of
 		// following the jump.
 		uint32_t target = jump->second.Args[0];
 
@@ -1288,11 +1240,6 @@ namespace
 		smfSetEndTimingOfTrack(smf, track, maxEndTick[track]);
 	}
 
-	uint32_t CseqMidiSink::runNoteEnd(int track) const
-	{
-		return emit[track].noteEnd;
-	}
-
 	void CseqMidiSink::openUnallocated(uint32_t pos)
 	{
 		Ctx.Warning(pos, "OpenTrack to a track the sound does not allocate; track not converted (the console does not play it)",
@@ -1303,12 +1250,6 @@ namespace
 	{
 		Ctx.Warning(pos, "more than 256 track opens in one sequence; this one is not converted",
 			"track opens beyond the per-sequence limit (not converted)");
-	}
-
-	void CseqMidiSink::openOverlap(uint32_t pos)
-	{
-		Ctx.Warning(pos, "OpenTrack restarts a track whose earlier part is already converted past this tick; the two overlap in the .mid",
-			"OpenTrack restarts that overlap an earlier part of the same track");
 	}
 
 	void CseqMidiSink::openIndexRange(uint32_t pos)
@@ -1445,10 +1386,9 @@ namespace
 					// that 0x88's tick is written only up to it -- but never down
 					// to nothing: a note-off at its own note-on tick sorts ahead of
 					// it. The comparison is unsigned so a cut-off beyond the int32
-					// range cannot turn into a negative length. The note-wait
-					// advance below still uses the full length, like the engine's
-					// wait counter; the check at the top of the loop then ends the
-					// run at the cut-off.
+					// range cannot turn into a negative length. The track's wait
+					// still uses the full length, like the engine's wait counter;
+					// the 0x88 then ends the routine.
 					int32_t emitLen = len;
 
 					if (runCutOffActive && (emitLen > 0))
@@ -1459,13 +1399,6 @@ namespace
 						{
 							emitLen = static_cast<int32_t>(room);
 						}
-					}
-
-					// Only a note the writer accepts sounds in the .mid: velocity
-					// 0 writes nothing and one above 127 is dropped below.
-					if ((i->second.Args[0] > 0) && (i->second.Args[0] <= 127))
-					{
-						e.noteEnd = max(e.noteEnd, absTime + static_cast<uint32_t>(emitLen));
 					}
 
 					const bool written = smfInsertNote(smf, absTime, chan, track, i->second.Cmd, i->second.Args[0], emitLen);
@@ -1495,7 +1428,7 @@ namespace
 			}
 			else if (i->second.Cmd == 0x80)
 			{
-				// Rest: the walk advances track time by the resolved wait (Args[0]
+				// Rest: the VM advances track time by the resolved wait (Args[0]
 				// may be a Var read). A negative s16 wait is meaningless -- it
 				// counts as 0.
 				if (arg < 0)
@@ -1530,8 +1463,8 @@ namespace
 			}
 			else if ((i->second.Cmd == 0x88) || (i->second.Cmd == 0x89) || (i->second.Cmd == 0x8A))
 			{
-				// OpenTrack, Jump, Call: the walk's (see Cseq::Export), with the
-				// OpenTrack notices.
+				// OpenTrack, Jump, Call: the VM's (its open notices are
+				// CseqExportDriver's).
 			}
 			else if (i->second.Cmd == 0xB0)
 			{
@@ -1652,7 +1585,7 @@ namespace
 			}
 			else if (i->second.Cmd == 0xC7)
 			{
-				// Note-wait: the walk latches the flag and hands it to every command.
+				// Note-wait: the VM latches the flag and hands it to every command.
 			}
 			else if (i->second.Cmd == 0xC8)
 			{
@@ -2047,7 +1980,7 @@ namespace
 			}
 			else if ((i->second.Cmd == 0xFD) || (i->second.Cmd == 0xFE) || (i->second.Cmd == 0xFF))
 			{
-				// Return, AllocTrack, Fin: the walk's (Fin releases its notes
+				// Return, AllocTrack, Fin: the VM's (Fin releases its notes
 				// through releaseNotesAtFin).
 			}
 			else
@@ -2064,7 +1997,7 @@ namespace
 		else
 		{
 			// Extended (0xF0-prefixed) command space. The variable and comparison
-			// ops (0x80-0x95) execute in the walk's convert-time VM; the mod2-4
+			// ops (0x80-0x95) execute in the sequencing VM; the mod2-4
 			// multi-LFO family (0xA0-0xB1, 0xE1-0xE6; zero corpus occurrences) and
 			// userproc (0xE0) drop with a notice, served by the name table below
 			// (in CtrCafe byte order) alongside the unknown catch-all.
@@ -2072,7 +2005,7 @@ namespace
 
 			if (((ext >= 0x80) && (ext <= 0x8B)) || ((ext >= 0x90) && (ext <= 0x95)))
 			{
-				// The variable and comparison ops: the walk's.
+				// The variable and comparison ops: the VM's.
 			}
 			else
 			{
@@ -2118,6 +2051,502 @@ namespace
 			}
 		}
 	}
+
+	// One event of a VM run that decides how a routine ends: an open of a track
+	// (with what it came to) or a track stopping.
+	struct SeqEvent
+	{
+		bool isOpen = false;
+		uint64_t tick = 0;
+		int track = 0;              // the open's target, or the track that stopped
+		int opener = -1;            // opens: the track that executed the 0x88 (-1 for the start)
+		uint32_t offset = 0;        // opens: where the target is opened
+		SeqVmOpenOutcome outcome = SeqVmOpenOutcome::Initial;
+		bool targetFinished = false;
+		SeqVmStop why = SeqVmStop::Fin;
+
+		static SeqEvent open(const SeqVmOpenReport& r)
+		{
+			SeqEvent e;
+			e.isOpen = true;
+			e.tick = r.tick;
+			e.track = r.target;
+			e.opener = r.opener;
+			e.offset = r.offset;
+			e.outcome = r.outcome;
+			e.targetFinished = r.targetFinished;
+			return e;
+		}
+
+		static SeqEvent stop(int track, uint64_t tick, SeqVmStop why)
+		{
+			SeqEvent e;
+			e.tick = tick;
+			e.track = track;
+			e.why = why;
+			return e;
+		}
+
+		bool operator==(const SeqEvent& o) const
+		{
+			return (isOpen == o.isOpen) && (tick == o.tick) && (track == o.track) && (opener == o.opener)
+				&& (offset == o.offset) && (outcome == o.outcome) && (targetFinished == o.targetFinished)
+				&& (why == o.why);
+		}
+
+		// Whether this open closes the routine its target is running, or was about
+		// to run: a new routine starts, or (a bad offset) the old one is stopped.
+		// An open that finds its track finished closes nothing: the console gave
+		// the track back at its Fin, and that Fin already ended its notes.
+		bool closesTarget() const
+		{
+			return isOpen && !targetFinished
+				&& ((outcome == SeqVmOpenOutcome::FirstOpen) || (outcome == SeqVmOpenOutcome::ReOpen)
+					|| (outcome == SeqVmOpenOutcome::BadOffset));
+		}
+
+		// Whether this open starts a routine.
+		bool startsRoutine() const
+		{
+			return isOpen
+				&& ((outcome == SeqVmOpenOutcome::Initial) || (outcome == SeqVmOpenOutcome::FirstOpen)
+					|| (outcome == SeqVmOpenOutcome::ReOpen));
+		}
+	};
+
+	// Pass 1 of Cseq::Export: runs the VM and writes nothing, only logging every
+	// open and every stop in the order they happen.
+	class SeqEventRecorder : public SeqVmSink
+	{
+	public:
+		vector<SeqEvent> events;
+
+		void opened(const SeqVmOpenReport& report) override
+		{
+			events.push_back(SeqEvent::open(report));
+		}
+
+		void stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt /*cmd*/) override
+		{
+			events.push_back(SeqEvent::stop(track, tick, why));
+		}
+	};
+
+	// Pass 2 of Cseq::Export: runs the VM again and turns what it reports into
+	// the .mid (through CseqMidiSink) and into the converter's notices.
+	//
+	// A routine is one execution of a track, from the open that starts it (or
+	// the sequence's start) until the track stops or a later 0x88 closes it. A
+	// note written early in a routine must already be cut at the 0x88 that will
+	// close it, so this pass takes, from pass 1's log, whether and where each
+	// routine will be closed; the VM is deterministic, so the two runs meet the
+	// same events in the same order, which is checked as they come.
+	//
+	// Under -w the warnings of one sequence are printed per track index, then per
+	// routine of that index in time order (a bad-offset open counts as one), then
+	// in the order they were raised; tag() names the routine before anything is
+	// raised.
+	class CseqExportDriver : public SeqVmSink
+	{
+	public:
+		CseqExportDriver(ParseContext& ctx, CseqMidiSink& midi, const map<uint32_t, CseqCmd>& cmds,
+			uint32_t dataOffsetIn, const vector<SeqEvent>& events);
+
+		// Called after the VM has run: every logged event must have been met.
+		void finish();
+
+		// The positions of the 0x88s that found their track finished, in the
+		// order they came.
+		const vector<uint32_t>& goneOpens() const { return gone; }
+
+		void opened(const SeqVmOpenReport& report) override;
+		void reached(int track, uint64_t tick, SeqVmCmdIt cmd) override;
+		void executed(const SeqVmExec& exec) override;
+		void diag(int track, uint64_t tick, SeqVmCmdIt cmd, SeqVmDiag kind, int32_t detail) override;
+		void stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt cmd) override;
+
+	private:
+		// The routine a track index is running, or last ran.
+		struct Routine
+		{
+			uint32_t ordinal = 0;       // its place among the index's routines (the -w tag)
+			bool live = false;          // started and not yet stopped or closed
+			bool executed = false;      // reached at least one command
+
+			// The routine's last command was a note it waits for, or a rest, and
+			// the track is waiting it out (see closeRoutine).
+			bool offEndPending = false;
+			uint32_t offEndTick = 0;
+		};
+
+		uint32_t pos(SeqVmCmdIt it) const { return dataOffset + 8 + it->first; }
+		void tag(int track) { Ctx.SetWarningTag(static_cast<uint32_t>(track), routines[track].ordinal); }
+		void match(const SeqEvent& e);
+		void closeRoutine(const SeqVmOpenReport& report);
+		void endRoutine(int track, uint32_t endTick);
+
+		ParseContext& Ctx;
+		CseqMidiSink& sink;
+		const map<uint32_t, CseqCmd>& commands;
+		uint32_t dataOffset;
+
+		const vector<SeqEvent>& log;
+		size_t logPos = 0;
+		bool diverged = false;
+
+		// Per logged event that starts a routine: whether a later 0x88 closes it,
+		// and that 0x88's tick.
+		vector<pair<bool, uint32_t>> cutOff;
+
+		Routine routines[16];
+		uint32_t nextOrdinal[16] = { 0 };
+
+		// Whether the index has already spent its execution budget.
+		bool budgetSpent[16] = { false };
+
+		vector<uint32_t> gone;
+	};
+
+	CseqExportDriver::CseqExportDriver(ParseContext& ctx, CseqMidiSink& midi, const map<uint32_t, CseqCmd>& cmds,
+		uint32_t dataOffsetIn, const vector<SeqEvent>& events)
+		: Ctx(ctx), sink(midi), commands(cmds), dataOffset(dataOffsetIn), log(events), cutOff(events.size(), { false, 0u })
+	{
+		// A routine's cut-off is the next open of its index, in the order the
+		// opens happen, that closes it.
+		bool closerKnown[16] = { false };
+		uint32_t closerTick[16] = { 0 };
+
+		for (size_t k = events.size(); k-- > 0; )
+		{
+			const SeqEvent& e = events[k];
+
+			if (!e.isOpen || (e.track < 0) || (e.track >= 16))
+			{
+				continue;
+			}
+
+			if (e.startsRoutine())
+			{
+				cutOff[k] = { closerKnown[e.track], closerTick[e.track] };
+			}
+
+			if (e.closesTarget())
+			{
+				closerKnown[e.track] = true;
+				closerTick[e.track] = static_cast<uint32_t>(e.tick);
+			}
+		}
+	}
+
+	// Pass 2 must meet pass 1's events in pass 1's order. Should it ever not, the
+	// cut-offs taken from the log no longer belong to the routines they would be
+	// applied to, so none is applied from then on, and the .mid is still written.
+	// What the log gives is foreknowledge only: where to clip a note as it is
+	// written. A routine's close (its tie, its end tick) is always taken from
+	// the open pass 2 itself meets, with or without a usable log, so after a
+	// mismatch a re-opened track still ends there and only its notes run long.
+	void CseqExportDriver::match(const SeqEvent& e)
+	{
+		if (diverged)
+		{
+			return;
+		}
+
+		if ((logPos < log.size()) && (log[logPos] == e))
+		{
+			++logPos;
+			return;
+		}
+
+		diverged = true;
+
+		Ctx.Warning(dataOffset + 8, "the two runs of the sequencing VM disagree; OpenTrack cut-offs not applied",
+			"internal: sequencing VM runs disagreed (OpenTrack cut-offs not applied)");
+	}
+
+	void CseqExportDriver::finish()
+	{
+		if (!diverged && (logPos != log.size()))
+		{
+			diverged = true;
+
+			Ctx.Warning(dataOffset + 8, "the two runs of the sequencing VM disagree; OpenTrack cut-offs not applied",
+				"internal: sequencing VM runs disagreed (OpenTrack cut-offs not applied)");
+		}
+	}
+
+	// An open (ReOpen, a bad offset, or a FirstOpen of a track that has not run
+	// yet) ends the routine its target is running. The console closes the track
+	// at the 0x88, releasing every note it is sounding, so a held tie closes at
+	// the 0x88's tick (one tick later if it only began there: a note-off written
+	// at its own note-on tick sorts ahead of it and leaves the note sounding),
+	// and the routine ends at the tick the new routine starts: the 0x88's tick
+	// for a higher index, the next tick for a lower one, which the console has
+	// already visited in this tick. A routine that never reached a command
+	// writes nothing and ends nothing.
+	void CseqExportDriver::closeRoutine(const SeqVmOpenReport& report)
+	{
+		Routine& r = routines[report.target];
+
+		if (r.live && r.executed)
+		{
+			const uint32_t release = static_cast<uint32_t>(report.tick);
+			uint32_t endTick = release + ((report.target < report.opener) ? 1u : 0u);
+
+			Ctx.SetWarningTag(static_cast<uint32_t>(report.target), r.ordinal);
+
+			// A routine whose last command was a note it waits for, or a rest,
+			// ends at the tick that wait runs out, also when the 0x88 closes it
+			// sooner: the tie closes there too, and the track's end timing covers
+			// it. That is the end the .mid's track bookkeeping records for a track
+			// that runs off the end of the data; only the notes are cut at the
+			// 0x88.
+			if (r.offEndPending)
+			{
+				endTick = r.offEndTick;
+				sink.closeTie(report.target, endTick);
+			}
+			else
+			{
+				sink.closeTieAtRelease(report.target, release);
+			}
+
+			sink.foldEnd(report.target, endTick);
+			sink.setEndTiming(report.target);
+		}
+
+		r.live = false;
+	}
+
+	// A routine stopped at endTick: a held tie closes there, and the index's SMF
+	// track end timing covers it.
+	void CseqExportDriver::endRoutine(int track, uint32_t endTick)
+	{
+		Routine& r = routines[track];
+
+		if (r.live && r.executed)
+		{
+			sink.closeTie(track, endTick);
+			sink.foldEnd(track, endTick);
+			sink.setEndTiming(track);
+		}
+
+		r.live = false;
+	}
+
+	void CseqExportDriver::opened(const SeqVmOpenReport& report)
+	{
+		const size_t at = logPos;
+
+		match(SeqEvent::open(report));
+
+		switch (report.outcome)
+		{
+			case SeqVmOpenOutcome::Initial:
+			case SeqVmOpenOutcome::FirstOpen:
+			case SeqVmOpenOutcome::ReOpen:
+			{
+				closeRoutine(report);
+
+				Routine& r = routines[report.target];
+
+				r.ordinal = nextOrdinal[report.target]++;
+				r.live = true;
+				r.executed = false;
+				r.offEndPending = false;
+
+				const bool cut = !diverged && cutOff[at].first;
+
+				sink.beginRun(report.target, cut, cut ? cutOff[at].second : 0u);
+				break;
+			}
+
+			case SeqVmOpenOutcome::BadOffset:
+				// An OpenTrack whose target is not a command boundary (malformed
+				// input only) starts nothing, and stops what its track was running.
+				closeRoutine(report);
+
+				Ctx.SetWarningTag(static_cast<uint32_t>(report.target), nextOrdinal[report.target]++);
+				sink.openBadOffset(dataOffset + 8 + report.offset);
+				break;
+
+			case SeqVmOpenOutcome::Gone:
+				// Said after the run, once the sequence's other notices are out.
+				gone.push_back(pos(report.openCmd));
+				break;
+
+			case SeqVmOpenOutcome::Unallocated:
+				tag(report.opener);
+				sink.openUnallocated(pos(report.openCmd));
+				break;
+
+			case SeqVmOpenOutcome::CapRefused:
+				tag(report.opener);
+				sink.openCapRefused(pos(report.openCmd));
+				break;
+
+			case SeqVmOpenOutcome::IndexRange:
+				tag(report.opener);
+				sink.openIndexRange(pos(report.openCmd));
+				break;
+		}
+	}
+
+	void CseqExportDriver::reached(int track, uint64_t tick, SeqVmCmdIt cmd)
+	{
+		Routine& r = routines[track];
+
+		tag(track);
+
+		r.executed = true;
+		r.offEndPending = false;
+
+		sink.reach(track, static_cast<uint32_t>(tick), cmd);
+	}
+
+	void CseqExportDriver::executed(const SeqVmExec& exec)
+	{
+		const uint32_t tick = static_cast<uint32_t>(exec.tick);
+		const CseqCmd& cmd = exec.cmd->second;
+
+		tag(exec.track);
+
+		sink.command(exec.track, tick, exec.cmd, exec.primary, exec.noteWait);
+
+		// The last command of the data, if the track waits on it, leaves the
+		// track to run off the end once the wait runs out (see closeRoutine).
+		if (!cmd.Extended && (next(exec.cmd) == commands.end()) && (exec.primary > 0)
+			&& (((cmd.Cmd < 0x80) && exec.noteWait) || (cmd.Cmd == 0x80)))
+		{
+			routines[exec.track].offEndPending = true;
+			routines[exec.track].offEndTick = tick + static_cast<uint32_t>(exec.primary);
+		}
+	}
+
+	void CseqExportDriver::diag(int track, uint64_t /*tick*/, SeqVmCmdIt cmd, SeqVmDiag kind, int32_t detail)
+	{
+		const uint32_t here = pos(cmd);
+
+		tag(track);
+
+		switch (kind)
+		{
+			case SeqVmDiag::VarIndexDrop:
+			case SeqVmDiag::VarOpIndexRange:
+				Ctx.Warning(here, "variable index out of range; command dropped",
+					"variable index out of range (command dropped)");
+				break;
+
+			case SeqVmDiag::VarUnwritten:
+			{
+				// A read of a slot the sequence never wrote is where the init-0
+				// stand-in does its work (on hardware the game seeds such slots).
+				char msg[80];
+				snprintf(msg, sizeof(msg),
+					"variable %d read before any write; converter default %d stands in", detail, kVarInit);
+				Ctx.Warning(here, msg,
+					"variables read before any write (converter init-0 default)");
+				break;
+			}
+
+			case SeqVmDiag::RndMidpoint:
+				Ctx.Warning(here, "Rnd argument approximated by its range midpoint",
+					"Rnd-valued arguments approximated (range midpoint)");
+				break;
+
+			case SeqVmDiag::DivZero:
+				Ctx.Warning(here, "divvar by zero; variable left unchanged",
+					"variable divide/modulo by zero (skipped)");
+				break;
+
+			case SeqVmDiag::ModZero:
+				Ctx.Warning(here, "modvar by zero; variable left unchanged",
+					"variable divide/modulo by zero (skipped)");
+				break;
+
+			case SeqVmDiag::Randvar:
+				Ctx.Warning(here, "randvar approximated by the operand midpoint (VM is PRNG-free)",
+					"randvar approximated (operand midpoint)");
+				break;
+
+			case SeqVmDiag::JumpTargetMissing:
+				Ctx.Warning(here, "jump target out of range; jump ignored",
+					"jump targets out of range (jump ignored)");
+				break;
+
+			case SeqVmDiag::CondRetakeUnchanged:
+				Ctx.Warning(here, "conditional backward jump with unchanged state; loop not repeated (spin-wait broken out)",
+					"conditional loops broken (unchanged state / spin-wait)");
+				break;
+
+			case SeqVmDiag::CondRetakeBudget:
+				Ctx.Warning(here, "conditional loop exceeded the revisit budget; loop broken",
+					"conditional loops broken (revisit budget exhausted)");
+				break;
+
+			case SeqVmDiag::CallTargetMissing:
+				Ctx.Warning(here, "call target out of range; call ignored",
+					"call targets out of range (call ignored)");
+				break;
+
+			case SeqVmDiag::RerollExitTaken:
+				Ctx.Warning(here, "re-roll loop exit taken once (sequence-rolled condition always clears on hardware)",
+					"re-roll loop exits taken once (PRNG-free stand-in never clears them)");
+				break;
+		}
+	}
+
+	void CseqExportDriver::stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt cmd)
+	{
+		const uint32_t endTick = static_cast<uint32_t>(tick);
+
+		match(SeqEvent::stop(track, tick, why));
+
+		tag(track);
+
+		switch (why)
+		{
+			case SeqVmStop::Fin:
+				sink.releaseNotesAtFin(track, endTick);
+				break;
+
+			case SeqVmStop::LoopBack:
+				sink.wholeSongLoop(track, endTick, cmd);
+				break;
+
+			case SeqVmStop::StrayReturn:
+				// A Return with no matching Call. These archives pack many
+				// sequence entries into one shared bank, and an entry's start
+				// offset often lands on a helper subroutine that ends in Return.
+				// The track ends there, and unlike a Fin it leaves the notes it is
+				// sounding at their written lengths, as the player does at the
+				// same spot: this is where the conversion stops, not where the
+				// console closes the track.
+				Ctx.Warning(pos(cmd), "Return with empty call stack; ending track");
+				break;
+
+			case SeqVmStop::ExecBudget:
+				// The budget is the index's, across its re-opens: it is said once,
+				// at the command that tripped it, and a later routine of the index
+				// converts nothing.
+				if ((cmd != commands.end()) && !budgetSpent[track])
+				{
+					sink.reach(track, endTick, cmd);
+					routines[track].executed = true;
+
+					Ctx.Warning(pos(cmd), "track exceeded the execution budget (likely a call cycle); ending track",
+						"track execution budget exceeded (track ended)");
+				}
+
+				budgetSpent[track] = true;
+				break;
+
+			case SeqVmStop::RanOffEnd:
+				break;
+		}
+
+		endRoutine(track, endTick);
+	}
 }
 
 bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
@@ -2126,1168 +2555,65 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	// held to this sequence's own buffer.
 	ParseContext::ReaderScope reading(Ctx, Frame);
 
-	// The parsed command map plus DataOffset are the whole input to the emit
-	// walk; Data is never read here. Every diagnostic below locates via stored
-	// offsets (DataOffset + 8 + the command's own offset), so its AT POSITION is
-	// the true DATA-relative offset with no pointer to resolve and no dependence
-	// on which frames are live (the group-resident/deferred case included).
-	auto& commands = Commands;
-	uint32_t dataOffset = DataOffset;
+	// The parsed command map plus DataOffset are the whole input; Data is never
+	// read here. Every diagnostic locates via stored offsets (DataOffset + 8 +
+	// the command's own offset), so its AT POSITION is the true DATA-relative
+	// offset with no pointer to resolve and no dependence on which frames are
+	// live (the group-resident/deferred case included).
+	const map<uint32_t, CseqCmd>& commands = Commands;
+	const uint32_t dataOffset = DataOffset;
 
-	uint32_t absTime = 0;
-	uint8_t track = 0;
-	// Note-wait starts ON: the engine default (NW4R SeqTrack ctor sets
-	// noteWaitFlag = true), corroborated corpus-wide -- 92% of the corpus's
-	// explicit 0xC7 commands are DISABLES (44,349 off vs 3,654 on), i.e. the
-	// authoring tool escaping an on-default, and the no-rest tied sweeps
-	// (SE_Map_WarpstarUp*) only produce their console sound with waits.
-	// caesar shipped OFF for years, compressing every track that plays notes
-	// before an explicit 0xC7 (~112k notes across 67 archives).
-	bool noteWait = true;
-	// The convert-time variable VM. vars[] is the engine's own s16 storage (all
-	// op arithmetic wraps at 16 bits through it); the index map is
-	// RESEARCH-CONFIRMED: 0-15 player-local, 16-31 global, 32-47 track-local.
-	// Player/global slots persist across the sequential track walk (globals are
-	// static on hardware; the sequential visibility of writes is the
-	// deterministic stand-in for concurrent tracks), while track slots (32-47)
-	// reset per track in advanceToNextTrack (SeqTrack::InitParam). varWritten
-	// tracks which slots the sequence itself has written, so a read of a slot the
-	// game would have seeded externally is surfaced honestly (init-0 stands in).
-	// cmpFlag is the per-track comparison result the [If] gate reads; it starts
-	// true (NW4R MmlSeqTrack ctor) and is written only by the six comparisons.
-	int16_t vars[48];
+	// The VM begins at this entry's start offset within the shared bank. If it
+	// does not land on a command boundary (a malformed offset, or an archive
+	// that stores it differently), the VM starts from the top rather than skip
+	// the sequence.
+	auto first = commands.find(startOffset);
 
-	for (int32_t v = 0; v < 48; ++v)
-	{
-		vars[v] = kVarInit;
-	}
-
-	bool varWritten[48] = { false };
-	bool cmpFlag = true;
-	// Bumped only when VM state actually changes (a var write that changes the
-	// stored value or flips varWritten, or a cmpFlag flip). offsetVersion stamps
-	// the vmVersion in force when each offset was last reached, beside offsetTime;
-	// together they let a conditional backward jump tell a still-counting loop
-	// (state moved since the target ran) from a spin-wait (state unchanged).
-	uint64_t vmVersion = 0;
-	map<uint32_t, uint64_t> offsetVersion;
-	// Conditional-loop budgets: revisits taken per jump-site, cleared at every
-	// run; and total commands executed by this track index, carried across its
-	// runs through indexExecs (see advanceToNextTrack).
-	map<uint32_t, uint32_t> condRetakes;
-	uint32_t trackExecs = 0;
-	// Re-roll loop escape bookkeeping. A common SE idiom is a self-contained RNG
-	// wait loop -- randvar, compare, [If]-jump to the play block, unconditional
-	// jump back -- which on hardware ALWAYS eventually exits (the sequence rolls
-	// its own variable until the comparison clears; Pokemon niji_sound's ambient
-	// SFX are 50 corpus files of exactly this). A PRNG-free midpoint can gate
-	// that exit off permanently, and the loop's unconditional back-jump would
-	// then read as a "whole-song loop" and end the track silent. So every
-	// [If]-jump the gate skips is recorded (offset -> target), tagged with
-	// whether the comparison that gated it read any never-written -- i.e.
-	// game-seeded -- variable: a game-driven wait (Animal Crossing's spin-wait
-	// dispatchers, 138 files) must NOT be escaped, because silence-until-the-
-	// game-acts is its real at-rest behaviour, while a sequence-internal RNG
-	// wait is escaped once at the loop-classification site (see the 0x89
-	// handler). All cleared per track.
-	map<uint32_t, pair<uint32_t, bool>> gatedExits;   // jump offset -> (target, gameDriven)
-	set<uint32_t> gatedExitUsed;
-	bool lastCmpGameDriven = false;
-	// Set by any handler that redirects the walk (jump, call, return, track
-	// change) so the loop lands on the freshly-found command instead of stepping
-	// past it. This replaces the old "find(target); --i;" idiom, which was
-	// undefined behaviour whenever the target was the first command (offset 0) --
-	// exactly the case for the note blocks these dispatchers jump into.
-	bool redirected = false;
-
-	// The run list. Every OpenTrack the walk meets becomes one run of the
-	// target index: the commands at `offset`, from `startTick`, until the run
-	// ends or the same index is opened again -- which is where the console
-	// closes that track (releasing every note it is sounding) and restarts it
-	// at the new offset, parameters untouched.
-	// The start tick follows the console's tick rule: the same tick as the
-	// open for a higher index (that track is visited later within the tick),
-	// the next tick for a lower one (already visited; what it was running did
-	// execute this tick). The walk converts one run at a time, in (index,
-	// start tick, list position) order; the list only grows, so a run's
-	// position is its discovery order. The walk's own track 0 is run 0.
-	enum class RunState { Pending, Walking, Finished };
-
-	struct TrackRun
-	{
-		uint8_t index = 0;
-		uint32_t offset = 0;
-		uint32_t startTick = 0;
-		RunState state = RunState::Pending;
-		uint32_t endTick = 0;   // meaningful once state == Finished
-		uint32_t openPos = 0;   // DATA-relative position of the 0x88 that recorded it
-		bool walked = false;    // the walk started it (it was not skipped or cut before its first tick)
-		// The tick of the 0x88 itself. The console releases what the index is
-		// sounding there, which for a lower index is one tick before the new run
-		// executes anything (startTick).
-		uint32_t releaseTick = 0;
-		uint32_t noteEnd = 0;   // the latest tick any note this run wrote sounds to
-		// The run ended at its own Fin (not at a cut-off, a loop-back or a
-		// budget). The console gives a track that reaches Fin back, and no later
-		// 0x88 can open that index again.
-		bool endedAtFin = false;
-		// The open behind this run found no track (its index had reached Fin).
-		// The run is not converted and, unlike every other recorded open, it
-		// closed nothing on the console, so it is no cut-off for a run that
-		// starts walking after it was refused. (A run still pending counts as a
-		// cut-off: it is refused only if the run before it reached its Fin
-		// first, and then that run was not cut by it anyway.) Decided when the
-		// run comes up, and undone if the walk later meets an earlier open of
-		// the index, which may be what kept the track alive (see the 0x88 arm);
-		// the notice is therefore raised after the walk.
-		bool gone = false;
-	};
-
-	vector<TrackRun> trackRuns;
-	size_t currentRun = 0;
-
-	// What a track keeps through a re-open. The console initialises a track's
-	// parameters once, when the sound starts; a 0x88 to a running track closes
-	// it, moves its read position and opens it again, which resets only the
-	// parse state (the wait, the note-finish wait and the call stack; this walk
-	// has no note-finish wait to reset). Seen on the console (battery
-	// v5, 2026-11-27): a track set to volume 40 and pan 0 kept both. So the
-	// track-scoped state of the walk is saved per index when one of its runs
-	// ends and picked up by its next run; in the .mid the runs of an index
-	// share a channel, whose state carries over the same way. The hand-off
-	// follows the walk's order, which is time order except for a re-open the
-	// walk discovers late (the case the overlap notice reports): such a run
-	// starts from what a later one left.
-	// The MIDI side of a track (its pan terms, modulation, tie mode) is kept
-	// per index for the whole sequence in CseqMidiSink, which comes to the same
-	// hand-off: only a run of the index changes it.
-	struct TrackKept
-	{
-		bool valid = false;
-		bool noteWait = true;
-		int16_t vars[16] = { 0 };
-		bool varWritten[16] = { false };
-		bool cmpFlag = true;
-		bool lastCmpGameDriven = false;
-	};
-
-	TrackKept kept[16];
-	// Commands executed so far by every run of each index. The execution
-	// budget is per index, not per run: a track that is opened again carries on
-	// counting, so re-opening a runaway track cannot buy it a fresh budget and
-	// the walk's worst case stays sixteen budgets however many runs it records.
-	uint32_t indexExecs[16] = { 0 };
-	// The cut-off of the run being walked: the tick the next run of the same
-	// index starts, from which this one executes nothing more; and the tick of
-	// the 0x88 behind it (the same tick, or the one before for an open issued by
-	// a higher index), where the console releases what this run is sounding.
-	// False = no later run of this index is recorded, so the run ends only
-	// where it ends.
-	bool runCutOffActive = false;
-	uint32_t runCutOff = 0;
-	uint32_t runRelease = 0;
-	stack<uint32_t> sp;
-	[[maybe_unused]] bool trackEnabled[16] = { false };
-
-	// Absolute MIDI time at which each command offset was reached in the current
-	// track, so an unconditional backward jump can place its loop-start marker at
-	// the tick where the loop target originally played (and, for a conditional
-	// backward jump, so offsetVersion has a companion key). Cleared at every
-	// track boundary.
-	map<uint32_t, uint32_t> offsetTime;
-
-	// Begin at this entry's start offset within the shared bank. If it does not
-	// land on a command boundary (a malformed offset, or an archive that stores
-	// it differently), fall back to the top rather than skip the sequence.
-	auto i = commands.find(startOffset);
-
-	if (i == commands.end())
+	if (first == commands.end())
 	{
 		if (startOffset != 0)
 		{
 			Ctx.Warning(dataOffset + 8, "sequence start offset is not a command boundary; starting from the top");
 		}
 
-		i = commands.begin();
+		first = commands.begin();
 	}
 
-	// The walk's own start is the first run: track 0, from the entry offset, at
-	// tick 0, being walked. (Its offset is never read: the run is already
-	// started, and an empty command map leaves i with nothing to name.)
-	trackRuns.push_back({ 0, startOffset, 0, RunState::Walking, 0, dataOffset + 8, true });
+	// The SMF and the channel map for this entry (from the resolved start).
+	CseqMidiSink sink(Ctx, commands, dataOffset, (first != commands.end()) ? first->first : startOffset, allocMask);
 
-	// The MIDI side: the SMF, the channel map for this entry (from i->first, the
-	// resolved start), and the per-index emission state. Run 0 is already walking.
-	CseqMidiSink sink(Ctx, commands, dataOffset, i->first, allocMask);
+	// Pass 1: learn how every routine ends.
+	SeqEventRecorder recorder;
 
-	sink.beginRun(0, false, 0);
-
-	// Mark a run finished at `endTick` and fold that tick into its index's
-	// end-tick maximum, which is what that index's SMF track end timing is set
-	// from.
-	auto finishRun = [&](size_t run, uint32_t endTick)
 	{
-		trackRuns[run].state = RunState::Finished;
-		trackRuns[run].endTick = endTick;
+		SeqVm vm(commands, allocMask, SeqVmPolicy::exporter(), recorder);
 
-		sink.foldEnd(trackRuns[run].index, endTick);
-	};
-
-	// End the current run and start the next pending one. A run is one
-	// execution of one track: from the OpenTrack that started it (or the
-	// sequence's entry) until the track ends here -- Fin (0xFF), a whole-song
-	// loop's loop-back, a stray Return, the execution budget, or the run's
-	// cut-off (this index opened again, which closes and restarts the track on
-	// the console). Returns false when no run remains, i.e. the whole sequence
-	// has finished and the caller should stop the walk. A tie segment still
-	// sounding closes at the run's end tick, exactly where the hardware
-	// releases it.
-	auto advanceToNextTrack = [&]() -> bool
-	{
-		sink.closeTie(track, absTime);
-
-		trackRuns[currentRun].noteEnd = sink.runNoteEnd(track);
-
-		finishRun(currentRun, absTime);
-
-		sink.setEndTiming(track);
-
-		indexExecs[track] = trackExecs;
-
+		if (vm.start(startOffset))
 		{
-			TrackKept& k = kept[track];
-
-			k.valid = true;
-			k.noteWait = noteWait;
-			k.cmpFlag = cmpFlag;
-			k.lastCmpGameDriven = lastCmpGameDriven;
-
-			for (int32_t v = 0; v < 16; ++v)
-			{
-				k.vars[v] = vars[32 + v];
-				k.varWritten[v] = varWritten[32 + v];
-			}
-		}
-
-		while (true)
-		{
-			// The next run is the pending one with the lowest (index, start
-			// tick, list position), in that order of precedence. Player and
-			// global variables persist across the walk, so the order can change
-			// output; index-first keeps the old walk order for every sequence
-			// the one-offset-per-index model already converted correctly.
-			size_t best = trackRuns.size();
-
-			for (size_t k = 0; k < trackRuns.size(); ++k)
-			{
-				if (trackRuns[k].state != RunState::Pending)
-				{
-					continue;
-				}
-
-				if ((best == trackRuns.size())
-					|| (trackRuns[k].index < trackRuns[best].index)
-					|| ((trackRuns[k].index == trackRuns[best].index)
-						&& (trackRuns[k].startTick < trackRuns[best].startTick)))
-				{
-					best = k;
-				}
-			}
-
-			if (best == trackRuns.size())
-			{
-				return false;
-			}
-
-			// An OpenTrack whose target is not a command boundary (malformed
-			// input only) cannot be started. Skip that one run and say so:
-			// handing the walk an end iterator would stop it here and drop
-			// every later run without a word.
-			auto next = commands.find(trackRuns[best].offset);
-
-			if (next == commands.end())
-			{
-				sink.openBadOffset(dataOffset + 8 + trackRuns[best].offset);
-
-				finishRun(best, trackRuns[best].startTick);
-
-				continue;
-			}
-
-			// A track that has reached Fin is gone: the console's player loop
-			// closes it and gives the track object back, and a 0x88 to that index
-			// then finds no track, like an index the mask never allocated (seen
-			// on the console, battery v4, 2026-11-27). An open that runs in the
-			// very tick of that Fin still finds the track, because it can only
-			// have been issued by a lower index, which the console visits first;
-			// its run has that tick as its start tick, hence the strict
-			// comparison. Such a run is not converted, and it cuts nothing.
-			//
-			// The run that decides is the one this open would have found: the
-			// converted run of the index that started last, at or before this
-			// one. An earlier run that reached its own Fin in the walk does not
-			// count when a later one took the track over first (a re-open by a
-			// higher index is found only after the earlier run was walked to its
-			// end, see the run list above).
-			size_t found = trackRuns.size();
-
-			for (size_t k = 0; k < trackRuns.size(); ++k)
-			{
-				if ((k != best) && (trackRuns[k].index == trackRuns[best].index) && trackRuns[k].walked
-					&& (trackRuns[k].startTick <= trackRuns[best].startTick)
-					&& ((found == trackRuns.size()) || (trackRuns[k].startTick >= trackRuns[found].startTick)))
-				{
-					found = k;
-				}
-			}
-
-			const bool trackGone = (found != trackRuns.size()) && trackRuns[found].endedAtFin
-				&& (trackRuns[found].endTick < trackRuns[best].startTick);
-
-			if (trackGone)
-			{
-				// The run ends where it would have begun and does not move its
-				// SMF track's end: nothing of it sounds.
-				trackRuns[best].state = RunState::Finished;
-				trackRuns[best].endTick = trackRuns[best].startTick;
-				trackRuns[best].gone = true;
-
-				continue;
-			}
-
-			// An index that has already spent its execution budget (the notice
-			// was raised when it did) converts nothing more.
-			if (indexExecs[trackRuns[best].index] > kTrackExecBudget)
-			{
-				finishRun(best, trackRuns[best].startTick);
-
-				continue;
-			}
-
-			// The run's cut-off: the earliest later run of the same index --
-			// later start tick, or the same start tick and later in the list.
-			// Pending or finished, on or off a command boundary: any recorded
-			// open closes the track on the console, converted or not -- except
-			// one that found no track (gone), which closed nothing.
-			runCutOffActive = false;
-			runCutOff = 0;
-			runRelease = 0;
-
-			for (size_t k = 0; k < trackRuns.size(); ++k)
-			{
-				if ((k == best) || (trackRuns[k].index != trackRuns[best].index) || trackRuns[k].gone)
-				{
-					continue;
-				}
-
-				bool later = (trackRuns[k].startTick > trackRuns[best].startTick)
-					|| ((trackRuns[k].startTick == trackRuns[best].startTick) && (k > best));
-
-				if (!later)
-				{
-					continue;
-				}
-
-				if (!runCutOffActive || (trackRuns[k].startTick < runCutOff))
-				{
-					runCutOff = trackRuns[k].startTick;
-				}
-
-				if (!runCutOffActive || (trackRuns[k].releaseTick < runRelease))
-				{
-					runRelease = trackRuns[k].releaseTick;
-				}
-
-				runCutOffActive = true;
-			}
-
-			// A cut-off at or before the run's own start tick leaves it no tick
-			// to execute a command in (the index was re-opened in the very tick
-			// the run starts): it converts nothing.
-			if (runCutOffActive && (runCutOff <= trackRuns[best].startTick))
-			{
-				finishRun(best, trackRuns[best].startTick);
-
-				continue;
-			}
-
-			trackRuns[best].state = RunState::Walking;
-			trackRuns[best].walked = true;
-			currentRun = best;
-			absTime = trackRuns[best].startTick;
-			track = trackRuns[best].index;
-
-			// The track-scoped state: what an earlier run of this index left
-			// (see TrackKept), or, for an index opened for the first time, what
-			// the hardware's track init gives it (SeqTrack::InitParam): note-wait
-			// on, the 16 track-local vars at the init policy with their written
-			// flags clear, cmpFlag true (centre pan and no modulation are the MIDI
-			// side's, kept per index in the sink). Player and global vars (0-31)
-			// and their written flags persist across the walk either way.
-			const TrackKept fresh;
-			const TrackKept& from = kept[track].valid ? kept[track] : fresh;
-
-			noteWait = from.noteWait;
-			cmpFlag = from.cmpFlag;
-			lastCmpGameDriven = from.lastCmpGameDriven;
-
-			for (int32_t v = 0; v < 16; ++v)
-			{
-				vars[32 + v] = kept[track].valid ? from.vars[v] : kVarInit;
-				varWritten[32 + v] = from.varWritten[v];
-			}
-
-			// The walk's own bookkeeping belongs to the routine being walked, and
-			// so does the MIDI side's.
-			offsetVersion.clear();
-			condRetakes.clear();
-			trackExecs = indexExecs[trackRuns[best].index];
-			gatedExits.clear();
-			gatedExitUsed.clear();
-			sink.beginRun(track, runCutOffActive, runRelease);
-
-			// The engine keeps the 0x8A/0xFD call stack per track (NW4R
-			// callStack[]/callStackDepth). A run that ends inside a Call (via
-			// Fin, a whole-song loop-back, a stray Return, or its cut-off)
-			// leaves its return frame behind; if that frame carried into the
-			// next run, that run's first unbalanced Return would jump back
-			// into this code and replay it under the wrong index/channel.
-			sp = {};
-
-			offsetTime.clear();
-
-			i = next;
-			redirected = true;
-
-			return true;
-		}
-	};
-
-	while (i != commands.end())
-	{
-		// The current run's cut-off: the next run of this index starts at that
-		// tick, so the command at i does not execute and is not converted. The
-		// console closed the track at the 0x88 behind that run, releasing what
-		// it was sounding, so a still-held tie closes at that tick (one tick
-		// later if it only began there: a note-off written at its own note-on
-		// tick sorts ahead of it and leaves the note sounding). The run's end
-		// tick is the cut-off. The same recovery the execution-budget site
-		// below uses.
-		if (runCutOffActive && (absTime >= runCutOff))
-		{
-			sink.closeTieAtRelease(track, runRelease);
-
-			absTime = runCutOff;
-
-			if (!advanceToNextTrack())
-			{
-				break;
-			}
-
-			redirected = false;
-			continue;
-		}
-
-		offsetTime[i->first] = absTime;
-		offsetVersion[i->first] = vmVersion;
-
-		// DATA-relative position of the command now being emitted, for any
-		// dropped-event notice. A stored offset (DataOffset + 8 + the command's
-		// own offset), not a raw pointer -- so the diagnostic position is correct
-		// and deterministic no matter which frames are live.
-		uint32_t here = dataOffset + 8 + i->first;
-
-		// Labels and the reached tick go to the MIDI side even for a command the
-		// [If] gate below skips.
-		sink.reach(track, absTime, i);
-
-		// The per-track execution backstop. Conditional jumps are bounded by
-		// offsetTime/condRetakes and unconditional backward jumps end the track,
-		// but a Call cycle (a subroutine that reaches itself) has no such guard
-		// and recursed forever before this check. Ending the track is the same
-		// recovery every other "this track is done here" case uses.
-		if (++trackExecs > kTrackExecBudget)
-		{
-			Ctx.Warning(here, "track exceeded the execution budget (likely a call cycle); ending track",
-				"track execution budget exceeded (track ended)");
-
-			if (!advanceToNextTrack())
-			{
-				break;
-			}
-
-			redirected = false;
-			continue;
-		}
-
-		// The [If] gate. cmpFlag starts true per track and is written only by the
-		// six comparison ops, so an [If]-free stream runs exactly as before; a
-		// false flag skips the command outright -- no argument-as-value, no
-		// notice, no latch, no emission, no time advance, no redirect -- the
-		// engine's own doExecCommand = cmpFlag dispatch. DISASM-CONFIRMED against
-		// the actual 3DS binary (MiiPlaza code.bin, Parse @0x2E3B80): EVERY
-		// command is gated, INCLUDING Fin (0xFF gate @0x2E4000) and Return (0xFD
-		// tail @0x2E403C), so [If] Fin / [If] Return with a false flag keep the
-		// track playing -- real conditional-truncation behaviour. This
-		// CONTRADICTS the NW4R/Wii decomp, where MML_FIN returns FINISH outside
-		// the gate; the CTR port moved it inside. The lone exception is 0xFE
-		// alloc-track, which CTR Parse consumes (the u16 mask) regardless of the
-		// flag; caesar's latch is inert either way, so it stays ungated to mirror
-		// that byte-consumption semantics.
-		bool allocTrack = !i->second.Extended && (i->second.Cmd == 0xFE);
-
-		if ((i->second.Suffix3 == SuffixType::If) && !cmpFlag && !allocTrack)
-		{
-			// Condition false: skip. A gated command never redirects, so the walk
-			// just steps to the next command. A skipped plain jump is remembered
-			// as a potential loop exit (see gatedExits): if an unconditional
-			// backward jump later closes a loop over this offset, the gated exit
-			// is where hardware would eventually leave a re-roll loop. Gated
-			// calls are deliberately NOT recorded -- no corpus loop exits through
-			// a call, and replaying one would need a return frame the loop never
-			// pushed.
-			if (!i->second.Extended && (i->second.Cmd == 0x89) && !i->second.Args.empty())
-			{
-				gatedExits[i->first] = { static_cast<uint32_t>(i->second.Args[0]), lastCmpGameDriven };
-			}
-
-			++i;
-			continue;
-		}
-
-		// Execution-time argument resolution and the VM's read/write helpers. A
-		// Var-prefixed slot holds a variable INDEX resolved against vars[] at this
-		// instant (the whole point of the VM); a never-written slot surfaces the
-		// init-0 default; an out-of-range index is the engine's GetVariablePtr ==
-		// NULL no-op, mirrored here as a deterministic command drop.
-		bool dropCommand = false;
-
-		auto readVar = [&](int32_t idx) -> int32_t
-		{
-			// A read of a slot the sequence never wrote is where the init-0 policy
-			// does its work (on hardware the game seeds such slots externally), so
-			// surface it. Arithmetic ops that read-modify-write their own target do
-			// NOT come through here; the honest read sites are Var arguments and a
-			// comparison's target, per the VM design.
-			if (!varWritten[idx])
-			{
-				char msg[80];
-				snprintf(msg, sizeof(msg),
-					"variable %d read before any write; converter default %d stands in", idx, kVarInit);
-				Ctx.Warning(here, msg,
-					"variables read before any write (converter init-0 default)");
-			}
-
-			return vars[idx];
-		};
-
-		auto resolveArg = [&](int32_t slot) -> int32_t
-		{
-			int32_t raw = i->second.Args[slot];
-
-			if (i->second.Suffix1 == SuffixType::Var)
-			{
-				if ((raw < 0) || (raw >= 48))
-				{
-					Ctx.Warning(here, "variable index out of range; command dropped",
-						"variable index out of range (command dropped)");
-					dropCommand = true;
-
-					return 0;
-				}
-
-				return readVar(raw);
-			}
-
-			if (i->second.Suffix1 == SuffixType::Rnd)
-			{
-				Ctx.Warning(here, "Rnd argument approximated by its range midpoint",
-					"Rnd-valued arguments approximated (range midpoint)");
-
-				// The exporter's midpoint stand-in, decided here at emit rather
-				// than welded into the parsed model: the same (lo + hi) / 2 (C++
-				// truncation toward zero) over the raw bounds ReadArgs retained in
-				// Arg1Rnd. Symmetric, so the unsorted file order is irrelevant;
-				// raw (Args[slot]) is only the first bound placeholder here.
-				return (i->second.Arg1Rnd.first + i->second.Arg1Rnd.second) / 2;
-			}
-
-			return raw;
-		};
-
-		auto writeVar = [&](int32_t idx, int32_t value)
-		{
-			int16_t v = static_cast<int16_t>(value);   // s16 storage wraps at 16 bits
-
-			if ((vars[idx] != v) || !varWritten[idx])
-			{
-				vars[idx] = v;
-				varWritten[idx] = true;
-				++vmVersion;
-			}
-		};
-
-		// The command's Suffix1-governed primary argument, resolved once. Notes
-		// carry velocity in Args[0] and the resolvable length in Args[1]; the
-		// other value-carrying commands (0x80 rest, 0x81 program, the 0xB0-0xE4
-		// parameters) use Args[0]. Structural commands (OpenTrack/Jump/Call/
-		// AllocTrack), the no-argument commands, and the extended ops have no
-		// primary slot here -- the extended ops resolve their own operand inside
-		// their handler.
-		int32_t primarySlot = -1;
-
-		if (!i->second.Extended)
-		{
-			uint8_t c = i->second.Cmd;
-
-			if (c < 0x80)                        { primarySlot = 1; }
-			else if ((c == 0x80) || (c == 0x81)) { primarySlot = 0; }
-			else if ((c >= 0xB0) && (c <= 0xE4)) { primarySlot = 0; }
-		}
-
-		int32_t arg = 0;
-
-		if ((primarySlot >= 0) && (primarySlot < static_cast<int32_t>(i->second.Args.size())))
-		{
-			arg = resolveArg(primarySlot);
-		}
-
-		if (dropCommand)
-		{
-			++i;
-			continue;
-		}
-
-		// The MIDI side of the command (see CseqMidiSink::command): every
-		// executed command goes there, including the ones the walk consumes
-		// below.
-		sink.command(track, absTime, i, arg, noteWait);
-
-		if (!i->second.Extended)
-		{
-			if (i->second.Cmd < 0x80)
-			{
-				// A note: with note-wait on the track waits its resolved length
-				// (a negative length counts as 0, see the sink's notice).
-				if (noteWait)
-				{
-					absTime += max(arg, 0);
-				}
-			}
-			else if (i->second.Cmd == 0x80)
-			{
-				// Rest: advance track time by the resolved wait (a negative wait
-				// counts as 0, see the sink's notice).
-				absTime += max(arg, 0);
-			}
-			else if (i->second.Cmd == 0x88)
-			{
-				// OpenTrack: record a run of the target track (see the run list
-				// at the top of Export). On the console this closes that track
-				// if it is running, releasing every note it is sounding, and
-				// starts it at the target offset with its parameters as they
-				// were (see TrackKept) -- in this tick for a higher index, the
-				// next tick for a lower one. The track index is a full byte, but the
-				// format only has 16 tracks (the enable mask at 0xFE is 16-bit,
-				// and every track array is [16]). No real archive uses an index
-				// >= 16 (verified across the corpus), so guard the run list
-				// rather than let a malformed one reach it, and surface it like
-				// other skipped content.
-				//
-				// A track the sound's allocation mask leaves out does not exist on
-				// the console: the engine's OpenTrack arm (MiiPlaza 0x2E37E4) finds
-				// no track object and returns, so the commands at that target never
-				// run. Converting them would put notes in the .mid that the console
-				// does not play.
-				if ((i->second.Args[0] >= 0) && (i->second.Args[0] < 16)
-					&& ((allocMask & (1u << i->second.Args[0])) == 0))
-				{
-					sink.openUnallocated(here);
-				}
-				else if (i->second.Args[0] < 16)
-				{
-					// A track opening itself does nothing on the console (the
-					// OpenTrack arm compares the index against the running track
-					// and returns), so nothing is recorded.
-					if (i->second.Args[0] != track)
-					{
-						if (trackRuns.size() > kMaxTrackRuns)
-						{
-							sink.openCapRefused(here);
-						}
-						else
-						{
-							uint32_t startTick = absTime + ((i->second.Args[0] < track) ? 1u : 0u);
-
-							// A finished part of this index that was converted
-							// past the new start tick, or wrote a note that
-							// sounds past this open (a note outlasts its run
-							// when note-wait is off), can no longer be cut back:
-							// the walk meets this open only now.
-							bool overlapsConverted = false;
-
-							for (const TrackRun& run : trackRuns)
-							{
-								// (A part that ended at its Fin before this open is not
-								// one of those: the track is gone, and this open will
-								// not be converted at all -- unless another part of the
-								// index started in between and is what the open finds;
-								// then that part is the one tested here, and a note of
-								// the Fin part still ringing past this open goes
-								// unnoticed. No real sequence does that.)
-								if ((run.index == i->second.Args[0]) && run.walked
-									&& (run.state == RunState::Finished) && (run.startTick <= startTick)
-									&& !(run.endedAtFin && (run.endTick < startTick))
-									&& ((run.endTick > startTick) || (run.noteEnd > absTime)))
-								{
-									overlapsConverted = true;
-								}
-							}
-
-							trackRuns.push_back({ static_cast<uint8_t>(i->second.Args[0]),
-								static_cast<uint32_t>(i->second.Args[1]), startTick, RunState::Pending, 0, here, false, absTime, 0 });
-
-							// A later open of this index that the walk already
-							// refused as "track gone" was judged without this run,
-							// which may be the one it finds running. It is judged
-							// again once this run has been walked. (Each recorded
-							// open can cause this once, and opens are capped.)
-							for (TrackRun& run : trackRuns)
-							{
-								if ((run.index == i->second.Args[0]) && run.gone && (run.startTick > startTick))
-								{
-									run.gone = false;
-									run.state = RunState::Pending;
-								}
-							}
-
-							if (overlapsConverted)
-							{
-								sink.openOverlap(here);
-							}
-						}
-					}
-				}
-				else
-				{
-					sink.openIndexRange(here);
-				}
-			}
-			else if (i->second.Cmd == 0x89)
-			{
-				uint32_t target = i->second.Args[0];
-
-				if (i->second.Suffix3 == SuffixType::If)
-				{
-					// Conditional jump. The [If] gate at the top of the loop already
-					// dropped this command when cmpFlag was false, so reaching here
-					// means the condition evaluated TRUE and the jump is taken --
-					// subject only to the loop-revisit rule below. This replaces the
-					// old two-reachability dispatcher heuristic, which guessed a
-					// note-reaching branch because the tested variable was unmodelled;
-					// the VM now resolves the condition exactly, so there is nothing
-					// to guess and no marker to place.
-					auto n = commands.find(target);
-
-					if (n == commands.end())
-					{
-						Ctx.Warning(here, "jump target out of range; jump ignored",
-							"jump targets out of range (jump ignored)");
-					}
-					else if (!offsetTime.count(target))
-					{
-						// Not yet executed this track (a forward branch, or a first
-						// entry into shared code): take it, like the unconditional
-						// forward case below.
-						i = n;
-						redirected = true;
-					}
-					else
-					{
-						// The target already ran this track: a conditional backward
-						// jump, i.e. a loop only the VM can bound. A counted loop
-						// rewrites its counter each pass, so VM state has moved since
-						// the target last ran (vmVersion != the offsetVersion stamped
-						// there) and it unrolls until its comparison flips cmpFlag and
-						// the gate falls through naturally; a spin-wait polls a
-						// game-driven variable convert-time state can never change, so
-						// its version never moves and the body plays exactly once.
-						// Refuse the retake when state is unchanged or a budget is hit,
-						// and fall through. No loop markers on a conditional loop --
-						// those stay exclusive to the unconditional whole-song path.
-						bool stateChanged = (vmVersion != offsetVersion[target]);
-						bool budgetOk = (condRetakes[i->first] < kCondRetakeBudget) && (trackExecs < kTrackExecBudget);
-
-						if (stateChanged && budgetOk)
-						{
-							++condRetakes[i->first];
-							i = n;
-							redirected = true;
-						}
-						else if (!stateChanged)
-						{
-							Ctx.Warning(here, "conditional backward jump with unchanged state; loop not repeated (spin-wait broken out)",
-								"conditional loops broken (unchanged state / spin-wait)");
-						}
-						else
-						{
-							Ctx.Warning(here, "conditional loop exceeded the revisit budget; loop broken",
-								"conditional loops broken (revisit budget exhausted)");
-						}
-					}
-				}
-				else if (offsetTime.count(target))
-				{
-					// The target has already played in this track, so following the
-					// jump would replay it forever. Before calling it the whole-song
-					// loop, check whether the span it closes contains an [If]-jump
-					// the gate turned off whose comparison read only SEQUENCE-written
-					// state: that is a self-contained RNG re-roll loop (randvar, cmp,
-					// [If]-exit to the play block, jump back), and on hardware it
-					// ALWAYS eventually leaves through that exit -- the sequence
-					// re-rolls its own variable until the comparison clears. The
-					// PRNG-free midpoint can never clear it, so take the exit once
-					// instead of ending the track silent (Pokemon niji_sound: 50
-					// ambient-SFX files, 403 notes, all guaranteed audible on
-					// console). Taken at most once per exit: on a later pass the
-					// loop really is "repeat from the file's viewpoint" and falls
-					// through to the marker path below. A gated exit whose
-					// comparison read a game-seeded (never-written) variable is NOT
-					// an escape -- that loop is a game-driven spin-wait (Animal
-					// Crossing's dispatcher SEs), and its honest at-rest rendering
-					// is silence until the game acts.
-					uint32_t rescueTarget = 0;
-					bool rescued = false;
-
-					for (auto g = gatedExits.lower_bound(target);
-						(g != gatedExits.end()) && (g->first <= i->first); ++g)
-					{
-						if (!g->second.second && !gatedExitUsed.count(g->first)
-							&& commands.count(g->second.first))
-						{
-							gatedExitUsed.insert(g->first);
-							rescueTarget = g->second.first;
-							rescued = true;
-							break;
-						}
-					}
-
-					if (rescued)
-					{
-						Ctx.Warning(here, "re-roll loop exit taken once (sequence-rolled condition always clears on hardware)",
-							"re-roll loop exits taken once (PRNG-free stand-in never clears them)");
-
-						i = commands.find(rescueTarget);
-						redirected = true;
-					}
-					else
-					{
-						sink.wholeSongLoop(track, absTime, i);
-
-						if (!advanceToNextTrack())
-						{
-							break;
-						}
-					}
-				}
-				else
-				{
-					// The target has not played yet in this track: this is a goto to
-					// new code (a forward skip, or a jump into a shared block that
-					// several tracks reuse, which will end on its own Fin). Follow it,
-					// like a call with no return address. Any real loop this leads
-					// into is caught above once it revisits played code.
-					auto n = commands.find(target);
-
-					if (n != commands.end())
-					{
-						i = n;
-						redirected = true;
-					}
-					else
-					{
-						Ctx.Warning(here, "jump target out of range; jump ignored",
-							"jump targets out of range (jump ignored)");
-					}
-				}
-			}
-			else if (i->second.Cmd == 0x8A)
-			{
-				// Call: resolve the target first. A target that is not a command
-				// boundary (malformed) must not silently stop the whole walk -- the
-				// while loop would exit and skip every remaining track -- so report
-				// it and fall through, mirroring the 0x89 jump guard. When the
-				// target is valid but next(i, 1) is end() (the Call is the last
-				// command, so there is no return address), jump WITHOUT pushing: a
-				// later Return then takes the honest empty-stack end-of-track path
-				// rather than dereferencing end().
-				auto target = commands.find(i->second.Args[0]);
-
-				if (target == commands.end())
-				{
-					Ctx.Warning(here, "call target out of range; call ignored",
-						"call targets out of range (call ignored)");
-				}
-				else
-				{
-					auto ret = next(i, 1);
-
-					if (ret != commands.end())
-					{
-						sp.push(ret->first);
-					}
-
-					i = target;
-					redirected = true;
-				}
-			}
-			else if (i->second.Cmd == 0xC7)
-			{
-				// Note-wait latches the resolved flag (the VM retires the old known
-				// bug where a Var/Rnd stand-in latched a bogus persistent flag).
-				noteWait = (arg != 0);
-			}
-			else if (i->second.Cmd == 0xFD)
-			{
-				if (!sp.empty())
-				{
-					i = commands.find(sp.top());
-					redirected = true;
-
-					sp.pop();
-				}
-				else
-				{
-					// A Return with no matching Call. These archives pack many
-					// sequence entries into one shared bank, and the converter
-					// starts each entry at its own start offset -- which often
-					// lands on a helper subroutine that ends in Return, so an
-					// entry can reach a Return it never Called. Rather than
-					// discard the whole in-progress MIDI, treat the stray Return
-					// as the end of the track: close this track and move to the
-					// next so the sequence still yields a file. Unlike a Fin it
-					// leaves the notes the track is sounding at their written
-					// lengths, as the player does at the same spot: this is
-					// where the conversion stops, not where the console closes
-					// the track.
-					Ctx.Warning(here, "Return with empty call stack; ending track");
-
-					if (!advanceToNextTrack())
-					{
-						break;
-					}
-				}
-			}
-			else if (i->second.Cmd == 0xFE)
-			{
-				for (uint8_t j = 0; j < 16; ++j)
-				{
-					trackEnabled[j] = (i->second.Args[0] >> j) & 0x1;
-				}
-			}
-			else if (i->second.Cmd == 0xFF)
-			{
-				trackRuns[currentRun].endedAtFin = true;
-
-				sink.releaseNotesAtFin(track, absTime);
-
-				if (!advanceToNextTrack())
-				{
-					break;
-				}
-			}
-		}
-		else
-		{
-			// Extended (0xF0-prefixed) command space. The variable and comparison
-			// ops (0x80-0x95) execute here, in the convert-time VM; the rest are
-			// the MIDI side's (see CseqMidiSink::command).
-			uint8_t ext = i->second.Cmd;
-
-			if ((ext >= 0x80) && (ext <= 0x8B))
-			{
-				// The 12 arithmetic ops (RESEARCH-CONFIRMED NW4R
-				// MmlParser::CommandProc). Args[0] is the target variable index (a
-				// plain u8, never a Var read); Args[1] is the operand, itself
-				// resolvable via a Var/Rnd prefix. Storage is s16 and wraps at 16
-				// bits (writeVar). div/mod guard ÷0 (variable left unchanged, as the
-				// engine does), notvar complements the OPERAND (not the variable),
-				// and randvar stands in the operand midpoint (the VM is PRNG-free).
-				int32_t idx = i->second.Args[0];
-
-				if ((idx < 0) || (idx >= 48))
-				{
-					Ctx.Warning(here, "variable index out of range; command dropped",
-						"variable index out of range (command dropped)");
-				}
-				else
-				{
-					int32_t op = resolveArg(1);
-
-					if (!dropCommand)
-					{
-						switch (ext)
-						{
-							case 0x80: writeVar(idx, op); break;               // setvar
-							case 0x81: writeVar(idx, vars[idx] + op); break;   // addvar
-							case 0x82: writeVar(idx, vars[idx] - op); break;   // subvar
-							case 0x83: writeVar(idx, vars[idx] * op); break;   // mulvar
-							case 0x84:                                         // divvar
-								if (op != 0)
-								{
-									writeVar(idx, vars[idx] / op);
-								}
-								else
-								{
-									Ctx.Warning(here, "divvar by zero; variable left unchanged",
-										"variable divide/modulo by zero (skipped)");
-								}
-								break;
-							case 0x85:                                         // shiftvar
-							{
-								// op >= 0 left-shifts, op < 0 arithmetic-right-shifts
-								// (RESEARCH-CONFIRMED sign convention). The count is
-								// clamped to the 16-bit width so the C++ shift stays
-								// defined; that matches the ARM register-shift (count
-								// truncated to its low byte) for every count below
-								// 256, i.e. everything short of authoring nonsense --
-								// past that the reference C is itself UB, so there is
-								// no exact value to chase.
-								int32_t v = vars[idx];
-
-								if (op >= 0)
-								{
-									v = (op >= 16) ? 0 : static_cast<int32_t>(static_cast<uint32_t>(v) << op);
-								}
-								else
-								{
-									int32_t rs = -op;
-									v = v >> ((rs >= 16) ? 15 : rs);
-								}
-
-								writeVar(idx, v);
-								break;
-							}
-							case 0x86:                                         // randvar
-								Ctx.Warning(here, "randvar approximated by the operand midpoint (VM is PRNG-free)",
-									"randvar approximated (operand midpoint)");
-								writeVar(idx, op / 2);
-								break;
-							case 0x87: writeVar(idx, vars[idx] & op); break;   // andvar
-							case 0x88: writeVar(idx, vars[idx] | op); break;   // orvar
-							case 0x89: writeVar(idx, vars[idx] ^ op); break;   // xorvar
-							case 0x8A:                                         // notvar
-								writeVar(idx, ~static_cast<uint16_t>(op));
-								break;
-							case 0x8B:                                         // modvar
-								if (op != 0)
-								{
-									writeVar(idx, vars[idx] % op);
-								}
-								else
-								{
-									Ctx.Warning(here, "modvar by zero; variable left unchanged",
-										"variable divide/modulo by zero (skipped)");
-								}
-								break;
-						}
-					}
-				}
-			}
-			else if ((ext >= 0x90) && (ext <= 0x95))
-			{
-				// The 6 comparisons write the per-track cmpFlag the [If] gate reads
-				// (RESEARCH-CONFIRMED order eq/ge/gt/le/lt/ne; signed s16 compare).
-				// cmpFlag persists until the next comparison -- one compare gates
-				// many [If]s -- and only a real flip bumps vmVersion.
-				int32_t idx = i->second.Args[0];
-
-				if ((idx < 0) || (idx >= 48))
-				{
-					Ctx.Warning(here, "variable index out of range; command dropped",
-						"variable index out of range (command dropped)");
-				}
-				else
-				{
-					// Whether this comparison depends on game-seeded state: any
-					// never-written participant (the target var, or a Var-prefixed
-					// operand) means the result hinges on a variable only the game
-					// writes at runtime. An [If]-jump this comparison gates off
-					// inherits the tag (see gatedExits) so the loop-escape rule can
-					// tell a sequence-internal RNG wait from a game-driven one.
-					bool opVarUnwritten = (i->second.Suffix1 == SuffixType::Var)
-						&& (i->second.Args[1] >= 0) && (i->second.Args[1] < 48)
-						&& !varWritten[i->second.Args[1]];
-
-					int32_t op = resolveArg(1);
-
-					if (!dropCommand)
-					{
-						lastCmpGameDriven = !varWritten[idx] || opVarUnwritten;
-
-						int32_t lhs = readVar(idx);
-						bool result = cmpFlag;
-
-						switch (ext)
-						{
-							case 0x90: result = (lhs == op); break;
-							case 0x91: result = (lhs >= op); break;
-							case 0x92: result = (lhs >  op); break;
-							case 0x93: result = (lhs <= op); break;
-							case 0x94: result = (lhs <  op); break;
-							case 0x95: result = (lhs != op); break;
-						}
-
-						if (result != cmpFlag)
-						{
-							cmpFlag = result;
-							++vmVersion;
-						}
-					}
-				}
-			}
-		}
-
-		// Advance to the next command, unless a handler above redirected the walk
-		// (jump/call/return/track change), in which case i already points at the
-		// target and must be left there.
-		if (redirected)
-		{
-			redirected = false;
-		}
-		else
-		{
-			++i;
-		}
-
-		// A track that runs off the end of the sequence data without a Fin ends
-		// there, as the player's does. The walk goes on with the next pending
-		// run: stopping here dropped every track not yet converted, without a
-		// word.
-		if (i == commands.end())
-		{
-			if (!advanceToNextTrack())
-			{
-				break;
-			}
-
-			redirected = false;
+			vm.run();
 		}
 	}
 
-	// Every exit above closes a held tie inside advanceToNextTrack; this covers
-	// a sequence with no command at all.
-	sink.closeTie(track, absTime);
+	// Pass 2: write the .mid and raise the notices.
+	CseqExportDriver driver(Ctx, sink, commands, dataOffset, recorder.events);
 
-	// The opens that found no track, said now that none of those decisions can
-	// change any more. (So under -w these lines come after the sequence's other
-	// warnings, in the order the opens were recorded, not at their positions.)
-	for (const TrackRun& run : trackRuns)
 	{
-		if (run.gone)
+		ParseContext::DeferredWarningsScope deferred(Ctx);
+		SeqVm vm(commands, allocMask, SeqVmPolicy::exporter(), driver);
+
+		if (vm.start(startOffset))
 		{
-			sink.openGone(run.openPos);
+			vm.run();
 		}
+
+		driver.finish();
+	}
+
+	// The opens that found no track, after the sequence's other notices, in the
+	// order the opens came.
+	for (uint32_t pos : driver.goneOpens())
+	{
+		sink.openGone(pos);
 	}
 
 	sink.write(FileName.substr(0, FileName.length() - 5).append("mid"));
