@@ -256,3 +256,83 @@ note came out at volume 40 and pan 0 (lane gains 0.07442 and 0), where the model
 had said 127 and centre. The player and the converter now carry a track's state
 through a re-open, and `tap_compare.py` pairs all 17 and all 8 predicted notes
 with the two captures (`--pass-seconds 35.0` and `14.05`), none absent.
+
+---
+
+# Battery v6 — what a re-open keeps, and four old pitch and pan questions
+
+`build_cartridge_v6.py` reuses v4's machinery (`Battery4`, the marker, the routine
+helpers, the slow tick, the pilot) and v5's constraint: **a track index can be used only
+until its routine reaches Fin, once per play**, so every probe has its own index, a routine
+that is to be re-opened is kept alive with a long rest after its notes, and the **second
+loop pass is silent on every track index used in the first** (expected, not a fault: only
+the pilot and the opener's own markers repeat; the pilot at the loop jump marks the pass
+boundary).
+
+Battery v5 measured that a re-opened track keeps its volume and pan. The engine's open
+routine (`0x14D8B0`) resets only the wait, the note-finish wait and the call stack, so
+tie mode, note-wait, an armed sweep and an armed portamento start key should stand as well.
+A1 to A4 ask the console. A5 and B1 to B3 are four older questions the player answers from
+the disassembly alone.
+
+```powershell
+python tools\capture-cartridge\build_cartridge_v6.py --source "<dump>\MiiPlazaUpdate\region_common\frame\sound\MeetSound.bcsar" --out build\cartridge-v6
+```
+
+Track A (`BGM_MAIN_Mii_Only_One`, `BANK_MEET_SE_MAIN`, INFO mask `0x3F`, tracks 1 to 5) is
+37.50 s per pass; track B (`BGM_DEN_EMPTY_LANDSCAPE`, `BANK_MEET_LEGEND`, INFO mask
+`0x0F`, tracks 1 to 3) is 82.75 s. The builder refuses a host whose mask differs.
+Program 23 throughout. Every routine note has release byte 114 and its own key (48 to 59
+on track A, 55 to 61 on track B); markers are keys 72 and up. The opener plays a marker in
+the tick of each `0x88`, and in B2 at each tempo change.
+
+**Track B is scheduled B2, B3, B1, and B1 glides a fourth, not an octave.** An octave of
+portamento at time byte 127 takes 29.6 s and, if byte 200 is not clamped, 73.3 s, which made a
+pass 144.75 s; the tap stops a capture at its `MAX_SECONDS`. With `B1_SEMITONES = 5` the two
+glides are 12.3 s and (unclamped) 30.6 s and the pass fits. The numbers in the B1 row below are
+for the octave; scale them by 5/12.
+
+| Probe | Track | What the sequence does | What each reading looks like |
+|---|---|---|---|
+| A1 tie | 1 | X: tie on (`0xC8 1`), 20-tick note, 200-tick rest. 40 ticks later Y, with no tie command: 10-tick note, 10-tick note 5 semitones up, 30-tick rest, Fin | X is the control: its voice lasts to the re-open (2.0 s), not 20 ticks. Tie kept: Y starts ONE voice at the re-open, retunes it 10 ticks later (rate 0.5297 to 0.7071, no second start), releases it at Y's Fin, 2.5 s in. Tie reset: two separate voices of 0.5 s |
+| A2 note-wait | 2 | X: `0xC7 0`, 20-tick note, 200-tick rest. 40 ticks later Y with no `0xC7`: two 20-tick notes, 40-tick rest, Fin | Kept (off): both Y notes start in the re-open tick. Reset (on): the second starts 20 ticks (1.0 s) after the first |
+| A3 armed sweep | 3 | X: 10-tick note, `0xE3` +5 semitones (320), 200-tick rest, no note. Y: one 40-tick note | Kept: Y starts at rate 1.1225 (+5 st) and glides linearly in semitones to 0.8409 over 2.0 s (its written gate). Reset: a flat 0.8409. Either way the first console reading of `0xE3` |
+| A4 armed start key | 4 | X: 10-tick note, `0xCF 40`, `0xC9 63`, 200-tick rest. Y: one 40-tick note on key 59 | Kept: Y starts at rate 1.1892 (key 63) and glides down to 0.9439 over 0.978 s. Reset (portamento off): flat 0.9439. Start key lost but flag kept: from X's key 55 (rate 0.7492, up) or from 60 (1.0, 0.244 s). A flat note also reads "`0xC9` does not turn portamento on"; B1 settles that |
+| A5 pan under a note | 5 | One routine, no re-open: 100-tick note unwaited at pan 64; pan 0 at +20 ticks, init pan 96 at +40, pan 127 at +60, Fin at +100 | Follows pan and init pan every frame: lanes 0 / 1 of 0.5305 / 0.5305, then 0.7502 / 0, then 0.6480 / 0.3780, then 0 / 0.7502. Keeps what it had at note-on: the first pair throughout. Follows pan but latches init pan: the third pair is missing (0.7502 / 0 again) |
+| B2 tempo in a glide | 2 | One 7.51 s octave glide (`0xCF 64`) on a 230-tick note; tempo 25 to 50 bpm at 3.75 s, back at 5.75 s | Wall-clock rate: 1.598 semitones/s throughout, arrival at 7.51 s. Follows the tempo: 3.196 semitones/s from 3.75 s to 5.75 s, arrival at 5.63 s |
+| B3 a glide re-opened | 3 | X: `0xCF 64`, `0xC9` an octave below, 160-tick note unwaited, 200-tick rest. 75 ticks (3.75 s) later Y: one 100-tick note 3 semitones above X's key | X released at the re-open (gate 3.75 s) at pitch 52.0 (rate 0.6300). Settings only: Y starts at X's key 58 (rate 0.8909) and glides to key 61 (1.0595) over 1.877 s. Glide inherited: Y starts at 0.6300. Portamento reset: Y flat at 1.0595 |
+| B1 byte above 127 | 1 | One routine: `0xCF 127`, `0xC9` an octave below, 690-tick note; `0xCF 200`, `0xC9` an octave below, 1600-tick note | Clamped to 127: both glides 29.57 s. Whole byte: the second 73.33 s (2.48 times). Low seven bits (72): 9.50 s |
+
+Predicted ticks, times, gates, start rates and lane gains: `caesar-play --trace <built
+archive> --seq BGM_MAIN_Mii_Only_One` (20 rows) and `--seq BGM_DEN_EMPTY_LANDSCAPE` (12
+rows); the A1 retune and the A5 pan segments are not note rows (the trace counts one
+tie retune). `tap_compare.py` pairs the rows with a capture (`--pass-seconds 37.5` and
+`82.75`), but its predicted start rate leaves out the sweep (A3) and it compares the
+start only, so the glides (A3, A4, B1 to B3) need the pitch rate read frame by frame.
+
+**What the v6 capture showed (2026-11-27).** Both tracks captured with no frame missed, 20 of
+20 and 12 of 12 predicted notes paired, the worst onset 1.7 ms off.
+
+- **A re-open keeps everything it was predicted to keep.** Tie mode (A1: X's note held to the
+  re-open, then Y's two notes are ONE voice, retuned 5 semitones after 0.499 s and held to Y's
+  Fin). Note-wait (A2: both of Y's notes start in the same tick). An armed sweep (A3: Y starts
+  at rate 1.122462, 5 semitones up). An armed start key (A4: Y starts at 1.189207, key 63).
+- **`0xE3`, first reading.** The note starts off its key by the sweep and reaches it at the end
+  of its written length, linearly in semitones, and **in one step per sequencer tick**: 40
+  steps of exactly 1/8 semitone for a 40-tick note, 48 to 54 ms apart on the 50 ms tick. The
+  player glides it smoothly over the same time.
+- **`0xC9`, first reading.** As modelled: a glide from the start key at a constant rate, updated
+  every audio frame, arriving 978.0 ms after the start where the player says 977.8 ms.
+- **Pan under a sounding note (A5).** A `0xC0` moves the note in that frame (0.75020 / 0 at
+  pan 0, 0 / 0.75020 at pan 127). A `0xDC` (init pan) does NOT: the lanes stayed at
+  0.75020 / 0 for the whole second after it. The channel takes its init pan when the note
+  starts. The player read it live; it now reads it as of the note-on.
+- **Portamento ignores the tempo (B2).** Twelve semitones in 7509.0 ms with the tempo doubled
+  for two of those seconds, straight through; the player says 7509.1 ms.
+- **A glide that is re-opened (B3).** The gliding voice is released at the re-open and goes on
+  gliding through its release tail (it ended at key 53.40, having been released at 52.0). The
+  new routine's note glides from the previous NOTE's key (58), not from where the glide had
+  got to and not from nothing: 3 semitones in 1877 ms, as the player says.
+- **The portamento time byte is a whole byte (B1).** Five semitones took 12.314 s at byte 127
+  and 30.535 s at byte 200: 2.480 times as long, which is (200/127) squared. No clamp at 127 and
+  no 7-bit mask. The player clamped; it no longer does.

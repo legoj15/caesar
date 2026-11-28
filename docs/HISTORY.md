@@ -7313,6 +7313,106 @@ through `closeTie`; the redundant line is gone. The overlap test's blind spot
 still pairs every predicted note with the three battery captures. Smoke check
 32 of 32.
 
+### Battery v6, two player corrections, and notes released at a track's Fin (2026-11-27, #28)
+
+**The battery.** `tools/capture-cartridge/build_cartridge_v6.py` asks the
+console the four things the #58 write-up could only take from the binary
+(does a re-open keep tie mode, note-wait, an armed sweep, an armed portamento
+start key), and four older questions the player answered from the disassembly
+alone (pan and init pan under a sounding note, a portamento time byte above
+127, a tempo change during a glide, a glide that is re-opened). As built, track
+B's two long glides covered an octave and a pass ran 144.75 s; they were cut to
+a fourth so a pass (82.75 s) fits one capture. Both tracks were captured through
+the DSP tap with no frame missed (15,718 and 21,322 frames), and
+`tap_compare.py` pairs 20 of 20 and 12 of 12 predicted notes, the worst onset
+1.7 ms off. The glides were read frame by frame from the capture.
+
+| question | the console | the player |
+|---|---|---|
+| tie mode across a re-open | kept: the re-opened routine's two notes are one voice, retuned after 0.499 s and held to its Fin | right |
+| note-wait across a re-open | kept: both notes start in the same tick | right |
+| an armed sweep (`0xE3`) across a re-open | kept: the next note starts 5 semitones up (rate 1.122462) | right |
+| an armed start key (`0xC9`) across a re-open | kept: the next note starts at key 63 (rate 1.189207) | right |
+| what `0xE3` does | the note reaches its key at the end of its written length, linearly in semitones, **one step per sequencer tick** (40 steps of 1/8 semitone for a 40-tick note) | right in start, end and time; glides smoothly where the console steps |
+| what `0xC9` does | a constant-rate glide from the start key, updated every audio frame; 4 semitones in 978.0 ms | right (977.8 ms) |
+| a `0xC0` under a sounding note | moves it in that frame | right |
+| a `0xDC` under a sounding note | does **not** move it: the lanes stayed at 0.75020 / 0 for the second after it | **wrong**: read it live |
+| a tempo change during a glide | no effect: 12 semitones in 7509.0 ms with the tempo doubled for two of those seconds | right (7509.1 ms) |
+| a glide that is re-opened | the voice is released and goes on gliding through its tail; the next note glides from the previous note's key | right |
+| a `0xCF` byte of 200 | **used whole**: 5 semitones in 30.535 s against 12.314 s at byte 127, a ratio of 2.480 = (200/127)² | **wrong**: clamped to 127 |
+
+**The two corrections.** The mix now reads a track's init pan as of the voice's
+note-on, which is what the engine's channel does (it is handed its init pan when
+the note starts; the track pan is pushed to it every frame). And the portamento
+time is held to 0..255 rather than 0..127; the 1/byte² law needed no change. A
+render of battery track A with the new player holds left-only through the
+second after the `0xDC` (the old one moved to a 1.714 ratio), and the trace now
+gives the byte-200 glide 30.555 s. The sweep's per-tick stepping is not
+modelled: the player's glide passes through the same pitches at the same times
+and differs by at most one step in between.
+
+**Notes released at a track's Fin.** The second review round on #58 pointed at
+it, and battery v5 had already measured it (probe A3: a 100-tick note whose
+track ran its Fin 60 ticks in was released at tick 60, with its release tail).
+The converter wrote a note-wait-off note with its full written length, so the
+`.mid` went on sounding a track the console had closed. libsmfc stores a note as
+two events, so ending it early means moving the second: a new `smfMoveNoteEnd`
+finds it from the tail of the track's list, inserts a copy at the new tick and
+unlinks the original. `Cseq::Export` keeps the unwaited notes of the run it is
+walking and, at the run's own Fin, moves the end of each one still sounding to
+that tick (one tick at least, since a note-off at its own note-on tick sorts
+ahead of it). Only at Fin: the other places a run ends are where the converter
+stops, not where the console closes the track.
+
+**Corpus effect.** 376 `.mid` files change, in 59 archives, and no other file of
+274,598 does; both console streams are identical, with and without `-w`. Every
+one of the 376 was converted with both builds and decoded: in all of them the
+only difference is note ends that moved earlier, 772 in all (by a median of 20
+ticks, at most 9,984), with every note-on, controller and meta event where it
+was. The largest groups: Tri Force Heroes (`Alice`) 62, the Mii Plaza fishing
+game 44, WarioWare Gold 36, Animal Crossing: New Leaf 20 and 17 (two dumps),
+Fire Emblem Awakening 19 and 19, Kirby: Planet Robobot 14, Kirby: Triple Deluxe
+13, Luigi's Mansion 11. The capture it rests on shows in the `.mid` of the
+battery v5 archive itself: the note the console released 60 ticks in (2997 ms on
+a 50 ms tick) was 100 ticks long before and is 60 now. A track's end-of-track
+time comes down with the last note end where that note had been holding it up
+(32 of the 376 files; see the review). The two player corrections change no
+file here (the converter does not link the player).
+
+**Gate.** The diagnostics, render, console-tolerance and round-trip nets pass,
+manifest fully verified; the eight render goldens are byte-identical, so none
+of them changes init pan under a note or sets a portamento time above 127. The
+player still pairs every predicted note with all five battery captures (v4, v5
+A and B, v6 A and B). The MIDI-against-player checker's totals do not move: it
+compares where notes start, which this change leaves alone. Smoke check 32 of
+32.
+
+**Review.** Two rounds on the converter change. Round one, the gate: the lab
+reviewer ran out its clock with nothing filed, though its sanitizer harness
+around the new library function had passed; the hosted one asked for changes,
+with one medium it had run. Moving a note's end left the track's end-of-track
+time at the old tick: every insert pushes that time out, nothing brought it
+back, and the walk's own end-timing call is refused when the last event lies
+past the tick it asks for (a note kept to one tick past its Fin). Fixed in the
+library function, which now brings the end-of-track time down to the last event
+when it stood at the moved note's old end. The acceptance check was extended to
+the track's end and failed on the build before the fix. The same reviewer
+measured the per-note sweep of ended entries as quadratic in notes that are all
+still sounding (16 s at 64,000); the sweep now runs when the list has doubled.
+Round two (the same reviewer; an invariant harness under AddressSanitizer and
+UndefinedBehaviorSanitizer, and six synthetic archives through the built
+converter): approve. Its one remaining low is left as it is: releasing N notes
+at one Fin still scans the tail of the track's list once per note, 27 ms at
+4,000 notes. The two player corrections were read in round one with no finding;
+no reviewer could render them, having no archive. The review of the three small
+fixes of the commit before last came back as an approval too (rebuilt under
+AddressSanitizer and LeakSanitizer, the whole smoke check clean under both);
+its two documentation notes are in this commit.
+
+**Still open on #28.** The distinct-pan steal probe, the voice biquad, left and
+right physically, an attack that completes inside one update, and the sweep's
+tick stepping in the player.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7479,3 +7579,10 @@ still pairs every predicted note with the three battery captures. Smoke check
 - `review_single` (dgx) on #58, round two: request changes, from reading alone (it ran nothing). Two mediums: one true and older than the change (notes not released at a track's own Fin; confirmed here by a run, taken as its own piece of work), one not a defect (argued in the section above). Three lows and two notes: one already fixed (the run-off exit), the others answered in comments, one redundant line removed.
 - orchestrator: the run-off fix (12 lines) and the comment edits from both round-two reviews.
 - `implement_single` (glm-5.3) on the Fin-release change: the container killed the run after five minutes (exit 137) while it was still building the unfixed programs; empty patch. Not a failed attempt by the model. Went to `impl`.
+- `impl` (Sonnet), the battery v6 builder: complete in one pass, with guard mutants and a decoded-stream check of its own. Not started at `implement_single`: every probe has to be checked against `caesar-play --trace` of a patched retail archive that is not in the repository. It flagged, rightly, that track B as specified ran 144.75 s a pass; the orchestrator shortened the two long glides from an octave to a fourth (one constant) before deploying.
+- `implement_single` (glm-5.3) on the Fin-release change: the container killed the run after five minutes (exit 137) while it was still building the unfixed programs; empty patch. Not a failed attempt by the model. Logged above with the run-off commit; repeated here because this is the change it was for.
+- `impl` (Sonnet) on the Fin-release change: complete in one pass. It showed the acceptance check failing first, wrote the library function with its own edge-case harness, compared two real archives event by event, and counted with an instrumented copy that the path ran (89,681 unwaited notes in one archive, 8 still sounding at a Fin).
+- orchestrator: the two player corrections from battery v6 (init pan read at note-on, one line; the portamento time held to 0..255, one line) and their comments.
+- `review_fast` on the Fin-release change and the player corrections: degraded. shop26 timed out with nothing filed (its sanitizer harness had passed every edge case and it was building an end-to-end fixture); glm-flash asked for changes, with one medium it had run (the end-of-track time left at a moved note's old end) and three lows (the per-note prune quadratic in notes all still sounding, measured; a comment that said "exactly like Fin"; identical end events being interchangeable). All four taken by the orchestrator.
+- `review_single` (glm-flash) on the end-of-track fix and the amortised sweep: approve, on a harness of its own; one low left as it is.
+- `review_single` (shop26) on #57, #52 and #54, in after their commit: approve. It rebuilt the fixes plain and under AddressSanitizer and LeakSanitizer, ran the whole smoke check under both, and rebuilt the parent to see the three failing-input fixtures fail. Two documentation notes taken; three older observations left (sections that overlap inside the file pass the new checks, bounded at twice the input; two paths in libsmfc and `Export` that only an allocation failure reaches).

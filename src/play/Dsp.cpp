@@ -985,6 +985,10 @@ namespace play
 					// -64/63, clamped to -1), and Curve clamps the total again. The note's
 					// zone pan and the 0xDC init pan ride unclamped in the channel's init
 					// pan (ch+0x104; how the two compose is not traced, so they add).
+					// The channel is given its init pan when the note starts: on the
+					// console a 0xDC issued under a sounding note left it where it was,
+					// while a 0xC0 moved it in that frame (battery v6, A5). So the track
+					// pan is read live and the init pan as of the note-on.
 					float volAmp = 1.0f;
 					float panPos = (static_cast<float>(v.notePan) - 64.0f) / 63.0f;
 
@@ -998,7 +1002,7 @@ namespace play
 						float trackPan = (tl.pan.valueAt(absPos) - 64.0f) / 63.0f;
 						trackPan = trackPan < -1.0f ? -1.0f : (trackPan > 1.0f ? 1.0f : trackPan);
 
-						panPos += trackPan + (tl.initPan.valueAt(absPos) - 64.0f) / 63.0f;
+						panPos += trackPan + (tl.initPan.valueAt(mod->noteOnSample) - 64.0f) / 63.0f;
 
 						// The persistent track LFO (C9), routed to its live target. The
 						// single param block persists across a retarget (the curves hold

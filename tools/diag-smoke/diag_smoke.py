@@ -489,9 +489,10 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
         # reads a sequence record as: the file id, two words, the type (0x2203, a
         # sequence), the offset of the bank reference, one word and the symbol
         # index (index 0 is "A"); then, at the bank-reference offset 0x44, the
-        # track mask 8 bytes in and the start offset 0x10 in (both zero) and the
-        # bank's index into the bank table, a half-word 0x1C bytes past the
-        # record's seven words. The bank record names file 1, an absent one (a
+        # track mask 8 bytes in and the start offset 0x10 in (both zero). The
+        # bank's index into the bank table is a half-word read at that same
+        # offset counted from the END of the record's seven words (record +
+        # 0x1C + 0x44 = record + 0x60), zero here. The bank record names file 1, an absent one (a
         # record of type 0), so Csar::Export makes the bank's directory and parses
         # nothing for it.
         seq_record = bytearray(0x64)

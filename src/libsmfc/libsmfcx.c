@@ -87,6 +87,77 @@ bool smfInsertNote(Smf* seq, int time, int channel, int track, int key, int velo
   return result;
 }
 
+bool smfMoveNoteEnd(Smf* seq, int track, int channel, int key, int endTime, int newEndTime)
+{
+  bool result = false;
+
+  if(seq && (track >= 0) && (track < seq->numTracks) && (channel >= 0)
+      && (key >= 0) && (key <= 127) && (endTime >= 0) && (newEndTime >= 0))
+  {
+    SmfTrack* smfTrack = seq->track[track];
+    SmfEvent* noteOff = smfTrack->lastEvent;
+
+    /* The events are sorted by time and a note's end was inserted recently,
+       so look from the tail and stop at the first event earlier than endTime.
+       Two notes on one key that end on one tick have identical end events; the
+       one found first is moved, and the result is the same whichever it is. */
+    while(noteOff && (noteOff->time >= endTime))
+    {
+      if((noteOff->time == endTime) && (noteOff->port == (channel / 16))
+          && (noteOff->size == 3)
+          && (noteOff->data[0] == (SMF_EVENT_NOTEON | (channel % 16)))
+          && (noteOff->data[1] == key) && (noteOff->data[2] == 0))
+      {
+        break;
+      }
+      noteOff = noteOff->prevEvent;
+    }
+
+    /* Insert the copy first, through the usual path, so that a failed
+       allocation leaves the list as it was. Then unlink the original; it may
+       be the first event of the track, or (never, with the end-of-track
+       event after it) the last one. */
+    if(noteOff && (noteOff->time == endTime)
+        && smfTrackInsertEvent(smfTrack, newEndTime, noteOff->port, noteOff->data, noteOff->size))
+    {
+      if(noteOff->prevEvent)
+      {
+        noteOff->prevEvent->nextEvent = noteOff->nextEvent;
+      }
+      else
+      {
+        smfTrack->firstEvent = noteOff->nextEvent;
+      }
+      if(noteOff->nextEvent)
+      {
+        noteOff->nextEvent->prevEvent = noteOff->prevEvent;
+      }
+      else
+      {
+        smfTrack->lastEvent = noteOff->prevEvent;
+      }
+      smfEventDelete(noteOff);
+
+      /* Every insert pushes the end-of-track time out to its own. If it stood
+         at this note's old end, bring it back to what is now the last event;
+         a caller that wants the track to run longer sets the end timing after
+         this, as it would after any insert. */
+      if(smfTrack->lastEvent && (smfTrack->lastEvent->time == endTime))
+      {
+        SmfEvent* endOfTrack = smfTrack->lastEvent;
+        int lastEventTiming = endOfTrack->prevEvent ? endOfTrack->prevEvent->time : 0;
+
+        if(lastEventTiming < endOfTrack->time)
+        {
+          endOfTrack->time = lastEventTiming;
+        }
+      }
+      result = true;
+    }
+  }
+  return result;
+}
+
 bool smfInsertKeyPress(Smf* seq, int time, int channel, int track, int key, int amount)
 {
   bool result = false;

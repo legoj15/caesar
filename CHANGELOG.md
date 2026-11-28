@@ -26,6 +26,12 @@ House rules:
 
 ### Added
 
+- `tools/capture-cartridge/build_cartridge_v6.py`: a third OpenTrack battery,
+  for what a re-opened track keeps (tie mode, note-wait, a pending sweep, a
+  pending glide start key) and for pan under a sounding note, portamento time
+  above 127, a tempo change during a glide and a glide that is re-opened. No
+  effect on converter output or on rendered audio.
+
 - `tools/capture-cartridge/build_cartridge_v4.py` and `build_cartridge_v5.py`:
   two capture batteries that ask the console what OpenTrack does (when an
   opened track starts, a track outside the sound's allocation, a track that
@@ -578,6 +584,28 @@ House rules:
   goldens byte-identical.)
 
 ### Fixed
+
+- **A note still sounding when its track ends is cut there.** When a track
+  reaches its end the console releases whatever that track is still sounding.
+  The converter gave a note written without note-wait its full written length
+  anyway, so the `.mid` went on playing a track the console had silenced (the
+  console capture that settled it: a 100-tick note released 60 ticks in, when
+  its track ended). Such notes now end at the tick their track ends. 376
+  `.mid` files in 59 archives change, by 772 note ends moving earlier (a
+  median of 20 ticks, up to 9,984) and nothing else: every note still starts
+  where it did, and no other event moves. Changes `.mid` only.
+
+- `caesar-play`: **a note takes its init pan when it starts.** The player
+  applied a track's init pan (`0xDC`) live, so changing it moved notes that
+  were already sounding. On the console it does not (measured: a note stayed
+  hard left for the whole second after an init-pan change, while a plain pan
+  change moved it at once). Changes the render of sequences that change init
+  pan under a sounding note; none of the 8 render goldens.
+
+- `caesar-play`: **the portamento time byte is used whole.** The player
+  clamped it to 127. The console glides 2.48 times slower at 200 than at 127,
+  which is the same law carried on, so the clamp is gone. Changes the render of
+  sequences with a portamento time above 127; none of the 8 render goldens.
 
 - **A track that runs off the end of its data no longer ends the
   conversion.** The converter stopped at the first track that ran past the end

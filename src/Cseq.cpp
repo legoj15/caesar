@@ -973,6 +973,27 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	uint32_t tieCmdOffset = 0;
 	int32_t tieKey = 0;
 	int32_t tieVel = 0;
+	// The plain notes the run being walked wrote without waiting for them
+	// (note-wait off): each goes on sounding after the command that wrote it,
+	// so it can still be sounding when the track reaches Fin, where the console
+	// releases it. The Fin's tick is not known when a note is written, so the
+	// note's span is kept here and its end moved at the Fin (see the Fin arm).
+	// A note the track waits for ends at or before any later Fin and is not
+	// kept. The list starts empty for every run.
+	struct UnwaitedNote
+	{
+		uint32_t start;
+		uint32_t end;
+		int32_t key;
+		int32_t channel;
+	};
+
+	vector<UnwaitedNote> unwaitedNotes;
+	// Entries that have ended are swept out when the list has doubled since the
+	// last sweep, so the sweep costs a constant per note however many are
+	// sounding at once. An entry left in after its end does no harm: the Fin
+	// only looks at notes still sounding.
+	size_t unwaitedSweepAt = 64;
 	// The convert-time variable VM. vars[] is the engine's own s16 storage (all
 	// op arithmetic wraps at 16 bits through it); the index map is
 	// RESEARCH-CONFIRMED: 0-15 player-local, 16-31 global, 32-47 track-local.
@@ -1242,6 +1263,43 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		}
 	};
 
+	// The track has reached Fin: the console closes it and releases every note
+	// it is still sounding, at this tick. Each note the run wrote without
+	// waiting for it that would still sound now ends here instead, and the
+	// run's latest note end comes down with them. A note that began in this very
+	// tick keeps one tick: a note-off written at its own note-on tick sorts
+	// ahead of it and would leave it sounding. Notes that end at or before this
+	// tick, and notes of other runs, are not touched.
+	auto releaseNotesAtFin = [&]()
+	{
+		bool released = false;
+		uint32_t latestEnd = 0;
+
+		for (const UnwaitedNote& note : unwaitedNotes)
+		{
+			if (note.end <= absTime)
+			{
+				continue;
+			}
+
+			uint32_t newEnd = max(absTime, note.start + 1);
+			uint32_t endNow = note.end;
+
+			if ((newEnd < note.end) && smfMoveNoteEnd(smf, track, note.channel, note.key, note.end, newEnd))
+			{
+				endNow = newEnd;
+			}
+
+			latestEnd = max(latestEnd, endNow);
+			released = true;
+		}
+
+		if (released)
+		{
+			trackRuns[currentRun].noteEnd = latestEnd;
+		}
+	};
+
 	// Mark a run finished at `endTick` and fold that tick into its index's
 	// end-tick maximum, which is what that index's SMF track end timing is set
 	// from.
@@ -1485,6 +1543,8 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 			trackExecs = indexExecs[trackRuns[best].index];
 			gatedExits.clear();
 			gatedExitUsed.clear();
+			unwaitedNotes.clear();
+			unwaitedSweepAt = 64;
 
 			// The engine keeps the 0x8A/0xFD call stack per track (NW4R
 			// callStack[]/callStackDepth). A run that ends inside a Call (via
@@ -1805,11 +1865,28 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 						trackRuns[currentRun].noteEnd = max(trackRuns[currentRun].noteEnd, absTime + static_cast<uint32_t>(emitLen));
 					}
 
-					if (!smfInsertNote(smf, absTime, chan, track, i->second.Cmd, i->second.Args[0], emitLen)
-						&& i->second.Args[0] > 127)
+					const bool written = smfInsertNote(smf, absTime, chan, track, i->second.Cmd, i->second.Args[0], emitLen);
+
+					if (!written && i->second.Args[0] > 127)
 					{
 						Ctx.Warning(here, "note velocity out of MIDI range; note dropped",
 							"MIDI notes dropped (velocity out of range)");
+					}
+
+					// A note the track does not wait for goes on sounding after
+					// this command, so a later Fin may have to end it (see
+					// unwaitedNotes). A zero-length note has no span to cut.
+					if (written && !noteWait && (emitLen > 0))
+					{
+						if (unwaitedNotes.size() >= unwaitedSweepAt)
+						{
+							unwaitedNotes.erase(remove_if(unwaitedNotes.begin(), unwaitedNotes.end(),
+								[&](const UnwaitedNote& note) { return note.end <= absTime; }), unwaitedNotes.end());
+
+							unwaitedSweepAt = max<size_t>(64, unwaitedNotes.size() * 2);
+						}
+
+						unwaitedNotes.push_back({ absTime, absTime + static_cast<uint32_t>(emitLen), i->second.Cmd, chan });
 					}
 				}
 
@@ -2659,8 +2736,12 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 					// lands on a helper subroutine that ends in Return, so an
 					// entry can reach a Return it never Called. Rather than
 					// discard the whole in-progress MIDI, treat the stray Return
-					// as end-of-track, exactly like Fin: close this track and
-					// move to the next so the sequence still yields a file.
+					// as the end of the track: close this track and move to the
+					// next so the sequence still yields a file. Unlike a Fin it
+					// leaves the notes the track is sounding at their written
+					// lengths, as the player does at the same spot: this is
+					// where the conversion stops, not where the console closes
+					// the track.
 					Ctx.Warning(here, "Return with empty call stack; ending track");
 
 					if (!advanceToNextTrack())
@@ -2679,6 +2760,8 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 			else if (i->second.Cmd == 0xFF)
 			{
 				trackRuns[currentRun].endedAtFin = true;
+
+				releaseNotesAtFin();
 
 				if (!advanceToNextTrack())
 				{

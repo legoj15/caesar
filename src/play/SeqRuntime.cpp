@@ -956,8 +956,10 @@ namespace play
 			// on the engine: its open routine (0x14D8B0) stores to those three
 			// fields and the open flag and to nothing else, so tie mode, note-wait,
 			// the compare flag, the variables, and the values armed for the next
-			// note (a sweep, a portamento start key) stand as well; no capture has
-			// probed those. (A track this player stopped itself -- at a whole-song
+			// note (a sweep, a portamento start key) stand as well. Battery v6
+			// showed four of them on the console: tie mode, note-wait, an armed
+			// sweep and an armed start key all carried into the routine a track
+			// was re-opened on. (A track this player stopped itself -- at a whole-song
 			// loop-back, say, where the console's goes on -- is in the same
 			// position: its parameters stand.)
 			if (!t.ranAtAll)
@@ -1636,9 +1638,14 @@ namespace play
 					bool drop = false;
 					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
 
+					// The whole byte counts. On the console a glide at byte 200 took
+					// 2.48 times as long as the same glide at byte 127 (30.54 s against
+					// 12.31 s for five semitones; battery v6, B1), which is (200/127)^2:
+					// the 1/byte^2 law carries on past 127, with no clamp and no 7-bit
+					// mask. A Var or Rnd value is held to the byte's range.
 					if (!drop)
 					{
-						t.portaTime = clamp<int32_t>(v, 0, 127);
+						t.portaTime = clamp<int32_t>(v, 0, 255);
 					}
 
 					++t.cursor;

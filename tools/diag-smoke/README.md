@@ -92,7 +92,7 @@ read that does not advance, so it needs an eleventh byte, one past the end of
 the wave and of the file. `Cwav::Parse` must reject it (`archive damaged`)
 rather than read the byte.
 
-Four fixtures (`direct-seq-*`, `group-seq-*`) add a sequence, built by
+Five fixtures (`direct-seq-*`, `group-seq-*`) add a sequence, built by
 `build_cseq` (three commands, a Fin and one label, the smallest `.bcseq`
 `Cseq::Parse` accepts; the control round-trips byte for byte through
 `caesar-roundtrip`). `direct-seq-control` has it as the archive's own sequence
@@ -107,7 +107,14 @@ allocation. This is the one fixture that also names a marker for
 check alone cannot tell a refusal from a 4 GiB allocation that happens to
 finish. A DATA section declared that long has no fixture: the command walk runs
 off the buffer and fails the bounds check with or without a length check, so
-it could not fail first. `group-seq-control` and `group-seq-warning-names-sequence`
+it could not fail first. `direct-seq-labels-share-a-record` gives the label
+table three entries that all point at the one record: every read stays inside
+the file, but `Cseq::Parse` keeps a name per entry and `Cseq::Serialize` writes
+a record per entry, so the labels no longer fit the section they came from
+(with thousands of entries and a large name the output grew to hundreds of
+megabytes). `Parse` adds the labels up and refuses the table (`archive damaged`,
+thrown by `Cseq::Parse` itself, not by a bounds check); it also names a
+`--verify` marker. `group-seq-control` and `group-seq-warning-names-sequence`
 put a sequence first in a group, ahead of two wave archives. The group builds
 the sequence's frame and then the archives', converts the sequence last, and
 the second fixture's sequence holds a command the exporter cannot render, so
@@ -140,6 +147,7 @@ default exit status of 1 is an ordinary one.
 |---|---|---|
 | `INSTEAD GOT` | `ParseContext::Assert` (the `Error` block prints the same line; these four hit `Assert`) | `bad-magic`, `bad-bom`, `wrong-declared-length`, `info-length-overrun` |
 | `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `strg-first-offset-outside`, `file-offset-outside`, `bank-info-placement-past-end`, `embedded-file-overrun`, `group-file-overrun`, `group-length-past-end`, `direct-war-wave-past-end`, `direct-adpcm-odd-sample-past-end`, `direct-seq-labl-length-past-end` |
+| `archive damaged` | `Cseq::Parse` (the label total) | `direct-seq-labels-share-a-record` |
 | `EXPECTED A valid chunk type` / `... file type` | `ParseContext::Error` (enum default arm) | `unknown-info-chunk-id`, `unknown-file-record-type` |
 | `could not open or read file` | `ParseContext::RequireOpen` | `empty-file`, `missing-file` |
 

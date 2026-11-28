@@ -51,6 +51,7 @@ bool smfWriteFile(Smf* seq, const char* filename);
 bool smfInsertNoteOff(Smf* seq, int time, int channel, int track, int key, int velocity);
 bool smfInsertNoteOn(Smf* seq, int time, int channel, int track, int key, int velocity);
 bool smfInsertNote(Smf* seq, int time, int channel, int track, int key, int velocity, int duration);
+bool smfMoveNoteEnd(Smf* seq, int track, int channel, int key, int endTime, int newEndTime);
 bool smfInsertKeyPress(Smf* seq, int time, int channel, int track, int key, int amount);
 bool smfInsertControl(Smf* seq, int time, int channel, int track, int controlNumber, int value);
 bool smfInsertProgram(Smf* seq, int time, int channel, int track, int programNumber);
