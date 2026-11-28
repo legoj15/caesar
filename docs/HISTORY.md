@@ -7200,6 +7200,72 @@ glide, the `0xC9` start key, the `0xE3` sweep, pan under a sounding note,
 portamento bytes above 127, the voice biquad, left and right physically, and an
 attack that completes inside one update. None of them is an OpenTrack question.
 
+### #57, #52, #54: a sequence's label section, a warning's file name, two frees (2026-11-27)
+
+Three small defects reviewers had turned up while looking at other changes,
+done together because two of them needed the same thing first: a sequence in
+the smoke check's synthetic archives, which had none.
+
+**#57, the section lengths.** `Cseq::Parse` read the DATA and LABL offsets and
+lengths from the header and never compared a length with the file;
+`Cseq::Serialize` pads its output to the LABL length. A census first, over the
+93 archives: 22,420 sequences (14,553 distinct), none with a DATA or LABL end
+past its own file, the LABL section always ending exactly at the file's end.
+So the rule is strict: both declared sections must lie inside the sequence's
+own buffer, checked before the lengths reach the model. The fixture declares
+the LABL section 4 GiB long in a 160-byte sequence (in the header and in the
+section's own word, so the existing Assert that they agree still holds).
+Before: the converter exited 0, and `caesar-roundtrip` wrote 4,294,967,136
+bytes with a 6.7 GiB working set. After: `archive damaged` in both. A fixture
+for the DATA length was written and dropped: the command walk already runs off
+the buffer for it and fails the bounds check with or without the new line, so
+it could not fail first.
+
+**The label table, found on the way.** The implementer noticed that the same
+function has a second way to inflate the output with every read in bounds:
+label entries may point at one shared name record, `Parse` keeps a name per
+entry, and `Serialize` writes a record per entry. 4,000 entries naming one
+60 KB record turned a 92 KB archive into 240 MB. `Parse` now adds up what
+`Serialize` will write for the labels (the count, the entry table, each
+record with its terminator and fill) and refuses once that exceeds the
+section. Every real sequence passes, since all 22,420 re-serialise byte for
+byte and so write exactly what their section holds. Fixture: three entries on
+one record; before, exit 0 and a 192-byte round-trip of a 160-byte sequence;
+after, `archive damaged`.
+
+**#52, the warning's file name.** The offset-taking `ParseContext::Warning`,
+which `Cseq::Export` uses for all its warnings, named the newest live frame. A
+sequence inside a group is exported while the group's wave archives sit above
+it, so the line named the last of those. It now names the frame of the object
+doing the reading (`Export` already declares itself the reader, for the bounds
+checks of #41) and falls back to the newest frame when no reader is set.
+Fixture: a group holding a sequence ahead of two wave archives, the sequence
+carrying a command that warns under `-w`. Before: `WARNING IN 0.bcwav`. After:
+`WARNING IN SEQ_7.bcseq`. The issue text mentions a `Cseq::Analyse`; there is
+none. The `Analyse` callers are in `Csar::Export` and `Cbnk`, and tag `.log`
+rows with the newest frame on purpose (the `.log` is a compared output), so
+they are untouched.
+
+**#54, libsmfc.** `smfTrackDelete` freed a track's events but not the track,
+and `smfDelete` never freed the track pointer array. Two `free` calls, after
+reading the three callers of `smfTrackDelete` (each drops or replaces the
+pointer straight after). There is no leak checker on this toolchain; the
+implementer measured it with a debug-heap count on a scratch program that
+builds a sequence with events on three tracks, copies it and deletes both: 50
+blocks (1,024 bytes) left before, none after, 48 with only the array freed and
+2 with only the tracks.
+
+**Checks.** The smoke check is at 32 fixtures and 62 tool runs across the
+three programs, all passing; the three new failing-input fixtures fail on the
+build without the fixes. Mutants: with the LABL check removed its fixture
+fails; with the warning reverted its fixture fails; with the DATA check removed
+nothing fails (stated above). Corpus A/B on a tree that also held the #58
+change: the same 42 files with the same hashes and the same 15 notice streams
+as that change alone, with and without `-w`, so these fixes add nothing on real
+data. Gate: the four nets pass, 33,790 parts round-trip byte-identically.
+
+**Review.** The outside review (the fast lab reviewer; the hosted lanes had no quota left when it was launched, and the slow lab lane was full) was still running at the commit. Its findings, if any, follow as their own commit.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7360,3 +7426,6 @@ attack that completes inside one update. None of them is an OpenTrack question.
 - `review_single` (shop26) on #58, round two: approve, on a harness under AddressSanitizer and UndefinedBehaviorSanitizer; one low and three notes, the comment ones taken.
 - `review_single` (dgx) on #58, round two: still running at the commit.
 - The Haiku `reviewer` ran on no round of #58: over its weekly limit until 2026-12-03.
+- `impl` (Sonnet) on #57, #52 and #54: complete in one pass. Not started at `implement_single`: the Z.ai quota gate was refusing every GLM launch at the time (5-hour window empty). It ran the census first, wrote the fixtures before the fixes and showed each failing, dropped a DATA-length fixture that could not fail first and said so, ran three mutants, and found a fourth defect of the same family (label entries that share a record). Its worktree had been cut from the pushed commit rather than local HEAD, so it lacked the #56 commit and its smoke-check edits needed a three-way merge (three union conflicts, resolved by the orchestrator).
+- orchestrator: the label-total check in `Cseq::Parse` (15 lines), a builder parameter and one fixture, shown failing first (a 160-byte sequence round-tripped to 192 bytes).
+- `review_single` (shop26) on these fixes: still running at the commit.

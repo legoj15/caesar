@@ -293,6 +293,7 @@ void smfTrackDelete(SmfTrack* track)
       smfEventDelete(event);
       event = nextEvent;
     }
+    free(track);
   }
 }
 
@@ -580,6 +581,7 @@ void smfDelete(Smf* seq)
     {
       smfTrackDelete(seq->track[trackIndex]);
     }
+    free(seq->track);
     free(seq);
   }
 }

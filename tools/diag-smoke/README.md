@@ -33,10 +33,12 @@ always errors. Two fixtures (`embedded-file-overrun`,
 `unknown-file-record-type`) use a second base that adds a bank record and an
 embedded file. That base has no control of its own, because its 16-byte
 embedded stub is not a valid bank; `-v` shows both fixtures stop at the check
-they name, before the stub is parsed. Every fixture other than the six
+they name, before the stub is parsed. Every fixture other than the
 controls (`control`, `group-control`, `group-warc-id-collision`,
-`direct-war-control`, `direct-adpcm-control`, `bank-control`) must exit exactly
-1 (never a crash) and print its marker.
+`direct-war-control`, `direct-adpcm-control`, `bank-control`,
+`direct-seq-control`, `group-seq-control`) and
+`group-seq-warning-names-sequence` (which passes `-w` and exits 0) must exit
+exactly 1 (never a crash) and print its marker.
 
 `bank-control` swaps the stub for a whole bank with no samples and no
 instruments (`build_cbnk_empty`), which parses, converts and re-serialises.
@@ -90,6 +92,30 @@ read that does not advance, so it needs an eleventh byte, one past the end of
 the wave and of the file. `Cwav::Parse` must reject it (`archive damaged`)
 rather than read the byte.
 
+Four fixtures (`direct-seq-*`, `group-seq-*`) add a sequence, built by
+`build_cseq` (three commands, a Fin and one label, the smallest `.bcseq`
+`Cseq::Parse` accepts; the control round-trips byte for byte through
+`caesar-roundtrip`). `direct-seq-control` has it as the archive's own sequence
+(a file record, the INFO sequence record that makes `Csar::Export` convert it,
+and the bank record that names an absent file, so no bank is parsed): exit 0.
+`direct-seq-labl-length-past-end` declares its LABL section 4 GiB long, in the
+header and in the section's own word so the two agree: `Cseq::Parse` refuses it
+(`archive damaged`), where it used to accept it and `Cseq::Serialize` padded the
+section out to that length, which `caesar-roundtrip` showed as a 4 GiB
+allocation. This is the one fixture that also names a marker for
+`caesar-roundtrip --verify` (`archive damaged`, its `HARNESS` line): the crash
+check alone cannot tell a refusal from a 4 GiB allocation that happens to
+finish. A DATA section declared that long has no fixture: the command walk runs
+off the buffer and fails the bounds check with or without a length check, so
+it could not fail first. `group-seq-control` and `group-seq-warning-names-sequence`
+put a sequence first in a group, ahead of two wave archives. The group builds
+the sequence's frame and then the archives', converts the sequence last, and
+the second fixture's sequence holds a command the exporter cannot render, so
+`-w` prints one warning whose `WARNING IN` line has to name the sequence
+(`SEQ_7.bcseq`), not the last wave archive pushed above it. `caesar-play --list`
+never parses a sequence's bytes (only playing or tracing one does, and that needs
+a real bank), so neither sequence fixture says anything about the player.
+
 ## The crash check
 
 With `--roundtrip` and `--play` every fixture that was written is also given to
@@ -97,9 +123,10 @@ With `--roundtrip` and `--play` every fixture that was written is also given to
 The check asserts only that each run ends on its own with an ordinary exit
 status: a negative status (a POSIX signal), a status above 255 (a Windows
 NTSTATUS such as `0xC0000005`), and a hang past 30 s fail it. Neither tool's
-output nor which ordinary status it returned is asserted -- `caesar-roundtrip`
-exits `2` on most damaged archives, and that is fine -- so the check is about
-crashes, not diagnostics. `embedded-file-overrun`, `group-file-overrun` and
+output nor which ordinary status it returned is asserted (apart from the one
+`archive damaged` marker `direct-seq-labl-length-past-end` names for
+`caesar-roundtrip`) -- `caesar-roundtrip` exits `2` on most damaged archives,
+and that is fine -- so the check is about crashes, not diagnostics. `embedded-file-overrun`, `group-file-overrun` and
 `group-length-past-end` carry the case that matters: a child whose own length
 word names bytes the archive does not hold, which `caesar-roundtrip` has to
 report instead of copying or parsing.
@@ -112,12 +139,13 @@ default exit status of 1 is an ordinary one.
 | Family marker | Printed by | Fixtures |
 |---|---|---|
 | `INSTEAD GOT` | `ParseContext::Assert` (the `Error` block prints the same line; these four hit `Assert`) | `bad-magic`, `bad-bom`, `wrong-declared-length`, `info-length-overrun` |
-| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `strg-first-offset-outside`, `file-offset-outside`, `bank-info-placement-past-end`, `embedded-file-overrun`, `group-file-overrun`, `group-length-past-end`, `direct-war-wave-past-end`, `direct-adpcm-odd-sample-past-end` |
+| `archive damaged` | `ParseContext::CheckBounds` | `info-offset-outside`, `truncated-header`, `strg-string-overrun`, `strg-first-offset-outside`, `file-offset-outside`, `bank-info-placement-past-end`, `embedded-file-overrun`, `group-file-overrun`, `group-length-past-end`, `direct-war-wave-past-end`, `direct-adpcm-odd-sample-past-end`, `direct-seq-labl-length-past-end` |
 | `EXPECTED A valid chunk type` / `... file type` | `ParseContext::Error` (enum default arm) | `unknown-info-chunk-id`, `unknown-file-record-type` |
 | `could not open or read file` | `ParseContext::RequireOpen` | `empty-file`, `missing-file` |
 
-No code path compares a section's declared length with the file size: a header
-length that overruns the file consistently with its block is not caught at all.
+No `Csar` code path compares a section's declared length with the file size: a
+header length that overruns the file consistently with its block is not caught
+at all (a sequence's own two sections are held to its buffer, see above).
 `info-length-overrun` therefore trips a different check, the `Assert` that the
 header's INFO length equals the INFO block's own length word. The
 `archive damaged` length overruns are a STRG string length, an embedded

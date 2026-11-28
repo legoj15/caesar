@@ -579,6 +579,30 @@ House rules:
 
 ### Fixed
 
+- **A sequence whose label section lies about its size is rejected.** Two
+  holes, both in what `caesar-roundtrip` writes back. A sequence's DATA and
+  LABL sections each declare a length that was never compared with the file,
+  and the output is padded out to the LABL length: a 160-byte sequence that
+  declared 4 GiB produced a 4 GiB file. And label entries that all point at one
+  name were written out once per entry, so a 92 KB crafted file grew to 240 MB.
+  Both now stop with `archive damaged`, in the converter as well, which used
+  to accept them. Output-identical for every well-formed archive (all output
+  files and both console streams, with and without `-w`; 33,790 parts still
+  round-trip byte-identically, among them all 22,420 sequences).
+
+- **A `-w` warning about a sequence stored inside a group names the
+  sequence.** The warning's `WARNING IN` line named whatever file had been
+  opened last, which for a sequence in a group is the group's last wave
+  archive. No archive in the 93-archive corpus stores a sequence that way, so
+  this is output-identical there; for an archive that does, it changes the
+  `-w` text on stderr only.
+
+- **The MIDI writer frees its track structures.** Every converted sequence
+  left a few dozen bytes behind until the program exited (the track records and
+  the list that holds them). Harmless for the converter, which exits, but it
+  would grow in anything that keeps the library loaded. Output-identical (all
+  output files and both console streams, with and without `-w`).
+
 - **A track that has ended cannot be opened again.** Once a track reaches its
   end the console gives it back, and every later OpenTrack to that track does
   nothing for the rest of the play, the next loop pass included. The

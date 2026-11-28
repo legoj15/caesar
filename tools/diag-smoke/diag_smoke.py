@@ -12,7 +12,9 @@ anywhere, including the public three-OS CI.
 
 With --roundtrip and --play it also runs `caesar-roundtrip --verify` and
 `caesar-play --list` on every fixture written and fails any run that crashes (a
-signal, a Windows NTSTATUS exit, or a hang); their output is not asserted.
+signal, a Windows NTSTATUS exit, or a hang); their output is not asserted,
+except where a fixture names one marker for `--verify` (a refusal that must be
+reported instead of acted on).
 
 Usage:
     python tools/diag-smoke/diag_smoke.py --caesar <caesar binary>
@@ -66,6 +68,7 @@ def pad32(buf):
 # reference (0x220B) points at the trailing block just past them.
 INFO_TABLE_IDS = (0x2100, 0x2101, 0x2102, 0x2103, 0x2104, 0x2105, 0x2106)
 INFO_END_ID = 0x220B
+INFO_CSEQ_ID = 0x2100
 INFO_CBNK_ID = 0x2101
 INFO_CWAR_ID = 0x2103
 INFO_CGRP_ID = 0x2105
@@ -73,6 +76,11 @@ INFO_FILE_ID = 0x2106
 
 # Size of the 8 (id, offset) reference pairs after the INFO magic and length.
 INFO_REFS_SIZE = 8 * 8
+
+# The file id a sequence carries inside a group. Not a sequence the archive's own
+# INFO lists, so the group converts it (Cgrp::Export skips the ids Csar did), and
+# a name that is no symbol, so the output is named SEQ_7.
+GROUP_SEQUENCE_FILE_ID = 7
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +186,68 @@ def build_cwav_dsp_adpcm(sample_count, frames=ADPCM_FRAMES, sample_rate=16384, c
     return bytes(wav)
 
 
+# The commands of a synthetic sequence, in the plain command map Cseq::Parse reads:
+# a note is a key, a velocity and a variable-length note length; 0x80 is a rest
+# (one variable-length argument); 0xB1 is the envelope-hold override with one
+# byte argument, which Cseq::Export cannot render and reports as a -w warning;
+# 0xFF is the Fin that ends the track. Every list is nine bytes: the DATA block
+# is padded to 0x20, and Parse reads that zero padding as three-byte notes, so a
+# multiple of three padding bytes keeps the last of them from reaching into LABL.
+CSEQ_CLEAN = bytes([0x3C, 0x64, 0x18, 0x3E, 0x64, 0x18, 0x80, 0x18, 0xFF])
+CSEQ_WITH_HOLD = bytes([0x3C, 0x64, 0x18, 0x3E, 0x64, 0x18, 0xB1, 0x00, 0xFF])
+
+
+def build_cseq(commands=CSEQ_CLEAN, labl_length=None, label_entries=1):
+    # Cseq::Parse: a 0x40-byte header (magic, BOM, header length, version, the
+    # whole-file length Assert'ed against the span, block count 2, the 0x5000
+    # DATA and 0x5001 LABL placements), the DATA section, then the LABL section.
+    # Both sections carry their own length word, which Parse Assert's against the
+    # header's. `labl_length` replaces the declared LABL length in the header AND
+    # in the section's own word, so the two agree and the Assert holds: the bytes
+    # on disk stay the real ones, only what the file claims about them changes.
+    # `label_entries` is the number of entries in the label table; they all point
+    # at the one record.
+    if len(commands) % 3 != 0:
+        raise HarnessError("a sequence's command list must be a multiple of three bytes")
+
+    data_off = 0x40
+    data_real = 0x20
+
+    data = bytearray(b"DATA")
+    data += u32(data_real)
+    data += commands
+    data += b"\0" * (data_real - len(data))
+
+    # LABL: the label count, one (0x5100, offset) entry per label with the
+    # offset relative to LABL + 8, then the 0x1F00 records (the target, relative
+    # to DATA + 8, the name length, the name and zero fill to a 4-byte boundary).
+    labl = bytearray(b"LABL")
+    labl += u32(0)  # block length, patched after padding
+    labl += u32(label_entries)
+
+    for _ in range(label_entries):
+        labl += u32(0x5100) + u32(4 + 8 * label_entries)
+
+    labl += u32(0x1F00) + u32(0) + u32(4) + b"main" + b"\0" * 4
+    pad32(labl)
+    labl_real = len(labl)
+    labl[4:8] = u32(labl_real if labl_length is None else labl_length)
+
+    labl_off = data_off + len(data)
+    total = labl_off + labl_real
+
+    seq = bytearray(b"CSEQ")
+    seq += b"\xFF\xFE" + u16(0x40)
+    seq += u32(0x02010000) + u32(total) + u32(2)
+    seq += u32(0x5000) + u32(data_off) + data[4:8]
+    seq += u32(0x5001) + u32(labl_off) + labl[4:8]
+    seq += b"\0" * (data_off - len(seq))
+    seq += data
+    seq += labl
+
+    return bytes(seq)
+
+
 def build_bcwar(wav_blobs):
     # Cwar::Parse: the same 0x2C-byte header shape as the wave (block count 2,
     # the 0x6800 INFO and 0x6801 FILE placements), an INFO chunk whose
@@ -225,8 +295,8 @@ def build_bcgrp(files):
     # a 0x1F00 presence marker, the offset relative to FILE + 8, and the
     # length. Export switches on each blob's own magic and recurses; a CWAR
     # blob is dumped and stored in the archive's shared Cwars map. `layout`
-    # carries the offset of each blob's whole-file length word (the one Export
-    # reads at blob + 12), relative to the group.
+    # carries the offset of each wave archive's whole-file length word (the one
+    # Export reads at blob + 12), relative to the group.
     info_off = 0x40
     info_len = 12 + 24 * len(files)
     file_off = info_off + (info_len + 0x1F) // 0x20 * 0x20
@@ -251,7 +321,8 @@ def build_bcgrp(files):
     for file_id, blob in files:
         info += u32(file_id) + u32(0x1F00) + u32(blob_rel) + u32(len(blob))
 
-        layout["war_length_words"].append(file_off + 8 + blob_rel + 12)
+        if blob[:4] == b"CWAR":
+            layout["war_length_words"].append(file_off + 8 + blob_rel + 12)
 
         blob_rel += len(blob)
 
@@ -288,8 +359,27 @@ def build_cbnk_empty(info_offset=0x20, table_offsets=(16, 20)):
     return bytes(bank)
 
 
+def info_table(entry_id, records):
+    # An INFO sub-table: the record count, one (entry id, offset) entry per record
+    # with the offset relative to the table's start, then the records themselves.
+    # One record lands at table + 12, as the hand-built one-record tables below do.
+    table = bytearray(u32(len(records)))
+    cursor = 4 + 8 * len(records)
+
+    for record in records:
+        table += u32(entry_id) + u32(cursor)
+
+        cursor += len(record)
+
+    for record in records:
+        table += record
+
+    return bytes(table)
+
+
 def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_war=False,
-                  war_wave=None, war_sibling=True, bank_file=None):
+                  war_wave=None, war_sibling=True, bank_file=None, sequence=None,
+                  group_sequence=None):
     """Return (bytearray, layout) for a minimal archive Csar::Parse accepts.
 
     All seven INFO tables are empty (a lone zero count word) unless asked:
@@ -307,7 +397,14 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     `war_wave` replaces the archive's PCM8 wave with another wave file, and
     `war_sibling=False` leaves out the second wave file, so the wave archive is
     the last thing in the .bcsar (its end is the file's end when it ends on the
-    block boundary, which `layout["war_end"]` lets a fixture assert).
+    block boundary, which `layout["war_end"]` lets a fixture assert);
+    `sequence` adds a sequence of the archive's own (build_cseq bytes) -- one
+    internal file record holding the .bcseq, an INFO sequence record that makes
+    Csar::Export convert it, and the bank record that record must name (its file
+    is an absent one, so no bank file is parsed); `group_sequence` puts a
+    sequence (build_cseq bytes) in the group, ahead of the group's wave archives
+    (it needs `group_wars`), where Cgrp::Export converts it after the wave
+    archives have been built.
     `layout` carries the absolute offsets the builders below patch.
     """
     layout = {}
@@ -317,9 +414,10 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     group = None
     group_layout = None
     if group_wars is not None:
-        group, group_layout = build_bcgrp(
-            [(file_id, build_bcwar([build_cwav_pcm8()])) for file_id in group_wars]
-        )
+        group_files = [(file_id, build_bcwar([build_cwav_pcm8()])) for file_id in group_wars]
+        if group_sequence is not None:
+            group_files.insert(0, (GROUP_SEQUENCE_FILE_ID, group_sequence))
+        group, group_layout = build_bcgrp(group_files)
 
     # The direct wave archive and the wave file that follows it. The sibling has
     # the same length as the archive's own wave and different samples, so a read
@@ -386,7 +484,28 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     # FILE block layout (decided before INFO is assembled because the file
     # record carries the embedded file's offset relative to FILE + 8).
     embedded_rel = 0x18
-    if file_with_embedded or group_wars is not None or direct_war:
+    if sequence is not None:
+        # The sequence is file 0, internal, and the only embedded file. Csar::Parse
+        # reads a sequence record as: the file id, two words, the type (0x2203, a
+        # sequence), the offset of the bank reference, one word and the symbol
+        # index (index 0 is "A"); then, at the bank-reference offset 0x44, the
+        # track mask 8 bytes in and the start offset 0x10 in (both zero) and the
+        # bank's index into the bank table, a half-word 0x1C bytes past the
+        # record's seven words. The bank record names file 1, an absent one (a
+        # record of type 0), so Csar::Export makes the bank's directory and parses
+        # nothing for it.
+        seq_record = bytearray(0x64)
+        seq_record[0:28] = (u32(0) + u32(0) + u32(0x7F) + u32(0x2203)
+                            + u32(0x44) + u32(0) + u32(0))
+
+        tables[INFO_CSEQ_ID] = info_table(0x2200, [bytes(seq_record)])
+        tables[INFO_CBNK_ID] = info_table(
+            0x2206, [u32(1) + u32(0) + u32(0) + u32(0) + u32(0)])
+        tables[INFO_FILE_ID] = info_table(0x220A, [
+            u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(embedded_rel) + u32(len(sequence)),
+            u32(0),
+        ])
+    elif file_with_embedded or group_wars is not None or direct_war:
         # File record 0x220C: type, 0xC, 0, one reserved word, offset relative
         # to FILE + 8, length. The embedded file lands at FILE + 0x20.
         if group is not None:
@@ -459,6 +578,9 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
             layout["war_record_offset"] = embedded_off + 0x40 + 12 + 4
             layout["war_sibling_record_offset"] = (sibling_off - embedded_off) - (war_file_off + 8)
             file_block += sibling
+    elif sequence is not None:
+        layout["embedded"] = file_off + len(file_block)
+        file_block += sequence
     elif file_with_embedded:
         embedded_off = file_off + len(file_block)
         layout["embedded"] = embedded_off
@@ -746,6 +868,54 @@ def build_direct_adpcm_odd_sample_past_end():
     return build_adpcm_wave_archive(17)
 
 
+def build_direct_seq_control():
+    # Not a failure fixture: Csar::Export converts the archive's one sequence
+    # (three commands and a Fin, one label) into a .bcseq and a .mid, exit 0 with
+    # nothing reported. This is the base the two fixtures below mutate; it proves
+    # the synthetic sequence itself converts and round-trips.
+    return build_archive(sequence=build_cseq())[0]
+
+
+def build_direct_seq_labl_length_past_end():
+    # Cseq::Parse, the LABL section: the header and the section's own length word
+    # agree on 0xFFFFFF00 (nearly 4 GiB) in a file of 160 bytes, so the Assert
+    # that the two match holds and nothing else in Parse reads the length.
+    # Cseq::Serialize pads the section out to it, which is what makes
+    # caesar-roundtrip allocate gigabytes; the converter itself never uses it and
+    # used to convert the sequence without a word. The sequence's own bytes are
+    # the control's. A DATA section declared that long has no fixture of its own:
+    # Parse's command walk runs off the end of the buffer for it and fails the
+    # bounds check whether or not the length is checked, so it passes either way.
+    return build_archive(sequence=build_cseq(labl_length=0xFFFFFF00))[0]
+
+
+def build_direct_seq_labels_share_a_record():
+    # Cseq::Parse, the label table: three entries that all point at the one
+    # record. Parse keeps a name per entry and Cseq::Serialize writes a record
+    # per entry, so the labels it would write no longer fit the section they
+    # came from; with thousands of entries and a large name, caesar-roundtrip's
+    # output grew to hundreds of megabytes from a file of a few kilobytes. Every
+    # read stays inside the file, so no bounds check sees it.
+    return build_archive(sequence=build_cseq(label_entries=3))[0]
+
+
+def build_group_seq_control():
+    # Not a failure fixture: a group whose first file is a sequence and whose next
+    # two are wave archives. Cgrp::Export builds the sequence (its frame goes onto
+    # the parse context) and then both wave archives (their frames sit above it);
+    # the sequence is parsed and converted last. Exit 0 with nothing reported.
+    return build_archive(group_wars=(1, 2), group_sequence=build_cseq())[0]
+
+
+def build_group_seq_warning():
+    # Cseq::Export's -w warnings, by position, for a sequence that sits below its
+    # group's wave archives on the parse context's frame list: the sequence carries
+    # a command Export cannot render (0xB1), so under -w it prints one warning,
+    # and the line that says which file it is in has to name the sequence, not the
+    # wave archive that was pushed last.
+    return build_archive(group_wars=(1, 2), group_sequence=build_cseq(CSEQ_WITH_HOLD))[0]
+
+
 def build_empty_file():
     # The Csar constructor: ParseContext::RequireOpen rejects a zero-length file
     # (the other half is the missing-file case below).
@@ -769,8 +939,13 @@ def build_missing_file():
 #   could not open ...  ParseContext::RequireOpen throw
 # ---------------------------------------------------------------------------
 
+# `args` go to caesar before the fixture path (-w must precede it). `tool_markers`
+# maps one of the other programs' modes ("--verify" for caesar-roundtrip) to a
+# regex its output must carry on this fixture; every other run asserts only that
+# the program ends on its own.
 Case = collections.namedtuple(
-    "Case", "name mechanism build expect_exit marker forbid"
+    "Case", "name mechanism build expect_exit marker forbid args tool_markers",
+    defaults=((), {}),
 )
 
 CASES = [
@@ -824,6 +999,18 @@ CASES = [
          build_direct_adpcm_control, 0, r"\S", r"ERROR IN"),
     Case("direct-adpcm-odd-sample-past-end", "the wave declares 17 samples: the odd one's byte is past the wave, at the file's end",
          build_direct_adpcm_odd_sample_past_end, 1, r"archive damaged", None),
+    Case("direct-seq-control", "a sequence of the archive's own: three commands, a Fin and a label",
+         build_direct_seq_control, 0, r"\S", r"ERROR IN"),
+    Case("direct-seq-labl-length-past-end", "the sequence declares its LABL section 4 GiB long",
+         build_direct_seq_labl_length_past_end, 1, r"archive damaged", None,
+         tool_markers={"--verify": r"archive damaged"}),
+    Case("direct-seq-labels-share-a-record", "three label entries of the sequence point at one record",
+         build_direct_seq_labels_share_a_record, 1, r"archive damaged", None,
+         tool_markers={"--verify": r"archive damaged"}),
+    Case("group-seq-control", "a group holding a sequence ahead of two wave archives",
+         build_group_seq_control, 0, r"\S", r"ERROR IN"),
+    Case("group-seq-warning-names-sequence", "-w: a warning from a group's sequence names the sequence, not a wave archive",
+         build_group_seq_warning, 0, r"WARNING IN\s+SEQ_7\.bcseq", r"ERROR IN", args=("-w",)),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -852,7 +1039,7 @@ def run_case(case, caesar, work, out_dir):
     # in the caller's checkout.
     try:
         proc = subprocess.run(
-            [caesar, "-o", out_dir, fixture],
+            [caesar, "-o", out_dir] + list(case.args) + [fixture],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
@@ -907,8 +1094,9 @@ def is_crash(returncode):
 def run_crash_check(label, argv_prefix, case, path, work):
     """Run one read-only tool on one fixture; return (passed, line, output).
 
-    Only that the tool ends on its own with an ordinary exit status is asserted:
-    not its output, and not which ordinary status.
+    Only that the tool ends on its own with an ordinary exit status is asserted,
+    not which ordinary status, and its output only where the fixture names a
+    marker for this tool's mode (Case.tool_markers).
     """
     try:
         proc = subprocess.run(
@@ -935,8 +1123,13 @@ def run_crash_check(label, argv_prefix, case, path, work):
     else:
         exit_label = "%d" % proc.returncode
 
-    passed = not is_crash(proc.returncode)
-    line = "%s %-22s %-26s exit=%s" % ("PASS" if passed else "FAIL", label, case.name, exit_label)
+    marker = case.tool_markers.get(argv_prefix[1])
+    marker_missing = marker is not None and re.search(marker, combined) is None
+
+    passed = not is_crash(proc.returncode) and not marker_missing
+    line = "%s %-22s %-26s exit=%s%s" % (
+        "PASS" if passed else "FAIL", label, case.name, exit_label,
+        "  marker=MISSING" if marker_missing else "")
     return passed, line, combined
 
 

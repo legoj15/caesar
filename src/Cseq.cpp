@@ -12,6 +12,7 @@
 #include <map>
 #include <set>
 #include <stack>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -308,17 +309,25 @@ bool Cseq::Parse()
 	uint32_t dataOffset = Ctx.ReadFixLen(pos, 4);
 	uint32_t dataLength = Ctx.ReadFixLen(pos, 4);
 
-	// Retain the DATA-section offset on the model: Export derives every command
-	// position (and every diagnostic AT POSITION) from it, without touching Data.
-	// Retain the section lengths/offset too, for Serialize's exact reconstruction.
-	DataOffset = dataOffset;
-	DataLength = dataLength;
-
 	if (!Ctx.Assert(pos, 0x5001, Ctx.ReadFixLen(pos, 4))) { return false; }
 
 	uint32_t lablOffset = Ctx.ReadFixLen(pos, 4);
 	uint32_t lablLength = Ctx.ReadFixLen(pos, 4);
 
+	// Hold both sections to the sequence's own buffer. Every real sequence's DATA
+	// and LABL sections end inside it (LABL exactly at its end), so a section that
+	// runs past it is damaged, whatever else its words say. The lengths are used
+	// only by Serialize, which pads its output out to them: a length near 2^32
+	// would make it allocate gigabytes for a file of a few hundred bytes.
+	Ctx.CheckBounds(Data + dataOffset, dataLength);
+	Ctx.CheckBounds(Data + lablOffset, lablLength);
+
+	// Retain the DATA-section offset on the model: Export derives every command
+	// position (and every diagnostic AT POSITION) from it, without touching Data.
+	// Retain the section lengths/offset too, for Serialize's exact reconstruction.
+	// Only values the checks above accepted reach the model.
+	DataOffset = dataOffset;
+	DataLength = dataLength;
 	LablOffset = lablOffset;
 	LablLength = lablLength;
 
@@ -340,6 +349,16 @@ bool Cseq::Parse()
 
 	map<uint8_t*, CseqLabl> labls;
 
+	// What Serialize writes for the label section: the count, the entry table,
+	// and one record per ENTRY (the target, the name, its terminator and fill).
+	// In every real sequence each entry has a record of its own and the total
+	// fits the section (all of them re-serialise byte for byte). Entries can
+	// also be made to share a record, and Serialize would then write that record
+	// out once per entry: a few thousand entries naming one large record turn a
+	// small file into hundreds of megabytes of output. A table that adds up to
+	// more than its section holds is damaged.
+	uint64_t lablBytes = 4 + static_cast<uint64_t>(lablCount) * 8;
+
 	for (uint32_t i = 0; i < lablCount; ++i)
 	{
 		pos = lablOffsets[i];
@@ -349,9 +368,18 @@ bool Cseq::Parse()
 		CseqLabl labl;
 		uint32_t labelTarget = Ctx.ReadFixLen(pos, 4);
 		labl.Offset = Data + dataOffset + 8 + labelTarget;
-		uint32_t lablLength = Ctx.ReadFixLen(pos, 4);
-		Ctx.CheckBounds(pos, lablLength);
-		labl.Label = string(reinterpret_cast<const char*>(pos), lablLength);
+		uint32_t nameLength = Ctx.ReadFixLen(pos, 4);
+		Ctx.CheckBounds(pos, nameLength);
+
+		lablBytes += 12 + static_cast<uint64_t>(nameLength);
+		lablBytes += 4 - (lablBytes % 4);
+
+		if ((lablBytes + 8) > lablLength)
+		{
+			throw runtime_error("archive damaged: a sequence's labels add up to more than its label section holds");
+		}
+
+		labl.Label = string(reinterpret_cast<const char*>(pos), nameLength);
 
 		// The pointer-keyed map collapses labels that share a target (last wins),
 		// which is what Export wants (one marker per offset); the full-fidelity list

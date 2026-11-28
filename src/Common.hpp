@@ -167,9 +167,11 @@ struct ParseContext
 	// depends on resolving a frame. Where a reader locates a warning by a stored
 	// offset it already knows (e.g. Cseq's emit walk over a parsed command map,
 	// which holds no live pointer at all), pass it here and the AT POSITION line
-	// is the true in-file offset. IN still names the newest frame, so prefer the
-	// pointer form whenever a pointer into the buffer is in hand. Identical
-	// output format to the pointer form.
+	// is the true in-file offset. IN names the current reader's frame (the walk's
+	// own object, see ReaderScope), or the newest frame when no reader is set, so
+	// a caller outside a reader scope should prefer the pointer form whenever a
+	// pointer into the buffer is in hand. Identical output format to the pointer
+	// form.
 	void Warning(uint32_t position, std::string msg, const std::string& noticeCategory = "");
 	void FlushNotices(const std::string& inputName);
 	uint32_t Push(std::string fileName, uint8_t* data, std::streamoff length);

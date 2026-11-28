@@ -205,9 +205,13 @@ void ParseContext::Warning(uint8_t* pos, string msg, const string& noticeCategor
 // that AT POSITION is the caller-supplied value verbatim -- no frame is resolved
 // for the position, which the emit walks need because they locate their
 // diagnostics by a stored offset with no live pointer in hand. IN names the
-// newest frame. The `hex << setfill('0') << uppercase << setw(8)` formatting
-// matches byte-for-byte, so a site that already resolved to its own buffer
-// prints the same bytes through either overload.
+// object doing the reading (the frame of the ReaderScope the walk runs under):
+// the newest frame is only that object's own when nothing was pushed after it,
+// and a sequence in a group is exported with the group's wave archives pushed
+// above it. With no reader set it falls back to the newest frame. The
+// `hex << setfill('0') << uppercase << setw(8)` formatting matches
+// byte-for-byte, so a site that already resolved to its own buffer prints the
+// same bytes through either overload.
 void ParseContext::Warning(uint32_t position, string msg, const string& noticeCategory)
 {
 	if (!noticeCategory.empty())
@@ -217,8 +221,10 @@ void ParseContext::Warning(uint32_t position, string msg, const string& noticeCa
 
 	if (ShowWarnings)
 	{
+		const Frame* reader = ReaderFrame();
+
 		cerr << hex << setfill('0') << uppercase << endl;
-		cerr << "WARNING IN\t" << (Frames.empty() ? string() : Frames.back().Name) << endl;
+		cerr << "WARNING IN\t" << (reader != nullptr ? reader->Name : (Frames.empty() ? string() : Frames.back().Name)) << endl;
 		cerr << "AT POSITION\t0x" << setw(8) << position << endl;
 		cerr << "MESSAGE\t\t" << msg << endl;
 		cerr << endl;
