@@ -2,9 +2,9 @@
 
 // caesar_play — the suite stage-2 offline dry player. Public surface shared by
 // the loader, the voice DSP, the sequencer and the CLI. Nothing here reaches
-// into caesar_core's export paths: the engine is a parallel consumer of the
-// same parsed models (Csar/Cbnk/Cseq/Cwav), so the shipped converter's A/B and
-// round-trip guards keep watching caesar_core unchanged.
+// into caesar_core's export paths: the player is a consumer of the same parsed
+// models (Csar/Cbnk/Cseq/Cwav) and of the core's sequencing VM (SeqVm.hpp),
+// which decides what executes when; everything about sound is here.
 
 #include <cstddef>
 #include <cstdint>

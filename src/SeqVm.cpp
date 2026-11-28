@@ -1,7 +1,5 @@
 #include "SeqVm.hpp"
 
-#include <stdexcept>
-
 using namespace std;
 
 namespace
@@ -17,15 +15,6 @@ namespace
 SeqVm::SeqVm(const map<uint32_t, CseqCmd>& cmds, uint32_t mask, const SeqVmPolicy& rules, SeqVmSink& out)
 	: commands(cmds), policy(rules), sink(out), allocMask(mask)
 {
-	// Only the player's side of each policy switch is implemented so far. A
-	// consumer that asks for the other side must not silently get the player's,
-	// in any build, so this is not an assert.
-	if ((policy.loopBack != SeqVmPolicy::LoopBack::EndTrack)
-		|| (policy.badOpenOffset != SeqVmPolicy::BadOpenOffset::KeepRoutine)
-		|| (policy.maxOpens != 0))
-	{
-		throw std::logic_error("SeqVm: a policy value that is not implemented yet was requested");
-	}
 }
 
 bool SeqVm::start(uint32_t startOffset)
@@ -49,6 +38,9 @@ bool SeqVm::start(uint32_t startOffset)
 
 	SeqVmOpen open{ tick, 0, first->first, -1, startOffset, true };
 	sink.trackOpened(open);
+
+	SeqVmOpenReport report{ tick, -1, 0, commands.end(), first->first, SeqVmOpenOutcome::Initial, false, false };
+	sink.opened(report);
 
 	return true;
 }
@@ -74,6 +66,29 @@ int16_t SeqVm::readVar(int track, int32_t idx) const
 	}
 
 	return tracks[track].vars[idx - 32];
+}
+
+bool SeqVm::varWritten(int track, int32_t idx) const
+{
+	if (idx < 32)
+	{
+		return globalWritten[idx];
+	}
+
+	return tracks[track].varWritten[idx - 32];
+}
+
+// A read where the converter surfaces a never-written slot: a Var argument and
+// a comparison's target. (An arithmetic op that reads its own target does not
+// come through here.) On hardware the game seeds such slots; 0 stands in.
+int32_t SeqVm::readVarReported(int track, SeqVmCmdIt it, int32_t idx)
+{
+	if (!varWritten(track, idx))
+	{
+		sink.diag(track, tick, it, SeqVmDiag::VarUnwritten, idx);
+	}
+
+	return readVar(track, idx);
 }
 
 void SeqVm::writeVar(int track, int32_t idx, int32_t value)
@@ -105,24 +120,28 @@ void SeqVm::writeVar(int track, int32_t idx, int32_t value)
 // Resolve a command's Suffix1-governed argument the way Cseq::Export does:
 // a Var slot reads the live VM (out-of-range -> drop), a Rnd slot stands in
 // the range midpoint (PRNG-free; stage 4 wires the real LCG), else the raw.
-int32_t SeqVm::resolveArg(int track, const CseqCmd& cmd, int slot, bool& drop) const
+int32_t SeqVm::resolveArg(int track, SeqVmCmdIt it, int slot, bool& drop)
 {
+	const CseqCmd& cmd = it->second;
 	int32_t raw = cmd.Args[slot];
 
 	if (cmd.Suffix1 == SuffixType::Var)
 	{
 		if (raw < 0 || raw >= 48)
 		{
+			sink.diag(track, tick, it, SeqVmDiag::VarIndexDrop, raw);
 			drop = true;
 			return 0;
 		}
 
-		return readVar(track, raw);
+		return readVarReported(track, it, raw);
 	}
 
 	if (cmd.Suffix1 == SuffixType::Rnd)
 	{
-		return (cmd.Arg1Rnd.first + cmd.Arg1Rnd.second) / 2;
+		int32_t mid = (cmd.Arg1Rnd.first + cmd.Arg1Rnd.second) / 2;
+		sink.diag(track, tick, it, SeqVmDiag::RndMidpoint, mid);
+		return mid;
 	}
 
 	return raw;
@@ -132,7 +151,8 @@ int32_t SeqVm::resolveArg(int track, const CseqCmd& cmd, int slot, bool& drop) c
 // its own arguments (parse: Suffix2 Time/TimeRnd/TimeVar). Resolve it the way
 // the primary arg resolves -- a TimeVar reads the live VM, a TimeRnd stands in
 // the range midpoint (PRNG-free), a plain Time is the raw s16. Returns 0 (an
-// instant set) for a non-`_t` command or a negative/dropped duration.
+// instant set) for a non-`_t` command or a negative/dropped duration. Nothing
+// is reported: the converter flattens every ramp and never reads the duration.
 uint32_t SeqVm::rampTicks(int track, const CseqCmd& cmd) const
 {
 	if (cmd.Suffix2 == SuffixType::None || cmd.Args.empty())
@@ -165,9 +185,11 @@ uint32_t SeqVm::rampTicks(int track, const CseqCmd& cmd) const
 // The extended (0xF0) variable + comparison ops -- ported verbatim from
 // Cseq::Export's convert-time VM so [If] gates resolve exactly. All instant
 // (no time), so a track never desyncs on them. Any other extended op goes to
-// the sink.
-void SeqVm::execExtended(int track, uint32_t offset, const CseqCmd& cmd)
+// the sink. Args[0] is the target variable (a plain byte, never a Var read);
+// Args[1] is the operand, resolvable through a Var/Rnd prefix.
+void SeqVm::execExtended(int track, SeqVmCmdIt it)
 {
+	const CseqCmd& cmd = it->second;
 	uint8_t ext = cmd.Cmd;
 	Track& t = tracks[track];
 
@@ -177,16 +199,17 @@ void SeqVm::execExtended(int track, uint32_t offset, const CseqCmd& cmd)
 
 		if (idx < 0 || idx >= 48)
 		{
-			sink.commandDropped(track, tick, offset, cmd);
+			sink.diag(track, tick, it, SeqVmDiag::VarOpIndexRange, idx);
+			sink.commandDropped(track, tick, it->first, cmd);
 			return;
 		}
 
 		bool drop = false;
-		int32_t op = resolveArg(track, cmd, 1, drop);
+		int32_t op = resolveArg(track, it, 1, drop);
 
 		if (drop)
 		{
-			sink.commandDropped(track, tick, offset, cmd);
+			sink.commandDropped(track, tick, it->first, cmd);
 			return;
 		}
 
@@ -198,7 +221,17 @@ void SeqVm::execExtended(int track, uint32_t offset, const CseqCmd& cmd)
 			case 0x81: writeVar(track, idx, cur + op); break;
 			case 0x82: writeVar(track, idx, cur - op); break;
 			case 0x83: writeVar(track, idx, cur * op); break;
-			case 0x84: if (op != 0) { writeVar(track, idx, cur / op); } break;
+			case 0x84:
+				// divvar: a divisor of 0 leaves the variable unchanged, as the engine does.
+				if (op != 0)
+				{
+					writeVar(track, idx, cur / op);
+				}
+				else
+				{
+					sink.diag(track, tick, it, SeqVmDiag::DivZero, 0);
+				}
+				break;
 			case 0x85:
 			{
 				int32_t v = cur;
@@ -216,12 +249,26 @@ void SeqVm::execExtended(int track, uint32_t offset, const CseqCmd& cmd)
 				writeVar(track, idx, v);
 				break;
 			}
-			case 0x86: writeVar(track, idx, op / 2); break;  // randvar -> midpoint
+			case 0x86:
+				// randvar -> midpoint (the VM is PRNG-free).
+				sink.diag(track, tick, it, SeqVmDiag::Randvar, op);
+				writeVar(track, idx, op / 2);
+				break;
 			case 0x87: writeVar(track, idx, cur & op); break;
 			case 0x88: writeVar(track, idx, cur | op); break;
 			case 0x89: writeVar(track, idx, cur ^ op); break;
 			case 0x8A: writeVar(track, idx, ~static_cast<uint16_t>(op)); break;
-			case 0x8B: if (op != 0) { writeVar(track, idx, cur % op); } break;
+			case 0x8B:
+				// modvar: a divisor of 0 leaves the variable unchanged.
+				if (op != 0)
+				{
+					writeVar(track, idx, cur % op);
+				}
+				else
+				{
+					sink.diag(track, tick, it, SeqVmDiag::ModZero, 0);
+				}
+				break;
 			default: break;
 		}
 	}
@@ -231,20 +278,30 @@ void SeqVm::execExtended(int track, uint32_t offset, const CseqCmd& cmd)
 
 		if (idx < 0 || idx >= 48)
 		{
-			sink.commandDropped(track, tick, offset, cmd);
+			sink.diag(track, tick, it, SeqVmDiag::VarOpIndexRange, idx);
+			sink.commandDropped(track, tick, it->first, cmd);
 			return;
 		}
 
+		// Whether a Var operand reads a never-written slot, taken before the
+		// operand is resolved (resolving writes nothing, but this is the
+		// converter's order).
+		bool opVarUnwritten = (cmd.Suffix1 == SuffixType::Var)
+			&& (cmd.Args.size() > 1) && (cmd.Args[1] >= 0) && (cmd.Args[1] < 48)
+			&& !varWritten(track, cmd.Args[1]);
+
 		bool drop = false;
-		int32_t op = resolveArg(track, cmd, 1, drop);
+		int32_t op = resolveArg(track, it, 1, drop);
 
 		if (drop)
 		{
-			sink.commandDropped(track, tick, offset, cmd);
+			sink.commandDropped(track, tick, it->first, cmd);
 			return;
 		}
 
-		int32_t lhs = readVar(track, idx);
+		t.lastCmpGameDriven = !varWritten(track, idx) || opVarUnwritten;
+
+		int32_t lhs = readVarReported(track, it, idx);
 		bool result = t.cmpFlag;
 
 		switch (ext)
@@ -267,33 +324,95 @@ void SeqVm::execExtended(int track, uint32_t offset, const CseqCmd& cmd)
 	else
 	{
 		// mod2-4 / userproc: no sequencing effect, instant.
-		bool drop = false;
-		int32_t value = cmd.Args.empty() ? 0 : resolveArg(track, cmd, 0, drop);
-		SeqVmCommand c{ tick, offset, cmd, value, drop, rampTicks(track, cmd) };
+		SeqVmCommand c{ tick, it->first, cmd, 0, false, rampTicks(track, cmd) };
 		sink.command(track, c);
 	}
 }
 
-// Activate a track at `offset`. The first open gives it fresh per-track state
-// (SeqTrack::InitParam); a later one keeps its parameters and resets only the
-// parse state (see below).
+// An OpenTrack (0x88), in the converter's order of checks: a track the
+// allocation mask leaves out (the OpenTrack arm 0x2E37E4 finds no track
+// object and returns), a track opening itself (0x2E37FC cmp r5, r8: nothing),
+// the open cap, then the open counts and the offset, a finished track, and a
+// first open or a re-open; an index of 16 or more is ignored.
+//
 // Re-opening a track closes it first (Session 8 Q1, 0x2E3804 SeqTrack::Close),
 // which releases every channel it owns -- before the engine looks at the new
-// offset (0x2E3814), so also when that offset is no command.
-void SeqVm::openTrack(int opener, uint32_t at, int idx, uint32_t offset)
+// offset (0x2E3814), so also when that offset is no command. A track that
+// reached Fin was given back: there is nothing to close.
+void SeqVm::openTrack(int opener, SeqVmCmdIt openCmd)
 {
-	Track& t = tracks[idx];
+	const CseqCmd& cmd = openCmd->second;
 
-	SeqVmOpen open{ tick, idx, offset, opener, at, !t.ranAtAll };
-	sink.openClosesTrack(open);
+	if (cmd.Args.size() < 2)
+	{
+		return;
+	}
+
+	const int idx = cmd.Args[0];
+	const uint32_t offset = static_cast<uint32_t>(cmd.Args[1]);
+
+	SeqVmOpenReport report{ tick, opener, idx, openCmd, offset, SeqVmOpenOutcome::IndexRange, false, false };
+
+	if (idx < 0 || idx >= 16)
+	{
+		sink.opened(report);
+		return;
+	}
+
+	Track& t = tracks[idx];
+	report.targetWasActive = t.active;
+	report.targetFinished = trackFinished(idx);
+
+	if ((allocMask & (1u << idx)) == 0)
+	{
+		report.outcome = SeqVmOpenOutcome::Unallocated;
+		sink.opened(report);
+		return;
+	}
+
+	if (idx == opener)
+	{
+		return;
+	}
+
+	if (policy.maxOpens != 0 && recordedOpens >= policy.maxOpens)
+	{
+		report.outcome = SeqVmOpenOutcome::CapRefused;
+		sink.opened(report);
+		return;
+	}
+
+	++recordedOpens;
+
+	SeqVmOpen open{ tick, idx, offset, opener, openCmd->first, !t.ranAtAll };
+
+	if (!report.targetFinished)
+	{
+		sink.openClosesTrack(open);
+	}
 
 	auto it = commands.find(offset);
 
 	if (it == commands.end())
 	{
-		// BadOpenOffset::KeepRoutine: the target keeps its active flag, read
-		// position and wait, so a running track runs on in its old routine.
-		// TODO(BadOpenOffset::StopRoutine): end the target's routine here.
+		// KeepRoutine: the target keeps its active flag, read position and
+		// wait, so a running track runs on in its old routine. StopRoutine:
+		// the converter ends the target's routine at the open, leaving the
+		// track allocated and open to a later 0x88.
+		if (policy.badOpenOffset == SeqVmPolicy::BadOpenOffset::StopRoutine)
+		{
+			t.active = false;
+		}
+
+		report.outcome = SeqVmOpenOutcome::BadOffset;
+		sink.opened(report);
+		return;
+	}
+
+	if (report.targetFinished)
+	{
+		report.outcome = SeqVmOpenOutcome::Gone;
+		sink.opened(report);
 		return;
 	}
 
@@ -313,6 +432,8 @@ void SeqVm::openTrack(int opener, uint32_t at, int idx, uint32_t offset)
 	// was re-opened on. (A track this player stopped itself -- at a whole-song
 	// loop-back, say, where the console's goes on -- is in the same
 	// position: its parameters stand.)
+	report.outcome = t.ranAtAll ? SeqVmOpenOutcome::ReOpen : SeqVmOpenOutcome::FirstOpen;
+
 	if (!t.ranAtAll)
 	{
 		t = Track{};
@@ -325,13 +446,17 @@ void SeqVm::openTrack(int opener, uint32_t at, int idx, uint32_t offset)
 	t.callStack.clear();
 	t.offsetVersion.clear();   // a new routine: nothing of it has been reached yet
 	t.condRetakes.clear();
+	t.gatedExits.clear();
+	t.gatedExitUsed.clear();
 
 	sink.trackOpened(open);
+	sink.opened(report);
 }
 
-void SeqVm::stopTrack(int track, SeqVmStop why)
+void SeqVm::stopTrack(int track, SeqVmStop why, SeqVmCmdIt at)
 {
 	sink.trackStopped(track, why, tick);
+	sink.stopped(track, tick, why, at);
 	tracks[track].active = false;
 }
 
@@ -358,21 +483,24 @@ void SeqVm::runTrack(int track)
 	{
 		if (++t.execs > kTrackExecBudget)
 		{
-			stopTrack(track, SeqVmStop::ExecBudget);
+			stopTrack(track, SeqVmStop::ExecBudget, t.cursor);
 			return;
 		}
 
 		if (t.cursor == commands.end())
 		{
-			stopTrack(track, SeqVmStop::RanOffEnd);   // ran off the end of the bank
+			stopTrack(track, SeqVmStop::RanOffEnd, t.cursor);   // ran off the end of the bank
 			return;
 		}
 
-		const uint32_t here = t.cursor->first;
-		const CseqCmd& cmd = t.cursor->second;
+		const SeqVmCmdIt it = t.cursor;
+		const uint32_t here = it->first;
+		const CseqCmd& cmd = it->second;
 
 		t.ranAtAll = true;
 		t.offsetVersion[here] = vmVersion;
+
+		sink.reached(track, tick, it);
 
 		// The [If] gate: exactly Cseq::Export's cmpFlag dispatch. 0xFE
 		// alloc-track is consumed regardless of the flag.
@@ -380,31 +508,70 @@ void SeqVm::runTrack(int track)
 
 		if (cmd.Suffix3 == SuffixType::If && !t.cmpFlag && !allocTrack)
 		{
+			// A skipped plain jump is remembered as a possible loop exit for
+			// LoopBack::EscapeOnce. Gated calls are not: no corpus loop exits
+			// through a call, and taking one would need a return the loop never
+			// pushed.
+			if (policy.loopBack == SeqVmPolicy::LoopBack::EscapeOnce
+				&& !cmd.Extended && cmd.Cmd == 0x89 && !cmd.Args.empty())
+			{
+				t.gatedExits[here] = { static_cast<uint32_t>(cmd.Args[0]), t.lastCmpGameDriven };
+			}
+
 			++t.cursor;
 			continue;
 		}
 
 		if (cmd.Extended)
 		{
-			execExtended(track, here, cmd);
+			SeqVmExec exec{ tick, track, it, 0, false, t.noteWait };
+			sink.executed(exec);
+
+			execExtended(track, it);
 			++t.cursor;
 			continue;
 		}
 
 		uint8_t c = cmd.Cmd;
 
+		// The primary argument, resolved once by the converter's table: a note's
+		// length is Args[1] (its velocity is never resolved); 0x80 rest, 0x81
+		// program and the 0xB0-0xE4 parameters use Args[0]; structural commands,
+		// the no-argument ones and 0xE5 and above have none.
+		int slot = -1;
+
+		if (c < 0x80)                        { slot = 1; }
+		else if (c == 0x80 || c == 0x81)     { slot = 0; }
+		else if (c >= 0xB0 && c <= 0xE4)     { slot = 0; }
+
+		const bool hasPrimary = (slot >= 0) && (slot < static_cast<int>(cmd.Args.size()));
+		bool drop = false;
+		int32_t primary = hasPrimary ? resolveArg(track, it, slot, drop) : 0;
+
+		// A Var index that names no slot drops the command: no effect and no time.
+		if (drop)
+		{
+			if (c < 0x80 || c == 0x80 || c == 0xC7)
+			{
+				sink.commandDropped(track, tick, here, cmd);
+			}
+			else
+			{
+				SeqVmCommand sc{ tick, here, cmd, 0, true, rampTicks(track, cmd) };
+				sink.command(track, sc);
+			}
+
+			++t.cursor;
+			continue;
+		}
+
+		SeqVmExec exec{ tick, track, it, primary, hasPrimary, t.noteWait };
+		sink.executed(exec);
+
 		// Note.
 		if (c < 0x80)
 		{
-			bool drop = false;
-			int32_t len = (cmd.Args.size() > 1) ? resolveArg(track, cmd, 1, drop) : 0;
-
-			if (drop)
-			{
-				sink.commandDropped(track, tick, here, cmd);
-				++t.cursor;
-				continue;
-			}
+			int32_t len = primary;
 
 			if (len < 0)
 			{
@@ -436,8 +603,12 @@ void SeqVm::runTrack(int track)
 				// parse loop stops for this tick (0x1919C4: it runs only while
 				// wait == 0 and the flag is clear); from the next tick the track
 				// waits for its channels (the check at the top of this function).
-				t.finishWait = true;
-				return;
+				// The converter spends no tick on it and reads on.
+				if (policy.zeroLengthNoteParks)
+				{
+					t.finishWait = true;
+					return;
+				}
 			}
 
 			continue;
@@ -446,16 +617,9 @@ void SeqVm::runTrack(int track)
 		// Rest.
 		if (c == 0x80)
 		{
-			bool drop = false;
-			int32_t wait = cmd.Args.empty() ? 0 : resolveArg(track, cmd, 0, drop);
+			int32_t wait = primary;
 
 			++t.cursor;
-
-			if (drop)
-			{
-				sink.commandDropped(track, tick, here, cmd);
-				continue;
-			}
 
 			if (wait < 0)
 			{
@@ -475,16 +639,7 @@ void SeqVm::runTrack(int track)
 		// OpenTrack.
 		if (c == 0x88)
 		{
-			// The OpenTrack arm (0x2E37E4) returns without effect when the target
-			// track was never allocated (its mask bit is clear, or N > 15) and when
-			// a track opens itself (0x2E37FC cmp r5, r8).
-			// TODO(SeqVmPolicy::maxOpens != 0): count the opens and ignore those
-			// past the cap. With the default (no cap) every open takes effect.
-			if (cmd.Args.size() >= 2 && cmd.Args[0] >= 0 && cmd.Args[0] < 16
-				&& (allocMask & (1u << cmd.Args[0])) != 0 && cmd.Args[0] != track)
-			{
-				openTrack(track, here, cmd.Args[0], static_cast<uint32_t>(cmd.Args[1]));
-			}
+			openTrack(track, it);
 
 			++t.cursor;
 			continue;
@@ -498,6 +653,7 @@ void SeqVm::runTrack(int track)
 
 			if (n == commands.end())
 			{
+				sink.diag(track, tick, it, SeqVmDiag::JumpTargetMissing, static_cast<int32_t>(target));
 				++t.cursor;   // bad target: skip
 				continue;
 			}
@@ -512,8 +668,11 @@ void SeqVm::runTrack(int track)
 				}
 
 				// Backward: a counted/spin loop. Take it only while VM state has
-				// moved since the target last ran and the budget holds (matches
-				// Cseq::Export's vmVersion/condRetakes bound).
+				// moved since the target last ran and the budget holds. The
+				// version counter is the sequence's, so another track's write to
+				// a shared variable or its compare flip counts as movement too;
+				// the stamps and the retake counts are this track's and start
+				// over at every open.
 				bool stateChanged = (vmVersion != t.offsetVersion[target]);
 				bool budgetOk = (t.condRetakes[here] < kCondRetakeBudget) && (t.execs < kTrackExecBudget);
 
@@ -524,6 +683,9 @@ void SeqVm::runTrack(int track)
 					continue;
 				}
 
+				sink.diag(track, tick, it,
+					stateChanged ? SeqVmDiag::CondRetakeBudget : SeqVmDiag::CondRetakeUnchanged, 0);
+
 				++t.cursor;   // loop done: fall through
 				continue;
 			}
@@ -531,13 +693,40 @@ void SeqVm::runTrack(int track)
 			// Unconditional jump.
 			if (t.offsetVersion.count(target))
 			{
+				// LoopBack::EscapeOnce: the first gated exit between the loop's
+				// target and this jump (by offset) whose comparison read only
+				// sequence-written state, that was not taken yet in this routine,
+				// and whose own target is a command.
+				if (policy.loopBack == SeqVmPolicy::LoopBack::EscapeOnce)
+				{
+					// Whether an exit was taken is its own fact: an exit may lead
+					// back to this very jump, which then runs again (and, the
+					// exit being used, ends the track that time).
+					bool escaped = false;
+
+					for (auto g = t.gatedExits.lower_bound(target); g != t.gatedExits.end() && g->first <= here; ++g)
+					{
+						if (!g->second.second && !t.gatedExitUsed.count(g->first) && commands.count(g->second.first))
+						{
+							t.gatedExitUsed.insert(g->first);
+							sink.diag(track, tick, it, SeqVmDiag::RerollExitTaken, static_cast<int32_t>(g->second.first));
+							t.cursor = commands.find(g->second.first);
+							escaped = true;
+							break;
+						}
+					}
+
+					if (escaped)
+					{
+						continue;
+					}
+				}
+
 				// Backward to already-played code: the format's whole-song loop.
 				// Render the body once and end the track (Cseq::Export marks the
 				// loop and advances; the player has no MIDI loop marker, so it
 				// simply stops -- the max-seconds cap catches anything else).
-				// TODO(SeqVmPolicy::LoopBack::EscapeOnce): the converter's one-shot
-				// re-roll escape would be tried here first.
-				stopTrack(track, SeqVmStop::LoopBack);
+				stopTrack(track, SeqVmStop::LoopBack, it);
 				return;
 			}
 
@@ -553,6 +742,7 @@ void SeqVm::runTrack(int track)
 
 			if (n == commands.end())
 			{
+				sink.diag(track, tick, it, SeqVmDiag::CallTargetMissing, static_cast<int32_t>(target));
 				++t.cursor;
 				continue;
 			}
@@ -586,7 +776,7 @@ void SeqVm::runTrack(int track)
 				}
 			}
 
-			stopTrack(track, SeqVmStop::StrayReturn);   // stray Return: end track (as Cseq::Export does)
+			stopTrack(track, SeqVmStop::StrayReturn, it);   // stray Return: end track (as Cseq::Export does)
 			return;
 		}
 
@@ -598,25 +788,15 @@ void SeqVm::runTrack(int track)
 		// the second loop pass no track that had ended in the first played again.
 		if (c == 0xFF)
 		{
-			stopTrack(track, SeqVmStop::Fin);
-			allocMask &= ~(1u << track);
+			stopTrack(track, SeqVmStop::Fin, it);
+			finishedMask |= (1u << track);
 			return;
 		}
 
 		// Note-wait toggle.
 		if (c == 0xC7)
 		{
-			bool drop = false;
-			int32_t v = cmd.Args.empty() ? 0 : resolveArg(track, cmd, 0, drop);
-
-			if (!drop)
-			{
-				t.noteWait = (v != 0);
-			}
-			else
-			{
-				sink.commandDropped(track, tick, here, cmd);
-			}
+			t.noteWait = (primary != 0);
 
 			++t.cursor;
 			continue;
@@ -634,9 +814,7 @@ void SeqVm::runTrack(int track)
 
 		// Everything else is a command that does NOT bear time: the sink acts on
 		// it (or skips it). The cursor never desyncs.
-		bool drop = false;
-		int32_t value = cmd.Args.empty() ? 0 : resolveArg(track, cmd, 0, drop);
-		SeqVmCommand sc{ tick, here, cmd, value, drop, rampTicks(track, cmd) };
+		SeqVmCommand sc{ tick, here, cmd, primary, false, rampTicks(track, cmd) };
 		sink.command(track, sc);
 
 		++t.cursor;
@@ -670,4 +848,45 @@ void SeqVm::step()
 	}
 
 	++tick;
+}
+
+void SeqVm::run()
+{
+	while (anyActive())
+	{
+		// A track with a wait of w executes in the w-th step from now (w == 0,
+		// or parked: in the next one). The steps before the earliest of those
+		// only count waits down, so they are skipped in one go.
+		uint32_t idle = UINT32_MAX;
+
+		for (const Track& t : tracks)
+		{
+			if (!t.active)
+			{
+				continue;
+			}
+
+			uint32_t steps = (t.waitTicks == 0 || t.finishWait) ? 0 : (t.waitTicks - 1);
+
+			if (steps < idle)
+			{
+				idle = steps;
+			}
+		}
+
+		if (idle > 0)
+		{
+			for (Track& t : tracks)
+			{
+				if (t.active)
+				{
+					t.waitTicks -= idle;
+				}
+			}
+
+			tick += idle;
+		}
+
+		step();
+	}
 }

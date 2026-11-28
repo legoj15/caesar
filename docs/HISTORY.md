@@ -7480,6 +7480,65 @@ note on the sink's contract (no re-entry; a stop is reported before the track
 is marked inactive: both now stated in the header). A second outside reviewer
 was still running at the commit.
 
+### #51, stage 1b, step 1: the VM learns the converter's side (2026-11-28)
+
+**The plan for 1b.** A panel of three designs, each attacked against the code
+by a reviewer and then merged, worked out how `Cseq::Export` becomes the VM's
+second consumer. The orchestrator cut the result down: the converter will run
+the VM twice (a recording pass that learns where each track activation is
+closed, then the emitting pass, so a note cut by a re-open is still written
+short when it is written and an SMF track's bytes stay what they were wherever
+the old walk was right). The panel's simulation of the old walk's pick order was
+dropped: it existed to keep the order of `-w` warnings and two byte-level
+curiosities, and the price was carrying the old walk's order inside the new
+code for good. The steps are on #51: (1) the VM gains what the converter needs,
+player unchanged; (2) the converter's emission moves into a sink while the old
+walk still drives it, output unchanged; (3) the driver is swapped and every
+changed file is classified.
+
+**This step.** `SeqVmPolicy` gets two presets, `player()` and `exporter()`, and
+the three rules only the converter has are implemented behind it: the one-shot
+escape from a random-gated whole-song loop (ported from `Cseq::Export` with its
+`lastCmpGameDriven` and gated-exit records), an open to an offset that is no
+command stopping the target's routine, and the cap of 256 opens with the
+converter's order of checks. A fourth switch, `zeroLengthNoteParks`, keeps a
+zero-length note costing no tick for the converter until stage 1c. The VM now
+keeps a finished mask apart from the allocation mask, so an open to a track the
+sound never had and an open to one that has ended are told apart. The sink
+gains reports with do-nothing defaults: every open with its outcome, every stop
+with the command it happened at, every command reached (gated and consumed ones
+too, for labels), every command executed with its resolved primary argument,
+and the twelve events the converter raises notices for, at the points and in
+the order it raises them. `run()` runs a sequence to its end without a per-tick
+clock. The header states the determinism the two-pass design leans on.
+
+**Checks.** The player is unchanged: its trace over the 93 archives is again
+identical in stdout, stderr and exit code, the gate's four nets pass, the three
+battery captures pair as before, and the converter's corpus A/B is
+byte-identical with and without `-w` (nothing calls the new policy yet). The
+converter's side cannot be reached through the player, so the implementer built
+a scratch harness that runs the VM under `exporter()` on synthetic sequences
+and prints every call, beside `caesar -w` on the same sequence: a zero-length
+note spending no tick; the escape taken once and the loop then ending the
+track; an open to a non-command offset on a running track; the 257th open
+refused; an open to a finished track; an open to an unallocated one; a gated
+and a consumed command both reported as reached; each notice kind. The eleven
+notice kinds of one test sequence match the converter's eleven warnings in
+order and position.
+
+**Review.** The gate ran degraded again (the lab reviewer timed out with
+nothing filed, having built a harness of its own). The hosted reviewer
+approved, with an old-against-new comparison over synthetic command maps and a
+rule-by-rule read against `Cseq::Export`. Four lows, all taken: the loop escape
+decided whether it had been taken by looking at where the read position ended
+up, which is wrong when an exit leads back to the very jump that closed the
+loop (now an explicit flag, as the converter has; no note or tick differs
+either way); three report comments said more or less than the code does. The
+second reviewer of stage 1a reported after that commit: it confirmed the move
+with 29 hand-built sequences, and its points (the assert, already fixed; a stop
+report without a position, added in this step; two comments that still said
+the engine lives outside the core library) are closed here.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7658,3 +7717,6 @@ was still running at the commit.
 - Workflow `design-exporter-as-sink` for stage 1b: three Opus designers under three lenses, a Sonnet critic for each, one Opus synthesis. Read-only. Opus for the designs because the plan decides a 2,100-line function's structure.
 - `review_fast` on stage 1a: degraded. glm-flash approved after building old and new and comparing 35 synthetic archives; shop26 was not admitted (both slots held by another session) and the deepseek-flash stand-in was at the daily cap. One low and one note, both taken by the orchestrator (9 lines).
 - `review_single` (dgx) on stage 1a: still running at the commit.
+- `review_single` (dgx) on stage 1a, in after its commit: request changes, on four points. The move itself it confirmed with 29 hand-built sequences through old and new. One point was already fixed (the assert), one was added by the next step (a position on the stop report), two were stale comments, corrected by the orchestrator.
+- `impl-opus` on stage 1b step 1 (the VM's converter side), the same agent continued: complete in one pass, with a scratch harness for the exporter policy and its seven checks run.
+- `review_fast` on step 1: degraded. glm-flash approve, four lows, all taken by the orchestrator (the escape flag, 6 lines; three comments). shop26 timed out with nothing filed.

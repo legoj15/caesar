@@ -190,13 +190,14 @@ endif()
 
 # ---------------------------------------------------------------------------
 # caesar_play — the offline dry-player engine (suite stage 2). A static library
-# linking caesar_core PUBLIC: it re-interprets Cseq's emit walk as a real-time
-# sequencer feeding an in-memory voice DSP that mixes at the DSP's native
-# 32,728 Hz and resamples once to the output rate. The engine deliberately lives
-# OUTSIDE caesar_core so the shipped converter's byte-identical A/B (ab-verify)
-# and round-trip guards keep watching caesar_core unchanged -- the player is a
-# parallel consumer of the same parsed models, never a modifier of the export
-# paths. The suite's tracker/editor will link this same library.
+# linking caesar_core PUBLIC: a real-time sequencer feeding an in-memory voice
+# DSP that mixes at the DSP's native 32,728 Hz and resamples once to the output
+# rate. The sequencing VM itself (src/SeqVm.cpp: what a sequence executes, on
+# which track, at which tick) is in caesar_core, because the converter is meant
+# to drive it too; what stays OUTSIDE caesar_core is everything about sound:
+# the loader, the voice DSP, the render. The player is a consumer of the same
+# parsed models and never a modifier of the export paths. The suite's
+# tracker/editor will link this same library.
 # ---------------------------------------------------------------------------
 add_library(caesar_play STATIC
     src/play/Loader.cpp

@@ -1487,11 +1487,10 @@ namespace play
 		PlayerSink sink(rt);
 		sink.maxSamples = maxSamples;
 
-		// The rules the converter's walk does differently stay the player's own.
-		SeqVmPolicy policy;
-		policy.loopBack = SeqVmPolicy::LoopBack::EndTrack;
-		policy.badOpenOffset = SeqVmPolicy::BadOpenOffset::KeepRoutine;
-		policy.maxOpens = 0;
+		// The rules the converter's walk does differently stay the player's own:
+		// a whole-song loop ends the track, an open to no command leaves the target
+		// running, no open cap, and a length-0 note under note-wait parks its track.
+		const SeqVmPolicy policy = SeqVmPolicy::player();
 
 		// The INFO allocateTrackFlags word. Track 0 is always kept: the sequence starts
 		// by opening track 0, and eShop SDK 11.2 forces bit 0 on (0x2DB76C orr r1, #1);
