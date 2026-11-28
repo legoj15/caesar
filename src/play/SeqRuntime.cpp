@@ -1,6 +1,7 @@
 #include "CaesarPlay.hpp"
 
 #include "Cseq.hpp"
+#include "SeqVm.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -19,12 +20,6 @@ namespace play
 		// exactly what Cseq::Export falls back to (smfSetTimebase(smf, 48)).
 		constexpr double kDefaultTempoBpm = 120.0;
 		constexpr uint32_t kDefaultTimebase = 48;
-
-		// Per-track execution backstop, per tick (mirrors Cseq::Export's
-		// kTrackExecBudget intent): a Call cycle or an all-zero-length spin would
-		// otherwise never yield. When exceeded the track ends.
-		constexpr uint32_t kTrackExecBudget = 1u << 20;
-		constexpr uint32_t kCondRetakeBudget = 1024;
 
 		// One scheduled note: everything the DSP needs, resolved later per voice.
 		// envOverride carries the track's 0xB1/0xD0-0xD3 ADSHR overrides as they stood
@@ -93,28 +88,19 @@ namespace play
 			NoteOrigin origin;
 		};
 
-		// A 48-slot variable file with the converter's scoping: 0-31 are shared
-		// across the (single) player (player-local 0-15 + global 16-31), 32-47 are
-		// per track. cmpFlag/track vars live on TrackState; the shared half lives on
-		// the Runtime.
+		// What a track's commands have done to its sound. Which command runs when
+		// (the read position, waits, note-wait, the call stack, the compare flag and
+		// variables) is the sequencing VM's (SeqVm); this is the rest.
 		struct TrackState
 		{
-			bool active = false;
-			bool ranAtAll = false;
-			map<uint32_t, CseqCmd>::const_iterator cursor;
-
-			uint32_t waitTicks = 0;
-			bool noteWait = true;
 			uint32_t program = 0;
 
-			// Length-0 notes (Session 8 Q2). finishWait is the engine's noteFinishWait
-			// (track+0x4A): set by a length-0 note while note-wait is on, it parks the
-			// track until every channel it owns has stopped. channels indexes every
-			// event still attached to the track (its channel list, track+0xC4), pruned
-			// as they stop and emptied when the track releases them (releaseChannels).
-			// ticking indexes the timed notes whose length is still counting down
-			// (updateChannelLength); it is a subset of channels.
-			bool finishWait = false;
+			// Length-0 notes (Session 8 Q2). channels indexes every event still
+			// attached to the track (its channel list, track+0xC4), pruned as they
+			// stop and emptied when the track releases them (releaseChannels); a
+			// track parked in the engine's noteFinishWait waits for it to empty
+			// (trackHasChannels). ticking indexes the timed notes whose length is
+			// still counting down (updateChannelLength); it is a subset of channels.
 			vector<size_t> channels;
 			vector<size_t> ticking;
 
@@ -176,45 +162,16 @@ namespace play
 			int fxSendA = -1;
 			int fxSendB = -1;
 			int mainSend = -1;
-
-			bool cmpFlag = true;
-			int16_t vars[16] = { 0 };        // slots 32-47 (track-local)
-			bool varWritten[16] = { false };
-
-			vector<uint32_t> callStack;
-
-			// Per-track control-flow bookkeeping. offsetVersion and condRetakes are
-			// cleared by openTrack: they belong to the routine the track is running,
-			// and a track can be opened on more than one. offsetVersion doubles as
-			// the "already reached" set for loop detection. execs is NOT cleared:
-			// the execution budget is per track across its re-opens, as the
-			// exporter's is per index.
-			map<uint32_t, uint64_t> offsetVersion;
-			map<uint32_t, uint32_t> condRetakes;
-			uint32_t execs = 0;
 		};
 
 		struct Runtime
 		{
-			const map<uint32_t, CseqCmd>& commands;
-
 			double tempoBpm = kDefaultTempoBpm;
 			uint32_t timebase = kDefaultTimebase;
 
 			uint32_t defaultBankIndex = 0;   // the sequence's bound bank (0xB6 default)
 
-			// Which track objects exist (Session 8 Q1): SeqPlayer::Setup (0x14C14C)
-			// allocates a track only for each set bit, so a 0x88 to a clear bit finds no
-			// track (GetPlayerTrack 0x14BE8C returns NULL) and does nothing. A track's
-			// bit is cleared when it reaches Fin: a track that has ended is given back
-			// and cannot be opened again for the rest of the play.
-			uint32_t allocMask = 1;
-
 			ParamCurve masterVolume;   // 0xC2, sequence-wide, live (C7)
-
-			int16_t globalVars[32] = { 0 };      // slots 0-31 (shared)
-			bool globalWritten[32] = { false };
-			uint64_t vmVersion = 0;
 
 			TrackState tracks[16];
 
@@ -251,76 +208,15 @@ namespace play
 			vector<EndCache> endCache;
 
 			// Trace-only: capture each note's NoteOrigin (and the send opcodes' arguments).
-			// currentTick is the 0-based index of the sequencer tick being stepped.
 			bool captureOrigin = false;
-			uint64_t currentTick = 0;
 
-			explicit Runtime(const map<uint32_t, CseqCmd>& cmds) : commands(cmds)
+			Runtime()
 			{
 				masterVolume.reset(127.0f);
 
 				for (TrackState& t : tracks)
 				{
 					t.timeline.reset();
-				}
-			}
-
-			bool anyActive() const
-			{
-				for (const TrackState& t : tracks)
-				{
-					if (t.active)
-					{
-						return true;
-					}
-				}
-
-				return false;
-			}
-
-			int16_t readVar(int track, int32_t idx)
-			{
-				if (idx < 32)
-				{
-					return globalVars[idx];
-				}
-
-				return tracks[track].vars[idx - 32];
-			}
-
-			bool varWritten(int track, int32_t idx) const
-			{
-				if (idx < 32)
-				{
-					return globalWritten[idx];
-				}
-
-				return tracks[track].varWritten[idx - 32];
-			}
-
-			void writeVar(int track, int32_t idx, int32_t value)
-			{
-				int16_t v = static_cast<int16_t>(value);
-
-				if (idx < 32)
-				{
-					if (globalVars[idx] != v || !globalWritten[idx])
-					{
-						globalVars[idx] = v;
-						globalWritten[idx] = true;
-						++vmVersion;
-					}
-				}
-				else
-				{
-					TrackState& t = tracks[track];
-
-					if (t.vars[idx - 32] != v || !t.varWritten[idx - 32])
-					{
-						t.vars[idx - 32] = v;
-						t.varWritten[idx - 32] = true;
-						++vmVersion;
-					}
 				}
 			}
 		};
@@ -389,84 +285,23 @@ namespace play
 			return static_cast<double>(kNativeRate) * 60.0 / (bpm * static_cast<double>(tb));
 		}
 
-		// Resolve a command's Suffix1-governed argument the way Cseq::Export does:
-		// a Var slot reads the live VM (out-of-range -> drop), a Rnd slot stands in
-		// the range midpoint (PRNG-free; stage 4 wires the real LCG), else the raw.
-		int32_t resolveArg(Runtime& rt, int track, const CseqCmd& cmd, int slot, bool& drop)
-		{
-			int32_t raw = cmd.Args[slot];
-
-			if (cmd.Suffix1 == SuffixType::Var)
-			{
-				if (raw < 0 || raw >= 48)
-				{
-					drop = true;
-					return 0;
-				}
-
-				return rt.readVar(track, raw);
-			}
-
-			if (cmd.Suffix1 == SuffixType::Rnd)
-			{
-				return (cmd.Arg1Rnd.first + cmd.Arg1Rnd.second) / 2;
-			}
-
-			return raw;
-		}
-
-		// A `_t`-suffixed command appends a trailing s16 ramp DURATION (in ticks) after
-		// its own arguments (parse: Suffix2 Time/TimeRnd/TimeVar). Resolve it the way
-		// the primary arg resolves -- a TimeVar reads the live VM, a TimeRnd stands in
-		// the range midpoint (PRNG-free), a plain Time is the raw s16. Returns 0 (an
-		// instant set) for a non-`_t` command or a negative/dropped duration.
-		uint32_t rampDurationTicks(Runtime& rt, int track, const CseqCmd& cmd)
-		{
-			if (cmd.Suffix2 == SuffixType::None || cmd.Args.empty())
-			{
-				return 0;
-			}
-
-			int32_t last = static_cast<int32_t>(cmd.Args.size()) - 1;
-			int32_t dur = cmd.Args[last];
-
-			if (cmd.Suffix2 == SuffixType::TimeRnd)
-			{
-				dur = (cmd.Arg2Rnd.first + cmd.Arg2Rnd.second) / 2;
-			}
-			else if (cmd.Suffix2 == SuffixType::TimeVar)
-			{
-				int32_t idx = cmd.Args[last];
-
-				if (idx < 0 || idx >= 48)
-				{
-					return 0;
-				}
-
-				dur = rt.readVar(track, idx);
-			}
-
-			return (dur > 0) ? static_cast<uint32_t>(dur) : 0;
-		}
-
-		// Command a live track/master parameter: resolve the target (Args[0], honouring
-		// a Var/Rnd prefix) and the `_t` ramp duration, convert the duration from ticks
-		// to samples at the current tempo, and glide the curve there. A non-`_t` command
-		// is an instant step (0 duration). A dropped Var arg leaves the curve unchanged.
-		void setParam(Runtime& rt, int track, const CseqCmd& cmd, uint32_t currentSample,
+		// Command a live track/master parameter: take the target (Args[0], which the VM
+		// resolved through a Var/Rnd prefix) and the `_t` ramp duration, convert the
+		// duration from ticks to samples at the current tempo, and glide the curve there.
+		// A non-`_t` command is an instant step (0 duration). A dropped Var arg leaves
+		// the curve unchanged.
+		void setParam(Runtime& rt, const SeqVmCommand& sc, uint32_t currentSample,
 			ParamCurve& curve, float lo, float hi)
 		{
-			bool drop = false;
-			int32_t val = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-			if (drop)
+			if (sc.dropped)
 			{
 				return;
 			}
 
+			int32_t val = sc.value;
 			float target = static_cast<float>(clamp<int32_t>(val, static_cast<int32_t>(lo), static_cast<int32_t>(hi)));
 
-			uint32_t durTicks = rampDurationTicks(rt, track, cmd);
+			uint32_t durTicks = sc.rampTicks;
 			uint32_t durSamples = durTicks
 				? static_cast<uint32_t>(static_cast<double>(durTicks) * samplesPerTick(rt) + 0.5)
 				: 0;
@@ -824,985 +659,530 @@ namespace play
 			return static_cast<uint32_t>(durSamples + 0.5);
 		}
 
-		// The extended (0xF0) variable + comparison ops -- ported verbatim from
-		// Cseq::Export's convert-time VM so [If] gates resolve exactly. All instant
-		// (no time), so a track never desyncs on them.
-		void execExtendedVm(Runtime& rt, int track, const CseqCmd& cmd)
+		// A note the VM executed: schedule its NoteEvent (or retune the open tie
+		// region). currentSample is the frame-quantised sample position note-ons are
+		// stamped at. The VM has already resolved the length (never negative) and
+		// decides the wait; here only the sound is decided.
+		void playNote(Runtime& rt, int track, const SeqVmNote& n, uint32_t currentSample, uint32_t maxSamples)
 		{
-			uint8_t ext = cmd.Cmd;
 			TrackState& t = rt.tracks[track];
+			const CseqCmd& cmd = n.cmd;
+			const int32_t len = n.length;
 
-			if (ext >= 0x80 && ext <= 0x8B)
+			const bool lengthZero = (len == 0);
+
+			int rawVel = n.velocity;
+
+			// C10 velocity range (0xB3): scale the note-on velocity (127 =
+			// identity). The note is still gated on the RAW velocity, so a
+			// velocity-0 note stays a silent-but-timed note as before.
+			int velocity = clamp<int>(rawVel * t.velRange / 127, 0, 127);
+
+			// C10 mute (0xDD): a muted track produces no notes; time still
+			// advances (the VM's wait).
+			if (!t.muted && rawVel > 0 && rawVel <= 127)
 			{
-				int32_t idx = cmd.Args[0];
+				// The WRITTEN gate (len x samplesPerTick at note-on): the sweep
+				// duration (0xE3 glides over it) and a tie region's provisional
+				// gate. A timed note's own gate is not known yet -- the tick grid
+				// stamps it when the length runs out.
+				double spt = samplesPerTick(rt);
+				uint64_t gate = static_cast<uint64_t>(static_cast<double>(len) * spt + 0.5);
 
-				if (idx < 0 || idx >= 48)
+				// Clamp the gate so a single long note cannot grow the bus past
+				// the safety cap (plus a short tail).
+				uint64_t capEnd = static_cast<uint64_t>(maxSamples) + 2ull * kNativeRate;
+
+				if (static_cast<uint64_t>(currentSample) + gate > capEnd)
 				{
-					return;
+					gate = (capEnd > currentSample) ? (capEnd - currentSample) : 0;
 				}
 
-				bool drop = false;
-				int32_t op = resolveArg(rt, track, cmd, 1, drop);
+				int key = n.key;
 
-				if (drop)
+				if (t.tieOn && t.tieRegion >= 0)
 				{
-					return;
-				}
+					// C8 tie retune: step the region's ONE voice to the new key
+					// (no re-attack). The note-length still advances track time
+					// in the VM; it plays no audio role here.
+					rt.tieRegions[static_cast<size_t>(t.tieRegion)].pitch.set(
+						currentSample, static_cast<float>(key - t.tieFirstKey), 0);
 
-				int32_t cur = rt.readVar(track, idx);
-
-				switch (ext)
-				{
-					case 0x80: rt.writeVar(track, idx, op); break;
-					case 0x81: rt.writeVar(track, idx, cur + op); break;
-					case 0x82: rt.writeVar(track, idx, cur - op); break;
-					case 0x83: rt.writeVar(track, idx, cur * op); break;
-					case 0x84: if (op != 0) { rt.writeVar(track, idx, cur / op); } break;
-					case 0x85:
+					if (rt.stats)
 					{
-						int32_t v = cur;
+						++rt.stats->tieRetunes;
+					}
+				}
+				else
+				{
+					NoteEvent ev;
+					ev.startSample = currentSample;
+					ev.gateSamples = static_cast<uint32_t>(gate);
+					ev.program = t.program;
+					ev.key = key;
+					ev.velocity = velocity;
 
-						if (op >= 0)
+					for (int e = 0; e < 5; ++e)
+					{
+						ev.envOverride[e] = t.envOverride[e];
+					}
+
+					// The 24-voice pool inputs, latched at note-on. Volume/pan/pitch
+					// are NOT latched -- the voice follows track `track`'s live
+					// timeline each frame (C7), so a mid-note change reaches it.
+					ev.priority = clamp<int>(64 + t.trackPriority, 0, 255);
+					ev.track = track;
+					ev.mono = t.mono;
+					ev.bankIndex = t.bankIndex;   // C10: resolve against the current bank
+
+					// A length-0 note sounds until released (track end, 0xC8,
+					// 0xB2 on, 0xDD 2 or 3, re-open), its one-shot wave runs out,
+					// or the pool stops it; until then its gate reaches the render
+					// cap. A timed note is OPEN until the tick grid stamps its
+					// gate (Session 8 Q2), and behaves as a held note meanwhile,
+					// so it carries the same cap-reaching provisional gate while
+					// its length counts down. Either way the note is not yet
+					// released: the grid reaches only the timed one, everything
+					// else that ends one of them goes through releaseChannels. A
+					// tie region's opening note keeps the tie's own gate
+					// handling (closeTie finalises it).
+					if (!t.tieOn)
+					{
+						ev.gateOpen = true;
+
+						if (lengthZero)
 						{
-							v = (op >= 16) ? 0 : static_cast<int32_t>(static_cast<uint32_t>(v) << op);
+							ev.lengthZero = true;
 						}
 						else
 						{
-							int32_t rs = -op;
-							v = v >> ((rs >= 16) ? 15 : rs);
+							ev.lengthTicks = static_cast<uint32_t>(len);
+							t.ticking.push_back(rt.events.size());
 						}
 
-						rt.writeVar(track, idx, v);
-						break;
+						ev.gateSamples = (capEnd > currentSample) ? static_cast<uint32_t>(capEnd - currentSample) : 0;
 					}
-					case 0x86: rt.writeVar(track, idx, op / 2); break;  // randvar -> midpoint
-					case 0x87: rt.writeVar(track, idx, cur & op); break;
-					case 0x88: rt.writeVar(track, idx, cur | op); break;
-					case 0x89: rt.writeVar(track, idx, cur ^ op); break;
-					case 0x8A: rt.writeVar(track, idx, ~static_cast<uint16_t>(op)); break;
-					case 0x8B: if (op != 0) { rt.writeVar(track, idx, cur % op); } break;
-					default: break;
+
+					t.channels.push_back(rt.events.size());
+
+					if (rt.captureOrigin)
+					{
+						ev.origin.cmdOffset = n.offset;
+						ev.origin.tick = n.tick;
+						ev.origin.lenTicks = len;
+						ev.origin.lenSource = ArgSource::Plain;
+
+						if (cmd.Args.size() > 1)
+						{
+							if (cmd.Suffix1 == SuffixType::Rnd)
+							{
+								ev.origin.lenSource = ArgSource::Rnd;
+							}
+							else if (cmd.Suffix1 == SuffixType::Var)
+							{
+								ev.origin.lenSource = ArgSource::Var;
+							}
+						}
+
+						ev.origin.track = snapshotTrack(t, currentSample);
+					}
+
+					// C8 sweep (0xE3): a pending signed pitch offset gliding to 0
+					// over this note's gate.
+					if (t.pendingSweepSemis != 0.0f)
+					{
+						ev.sweepFromSemis = t.pendingSweepSemis;
+						ev.sweepDurSamples = static_cast<uint32_t>(gate);
+					}
+
+					// C8 portamento (0xC9/CE/CF): glide from the origin key (0xC9's
+					// key, else the previous note's) to this note's key.
+					if (t.portaOn)
+					{
+						int origin = (t.portaStartKey >= 0) ? t.portaStartKey : t.lastNoteKey;
+
+						if (origin >= 0 && origin != key)
+						{
+							ev.portaFromSemis = static_cast<float>(origin - key);
+							ev.portaDurSamples = portaDurationSamples(t.portaTime, ev.portaFromSemis);
+						}
+					}
+
+					// C8 tie OPEN: this note starts a continuous voice; later tied
+					// notes retune it. Its gate is finalised when the region closes.
+					if (t.tieOn)
+					{
+						Runtime::TieRegion region;
+						region.pitch.reset(0.0f);
+						region.eventIndex = rt.events.size();
+						rt.tieRegions.push_back(region);
+						t.tieRegion = static_cast<int>(rt.tieRegions.size() - 1);
+						t.tieFirstKey = key;
+						ev.tieRegion = t.tieRegion;
+
+						if (rt.stats)
+						{
+							++rt.stats->tieVoices;
+						}
+					}
+
+					rt.events.push_back(ev);
+
+					if (rt.stats)
+					{
+						++rt.stats->notesFired;
+					}
 				}
-			}
-			else if (ext >= 0x90 && ext <= 0x95)
-			{
-				int32_t idx = cmd.Args[0];
 
-				if (idx < 0 || idx >= 48)
-				{
-					return;
-				}
-
-				bool drop = false;
-				int32_t op = resolveArg(rt, track, cmd, 1, drop);
-
-				if (drop)
-				{
-					return;
-				}
-
-				int32_t lhs = rt.readVar(track, idx);
-				bool result = t.cmpFlag;
-
-				switch (ext)
-				{
-					case 0x90: result = (lhs == op); break;
-					case 0x91: result = (lhs >= op); break;
-					case 0x92: result = (lhs >  op); break;
-					case 0x93: result = (lhs <= op); break;
-					case 0x94: result = (lhs <  op); break;
-					case 0x95: result = (lhs != op); break;
-					default: break;
-				}
-
-				if (result != t.cmpFlag)
-				{
-					t.cmpFlag = result;
-					++rt.vmVersion;
-				}
-			}
-			else
-			{
-				// mod2-4 / userproc: no engine effect here (stage 4), instant.
-				rt.skipped.insert(0x100u | ext);
+				// Sweep is consumed by the note; 0xC9's one-shot origin too; the
+				// previous-key origin for the next portamento is this note's key.
+				t.pendingSweepSemis = 0.0f;
+				t.portaStartKey = -1;
+				t.lastNoteKey = key;
 			}
 		}
 
-		// Activate a track at `offset`. The first open gives it fresh per-track state
-		// (SeqTrack::InitParam); a later one keeps its parameters and resets only the
-		// parse state (see below).
-		// Re-opening a track closes it first (Session 8 Q1, 0x2E3804 SeqTrack::Close),
-		// which releases every channel it owns at `currentSample` -- before the engine
-		// looks at the new offset (0x2E3814), so also when that offset is no command.
-		void openTrack(Runtime& rt, int idx, uint32_t offset, uint32_t currentSample)
+		// Any other command the VM executed: what it does to the track's sound (or to
+		// the sequence-wide tempo, timebase and master volume). sc.value is Args[0]
+		// resolved by the VM; sc.dropped means a Var named no slot.
+		void runCommand(Runtime& rt, int track, const SeqVmCommand& sc, uint32_t currentSample)
 		{
-			TrackState& t = rt.tracks[idx];
-			releaseChannels(rt, t, currentSample, Release::All);
+			TrackState& t = rt.tracks[track];
+			const CseqCmd& cmd = sc.cmd;
+			const bool drop = sc.dropped;
 
-			auto it = rt.commands.find(offset);
-
-			if (it == rt.commands.end())
+			if (cmd.Extended)
 			{
+				// mod2-4 / userproc: no engine effect here (stage 4), instant.
+				rt.skipped.insert(0x100u | cmd.Cmd);
 				return;
 			}
 
-			// A track that has not run yet has the parameters it was created with
-			// (SeqTrack::InitParam, once, when the sound starts). A track that has
-			// run keeps every one of them through a re-open: the engine closes it,
-			// moves its read position and opens it again, and that resets only the
-			// parse state -- the wait, the note-finish wait and the call stack.
-			// Seen on the console (battery v5, 2026-11-27): a track set to volume 40
-			// and pan 0 kept both after another track re-opened it. The rest rests
-			// on the engine: its open routine (0x14D8B0) stores to those three
-			// fields and the open flag and to nothing else, so tie mode, note-wait,
-			// the compare flag, the variables, and the values armed for the next
-			// note (a sweep, a portamento start key) stand as well. Battery v6
-			// showed four of them on the console: tie mode, note-wait, an armed
-			// sweep and an armed start key all carried into the routine a track
-			// was re-opened on. (A track this player stopped itself -- at a whole-song
-			// loop-back, say, where the console's goes on -- is in the same
-			// position: its parameters stand.)
-			if (!t.ranAtAll)
+			uint8_t c = cmd.Cmd;
+
+			// Program change.
+			if (c == 0x81)
 			{
-				t = TrackState{};
-				t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
-				t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
+				int32_t prog = sc.value;
+
+				if (!drop && prog >= 0)
+				{
+					t.program = static_cast<uint32_t>(prog);
+				}
+
+				return;
 			}
 
-			t.active = true;
-			t.cursor = it;
-			t.waitTicks = 0;
-			t.finishWait = false;
-			t.callStack.clear();
-			t.offsetVersion.clear();   // a new routine: nothing of it has been reached yet
-			t.condRetakes.clear();
-		}
-
-		// Run one track until it blocks (sets waitTicks > 0) or ends. currentSample
-		// is the frame-quantised sample position note-ons are stamped at.
-		void processTrack(Runtime& rt, int track, uint32_t currentSample, uint32_t maxSamples)
-		{
-			TrackState& t = rt.tracks[track];
-
-			// noteFinishWait (Session 8 Q2, ParseNextTick 0x191960): after a length-0
-			// note under note-wait the track reads nothing more until every channel it
-			// owns has stopped -- including earlier notes' release tails. A looped wave
-			// never stops on its own, so such a track stays parked until the render cap.
-			if (t.active && t.finishWait)
+			// Timebase.
+			if (c == 0xB0)
 			{
-				if (trackHasChannels(rt, t, currentSample))
+				int32_t tb = sc.value;
+
+				if (!drop && tb > 0)
 				{
-					return;
+					rt.timebase = static_cast<uint32_t>(tb);
 				}
 
-				t.finishWait = false;
+				return;
 			}
 
-			while (t.active)
+			// Tempo.
+			if (c == 0xE1)
 			{
-				if (++t.execs > kTrackExecBudget)
+				int32_t bpm = sc.value;
+
+				if (!drop && bpm > 0)
 				{
-					releaseChannels(rt, t, currentSample, Release::Untimed);
-					t.active = false;
-					return;
+					rt.tempoBpm = static_cast<double>(bpm);
 				}
 
-				if (t.cursor == rt.commands.end())
+				return;
+			}
+
+			// Per-track ADSHR envelope overrides (C4). 0xB1 hold, 0xD0 attack,
+			// 0xD1 decay, 0xD2 sustain, 0xD3 release: latch the resolved value
+			// (plain / Var / Rnd) into the track override slot so the next note
+			// uses it instead of its own byte. 0xFB resets all overrides. The
+			// value is an engine ADSHR byte (0..127); clamp defensively.
+			if (c == 0xB1 || c == 0xD0 || c == 0xD1 || c == 0xD2 || c == 0xD3)
+			{
+				int32_t val = sc.value;
+
+				if (!drop)
 				{
-					releaseChannels(rt, t, currentSample, Release::Untimed);
-					t.active = false;   // ran off the end of the bank
-					return;
+					int slot = (c == 0xD0) ? 0 : (c == 0xB1) ? 1 : (c == 0xD1) ? 2 : (c == 0xD2) ? 3 : 4;
+					t.envOverride[slot] = clamp<int32_t>(val, 0, 127);
 				}
 
-				const uint32_t here = t.cursor->first;
-				const CseqCmd& cmd = t.cursor->second;
+				return;
+			}
 
-				t.ranAtAll = true;
-				t.offsetVersion[here] = rt.vmVersion;
-
-				// The [If] gate: exactly Cseq::Export's cmpFlag dispatch. 0xFE
-				// alloc-track is consumed regardless of the flag.
-				bool allocTrack = !cmd.Extended && cmd.Cmd == 0xFE;
-
-				if (cmd.Suffix3 == SuffixType::If && !t.cmpFlag && !allocTrack)
+			// Envelope reset: back to the note's own ADSHR bytes.
+			if (c == 0xFB)
+			{
+				for (int e = 0; e < 5; ++e)
 				{
-					++t.cursor;
-					continue;
+					t.envOverride[e] = -1;
 				}
 
-				if (cmd.Extended)
+				return;
+			}
+
+			// Voice-steal priority (C5): the track's priority, added to the
+			// player's 64 at note-on. The converter drops this; the player's pool
+			// uses it to decide which voices to steal.
+			if (c == 0xC6)
+			{
+				int32_t val = sc.value;
+
+				if (!drop)
 				{
-					execExtendedVm(rt, track, cmd);
-					++t.cursor;
-					continue;
+					t.trackPriority = clamp<int32_t>(val, 0, 255);
 				}
 
-				uint8_t c = cmd.Cmd;
+				return;
+			}
 
-				// Note.
-				if (c < 0x80)
+			// Mono/poly (C5): a per-track voice-allocation flag MIDI cannot carry
+			// (the converter demotes it to a notice). Nonzero = mono: a new note on
+			// the track re-triggers its single voice (the previous note releases at
+			// the new note-on). Turning it off leaves sounding voices alone; turning
+			// it on releases them all.
+			if (c == 0xB2)
+			{
+				int32_t val = sc.value;
+
+				if (!drop)
 				{
-					bool drop = false;
-					int32_t len = (cmd.Args.size() > 1) ? resolveArg(rt, track, cmd, 1, drop) : 0;
+					t.mono = (val != 0);
 
-					if (drop)
+					// Mono ON runs ReleaseAllChannel + FreeAllChannel (Session 8 Q2,
+					// 0x2E372C/0x2E3738): every channel is released and leaves the
+					// track's list.
+					if (t.mono)
 					{
-						++t.cursor;
-						continue;
-					}
-
-					if (len < 0)
-					{
-						len = 0;
-					}
-
-					// Parse (0x2E3D34): length <= 0 becomes -1, a note the length
-					// counter never releases (Session 8 Q2). A negative length, which
-					// only a variable or random argument can produce, is played as 0
-					// here; the engine also leaves it in the track's wait counter,
-					// which stalls that track for good (the parse loop at 0x1919C4
-					// runs only while wait == 0).
-					const bool lengthZero = (len == 0);
-
-					int rawVel = cmd.Args.empty() ? 0 : cmd.Args[0];
-
-					// C10 velocity range (0xB3): scale the note-on velocity (127 =
-					// identity). The note is still gated on the RAW velocity, so a
-					// velocity-0 note stays a silent-but-timed note as before.
-					int velocity = clamp<int>(rawVel * t.velRange / 127, 0, 127);
-
-					// C10 mute (0xDD): a muted track produces no notes; time still
-					// advances below.
-					if (!t.muted && rawVel > 0 && rawVel <= 127)
-					{
-						// The WRITTEN gate (len x samplesPerTick at note-on): the sweep
-						// duration (0xE3 glides over it) and a tie region's provisional
-						// gate. A timed note's own gate is not known yet -- the tick grid
-						// stamps it when the length runs out.
-						double spt = samplesPerTick(rt);
-						uint64_t gate = static_cast<uint64_t>(static_cast<double>(len) * spt + 0.5);
-
-						// Clamp the gate so a single long note cannot grow the bus past
-						// the safety cap (plus a short tail).
-						uint64_t capEnd = static_cast<uint64_t>(maxSamples) + 2ull * kNativeRate;
-
-						if (static_cast<uint64_t>(currentSample) + gate > capEnd)
-						{
-							gate = (capEnd > currentSample) ? (capEnd - currentSample) : 0;
-						}
-
-						int key = static_cast<int>(c);
-
-						if (t.tieOn && t.tieRegion >= 0)
-						{
-							// C8 tie retune: step the region's ONE voice to the new key
-							// (no re-attack). The note-length still advances track time
-							// below; it plays no audio role here.
-							rt.tieRegions[static_cast<size_t>(t.tieRegion)].pitch.set(
-								currentSample, static_cast<float>(key - t.tieFirstKey), 0);
-
-							if (rt.stats)
-							{
-								++rt.stats->tieRetunes;
-							}
-						}
-						else
-						{
-							NoteEvent ev;
-							ev.startSample = currentSample;
-							ev.gateSamples = static_cast<uint32_t>(gate);
-							ev.program = t.program;
-							ev.key = key;
-							ev.velocity = velocity;
-
-							for (int e = 0; e < 5; ++e)
-							{
-								ev.envOverride[e] = t.envOverride[e];
-							}
-
-							// The 24-voice pool inputs, latched at note-on. Volume/pan/pitch
-							// are NOT latched -- the voice follows track `track`'s live
-							// timeline each frame (C7), so a mid-note change reaches it.
-							ev.priority = clamp<int>(64 + t.trackPriority, 0, 255);
-							ev.track = track;
-							ev.mono = t.mono;
-							ev.bankIndex = t.bankIndex;   // C10: resolve against the current bank
-
-							// A length-0 note sounds until released (track end, 0xC8,
-							// 0xB2 on, 0xDD 2 or 3, re-open), its one-shot wave runs out,
-							// or the pool stops it; until then its gate reaches the render
-							// cap. A timed note is OPEN until the tick grid stamps its
-							// gate (Session 8 Q2), and behaves as a held note meanwhile,
-							// so it carries the same cap-reaching provisional gate while
-							// its length counts down. Either way the note is not yet
-							// released: the grid reaches only the timed one, everything
-							// else that ends one of them goes through releaseChannels. A
-							// tie region's opening note keeps the tie's own gate
-							// handling (closeTie finalises it).
-							if (!t.tieOn)
-							{
-								ev.gateOpen = true;
-
-								if (lengthZero)
-								{
-									ev.lengthZero = true;
-								}
-								else
-								{
-									ev.lengthTicks = static_cast<uint32_t>(len);
-									t.ticking.push_back(rt.events.size());
-								}
-
-								ev.gateSamples = (capEnd > currentSample) ? static_cast<uint32_t>(capEnd - currentSample) : 0;
-							}
-
-							t.channels.push_back(rt.events.size());
-
-							if (rt.captureOrigin)
-							{
-								ev.origin.cmdOffset = here;
-								ev.origin.tick = rt.currentTick;
-								ev.origin.lenTicks = len;
-								ev.origin.lenSource = ArgSource::Plain;
-
-								if (cmd.Args.size() > 1)
-								{
-									if (cmd.Suffix1 == SuffixType::Rnd)
-									{
-										ev.origin.lenSource = ArgSource::Rnd;
-									}
-									else if (cmd.Suffix1 == SuffixType::Var)
-									{
-										ev.origin.lenSource = ArgSource::Var;
-									}
-								}
-
-								ev.origin.track = snapshotTrack(t, currentSample);
-							}
-
-							// C8 sweep (0xE3): a pending signed pitch offset gliding to 0
-							// over this note's gate.
-							if (t.pendingSweepSemis != 0.0f)
-							{
-								ev.sweepFromSemis = t.pendingSweepSemis;
-								ev.sweepDurSamples = static_cast<uint32_t>(gate);
-							}
-
-							// C8 portamento (0xC9/CE/CF): glide from the origin key (0xC9's
-							// key, else the previous note's) to this note's key.
-							if (t.portaOn)
-							{
-								int origin = (t.portaStartKey >= 0) ? t.portaStartKey : t.lastNoteKey;
-
-								if (origin >= 0 && origin != key)
-								{
-									ev.portaFromSemis = static_cast<float>(origin - key);
-									ev.portaDurSamples = portaDurationSamples(t.portaTime, ev.portaFromSemis);
-								}
-							}
-
-							// C8 tie OPEN: this note starts a continuous voice; later tied
-							// notes retune it. Its gate is finalised when the region closes.
-							if (t.tieOn)
-							{
-								Runtime::TieRegion region;
-								region.pitch.reset(0.0f);
-								region.eventIndex = rt.events.size();
-								rt.tieRegions.push_back(region);
-								t.tieRegion = static_cast<int>(rt.tieRegions.size() - 1);
-								t.tieFirstKey = key;
-								ev.tieRegion = t.tieRegion;
-
-								if (rt.stats)
-								{
-									++rt.stats->tieVoices;
-								}
-							}
-
-							rt.events.push_back(ev);
-
-							if (rt.stats)
-							{
-								++rt.stats->notesFired;
-							}
-						}
-
-						// Sweep is consumed by the note; 0xC9's one-shot origin too; the
-						// previous-key origin for the next portamento is this note's key.
-						t.pendingSweepSemis = 0.0f;
-						t.portaStartKey = -1;
-						t.lastNoteKey = key;
-					}
-
-					++t.cursor;
-
-					if (t.noteWait)
-					{
-						t.waitTicks = static_cast<uint32_t>(len);
-
-						if (len > 0)
-						{
-							return;
-						}
-
-						// Length 0 under note-wait sets noteFinishWait (0x2E3D78) whether
-						// or not a note sounded (a muted track skips only the NoteOn). The
-						// parse loop stops for this tick (0x1919C4: it runs only while
-						// wait == 0 and the flag is clear); from the next tick the track
-						// waits for its channels (the check at the top of this function).
-						t.finishWait = true;
-						return;
-					}
-
-					continue;
-				}
-
-				// Rest.
-				if (c == 0x80)
-				{
-					bool drop = false;
-					int32_t wait = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					++t.cursor;
-
-					if (drop)
-					{
-						continue;
-					}
-
-					if (wait < 0)
-					{
-						wait = 0;
-					}
-
-					t.waitTicks = static_cast<uint32_t>(wait);
-
-					if (wait > 0)
-					{
-						return;
-					}
-
-					continue;
-				}
-
-				// Program change.
-				if (c == 0x81)
-				{
-					bool drop = false;
-					int32_t prog = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop && prog >= 0)
-					{
-						t.program = static_cast<uint32_t>(prog);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// OpenTrack.
-				if (c == 0x88)
-				{
-					// The OpenTrack arm (0x2E37E4) returns without effect when the target
-					// track was never allocated (its mask bit is clear, or N > 15) and when
-					// a track opens itself (0x2E37FC cmp r5, r8).
-					if (cmd.Args.size() >= 2 && cmd.Args[0] >= 0 && cmd.Args[0] < 16
-						&& (rt.allocMask & (1u << cmd.Args[0])) != 0 && cmd.Args[0] != track)
-					{
-						openTrack(rt, cmd.Args[0], static_cast<uint32_t>(cmd.Args[1]), currentSample);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Jump.
-				if (c == 0x89)
-				{
-					uint32_t target = static_cast<uint32_t>(cmd.Args.empty() ? 0 : cmd.Args[0]);
-					auto n = rt.commands.find(target);
-
-					if (n == rt.commands.end())
-					{
-						++t.cursor;   // bad target: skip
-						continue;
-					}
-
-					if (cmd.Suffix3 == SuffixType::If)
-					{
-						// Conditional jump; the gate above already proved cmpFlag true.
-						if (!t.offsetVersion.count(target))
-						{
-							t.cursor = n;   // forward / first entry: take it
-							continue;
-						}
-
-						// Backward: a counted/spin loop. Take it only while VM state has
-						// moved since the target last ran and the budget holds (matches
-						// Cseq::Export's vmVersion/condRetakes bound).
-						bool stateChanged = (rt.vmVersion != t.offsetVersion[target]);
-						bool budgetOk = (t.condRetakes[here] < kCondRetakeBudget) && (t.execs < kTrackExecBudget);
-
-						if (stateChanged && budgetOk)
-						{
-							++t.condRetakes[here];
-							t.cursor = n;
-							continue;
-						}
-
-						++t.cursor;   // loop done: fall through
-						continue;
-					}
-
-					// Unconditional jump.
-					if (t.offsetVersion.count(target))
-					{
-						// Backward to already-played code: the format's whole-song loop.
-						// Render the body once and end the track (Cseq::Export marks the
-						// loop and advances; the player has no MIDI loop marker, so it
-						// simply stops -- the max-seconds cap catches anything else).
-						if (rt.stats)
-						{
-							rt.stats->loopDetected = true;
-						}
-
-						releaseChannels(rt, t, currentSample, Release::Untimed);
-						t.active = false;
-						return;
-					}
-
-					t.cursor = n;   // forward goto into new code
-					continue;
-				}
-
-				// Call.
-				if (c == 0x8A)
-				{
-					uint32_t target = static_cast<uint32_t>(cmd.Args.empty() ? 0 : cmd.Args[0]);
-					auto n = rt.commands.find(target);
-
-					if (n == rt.commands.end())
-					{
-						++t.cursor;
-						continue;
-					}
-
-					auto ret = t.cursor;
-					++ret;
-
-					if (ret != rt.commands.end())
-					{
-						t.callStack.push_back(ret->first);
-					}
-
-					t.cursor = n;
-					continue;
-				}
-
-				// Return.
-				if (c == 0xFD)
-				{
-					if (!t.callStack.empty())
-					{
-						uint32_t retOff = t.callStack.back();
-						t.callStack.pop_back();
-
-						auto n = rt.commands.find(retOff);
-
-						if (n != rt.commands.end())
-						{
-							t.cursor = n;
-							continue;
-						}
-					}
-
-					releaseChannels(rt, t, currentSample, Release::Untimed);
-					t.active = false;   // stray Return: end track (as Cseq::Export does)
-					return;
-				}
-
-				// Fin: the player loop closes the track (SeqTrack::Close, 0x201B68) and
-				// gives the track object back, so from here on a 0x88 to this index
-				// finds no track and does nothing, exactly like an index the mask never
-				// allocated. Seen on the console (battery v4, 2026-11-27): every open of
-				// a track after its first routine had reached Fin stayed silent, and in
-				// the second loop pass no track that had ended in the first played again.
-				if (c == 0xFF)
-				{
-					releaseChannels(rt, t, currentSample, Release::All);
-					t.active = false;
-					rt.allocMask &= ~(1u << track);
-					return;
-				}
-
-				// Timebase.
-				if (c == 0xB0)
-				{
-					bool drop = false;
-					int32_t tb = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop && tb > 0)
-					{
-						rt.timebase = static_cast<uint32_t>(tb);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Tempo.
-				if (c == 0xE1)
-				{
-					bool drop = false;
-					int32_t bpm = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop && bpm > 0)
-					{
-						rt.tempoBpm = static_cast<double>(bpm);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Note-wait toggle.
-				if (c == 0xC7)
-				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.noteWait = (v != 0);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// AllocTrack mask -- consumed and ignored. An INFO-started sound takes its
-				// mask from the INFO record (Runtime::allocMask); the engine reads a 0xFE
-				// only when a sound is started from a label, and Parse ignores one met
-				// mid-stream (Session 4).
-				if (c == 0xFE)
-				{
-					++t.cursor;
-					continue;
-				}
-
-				// Per-track ADSHR envelope overrides (C4). 0xB1 hold, 0xD0 attack,
-				// 0xD1 decay, 0xD2 sustain, 0xD3 release: latch the resolved value
-				// (plain / Var / Rnd) into the track override slot so the next note
-				// uses it instead of its own byte. 0xFB resets all overrides. The
-				// value is an engine ADSHR byte (0..127); clamp defensively.
-				if (c == 0xB1 || c == 0xD0 || c == 0xD1 || c == 0xD2 || c == 0xD3)
-				{
-					bool drop = false;
-					int32_t val = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						int slot = (c == 0xD0) ? 0 : (c == 0xB1) ? 1 : (c == 0xD1) ? 2 : (c == 0xD2) ? 3 : 4;
-						t.envOverride[slot] = clamp<int32_t>(val, 0, 127);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Envelope reset: back to the note's own ADSHR bytes.
-				if (c == 0xFB)
-				{
-					for (int e = 0; e < 5; ++e)
-					{
-						t.envOverride[e] = -1;
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Voice-steal priority (C5): the track's priority, added to the
-				// player's 64 at note-on. The converter drops this; the player's pool
-				// uses it to decide which voices to steal.
-				if (c == 0xC6)
-				{
-					bool drop = false;
-					int32_t val = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.trackPriority = clamp<int32_t>(val, 0, 255);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Mono/poly (C5): a per-track voice-allocation flag MIDI cannot carry
-				// (the converter demotes it to a notice). Nonzero = mono: a new note on
-				// the track re-triggers its single voice (the previous note releases at
-				// the new note-on). Turning it off leaves sounding voices alone; turning
-				// it on releases them all.
-				if (c == 0xB2)
-				{
-					bool drop = false;
-					int32_t val = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.mono = (val != 0);
-
-						// Mono ON runs ReleaseAllChannel + FreeAllChannel (Session 8 Q2,
-						// 0x2E372C/0x2E3738): every channel is released and leaves the
-						// track's list.
-						if (t.mono)
-						{
-							releaseChannels(rt, t, currentSample, Release::All);
-						}
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Tie on/off (C8, 0xC8). Both edges release the sounding voice on
-				// hardware, so either edge closes an open region; a nonzero value arms
-				// the next note to start one continuous voice.
-				if (c == 0xC8)
-				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						// Both edges run ReleaseAllChannel + FreeAllChannel (Session 8
-						// Q2): every channel is released and leaves the list.
 						releaseChannels(rt, t, currentSample, Release::All);
-						t.tieOn = (v != 0);
 					}
-
-					++t.cursor;
-					continue;
 				}
 
-				// Sweep pitch (C8, 0xE3): a signed intra-note ramp in 1/64-semitone
-				// units, pending for the next note (glides from the offset to nominal).
-				if (c == 0xE3)
+				return;
+			}
+
+			// Tie on/off (C8, 0xC8). Both edges release the sounding voice on
+			// hardware, so either edge closes an open region; a nonzero value arms
+			// the next note to start one continuous voice.
+			if (c == 0xC8)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
 				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.pendingSweepSemis = static_cast<float>(v) / 64.0f;
-					}
-
-					++t.cursor;
-					continue;
+					// Both edges run ReleaseAllChannel + FreeAllChannel (Session 8
+					// Q2): every channel is released and leaves the list.
+					releaseChannels(rt, t, currentSample, Release::All);
+					t.tieOn = (v != 0);
 				}
 
-				// Portamento (C8). 0xC9 sets the glide start key AND enables; 0xCE
-				// toggles on/off; 0xCF sets the glide time.
-				if (c == 0xC9)
+				return;
+			}
+
+			// Sweep pitch (C8, 0xE3): a signed intra-note ramp in 1/64-semitone
+			// units, pending for the next note (glides from the offset to nominal).
+			if (c == 0xE3)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
 				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.portaStartKey = clamp<int32_t>(v, 0, 127);
-						t.portaOn = true;
-					}
-
-					++t.cursor;
-					continue;
+					t.pendingSweepSemis = static_cast<float>(v) / 64.0f;
 				}
 
-				if (c == 0xCE)
+				return;
+			}
+
+			// Portamento (C8). 0xC9 sets the glide start key AND enables; 0xCE
+			// toggles on/off; 0xCF sets the glide time.
+			if (c == 0xC9)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
 				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.portaOn = (v != 0);
-					}
-
-					++t.cursor;
-					continue;
+					t.portaStartKey = clamp<int32_t>(v, 0, 127);
+					t.portaOn = true;
 				}
 
-				if (c == 0xCF)
+				return;
+			}
+
+			if (c == 0xCE)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
 				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					// The whole byte counts. On the console a glide at byte 200 took
-					// 2.48 times as long as the same glide at byte 127 (30.54 s against
-					// 12.31 s for five semitones; battery v6, B1), which is (200/127)^2:
-					// the 1/byte^2 law carries on past 127, with no clamp and no 7-bit
-					// mask. A Var or Rnd value is held to the byte's range.
-					if (!drop)
-					{
-						t.portaTime = clamp<int32_t>(v, 0, 255);
-					}
-
-					++t.cursor;
-					continue;
+					t.portaOn = (v != 0);
 				}
 
-				// The persistent track LFO (C9): ONE parameter block, retargetable. 0xCA
-				// depth / 0xCB rate / 0xCD range / 0xCC target (0 pitch, 1 volume, 2 pan)
-				// each latch (or `_t`-glide) their own curve; the block persists across a
-				// target switch, so a value commanded on any target survives it -- exactly
-				// the converter's wire/shadow model, but trivially, since the player keeps
-				// the values. Applied per frame in renderVoice; pitch cents = depth x range x 100/128.
-				if (c == 0xCA || c == 0xCB || c == 0xCC || c == 0xCD)
-				{
-					ParamCurve& curve =
-						(c == 0xCA) ? t.timeline.lfoDepth :
-						(c == 0xCB) ? t.timeline.lfoRate :
-						(c == 0xCD) ? t.timeline.lfoRange : t.timeline.lfoTarget;
+				return;
+			}
 
-					setParam(rt, track, cmd, currentSample, curve, 0, 127);
+			if (c == 0xCF)
+			{
+				int32_t v = sc.value;
+
+				// The whole byte counts. On the console a glide at byte 200 took
+				// 2.48 times as long as the same glide at byte 127 (30.54 s against
+				// 12.31 s for five semitones; battery v6, B1), which is (200/127)^2:
+				// the 1/byte^2 law carries on past 127, with no clamp and no 7-bit
+				// mask. A Var or Rnd value is held to the byte's range.
+				if (!drop)
+				{
+					t.portaTime = clamp<int32_t>(v, 0, 255);
+				}
+
+				return;
+			}
+
+			// The persistent track LFO (C9): ONE parameter block, retargetable. 0xCA
+			// depth / 0xCB rate / 0xCD range / 0xCC target (0 pitch, 1 volume, 2 pan)
+			// each latch (or `_t`-glide) their own curve; the block persists across a
+			// target switch, so a value commanded on any target survives it -- exactly
+			// the converter's wire/shadow model, but trivially, since the player keeps
+			// the values. Applied per frame in renderVoice; pitch cents = depth x range x 100/128.
+			if (c == 0xCA || c == 0xCB || c == 0xCC || c == 0xCD)
+			{
+				ParamCurve& curve =
+					(c == 0xCA) ? t.timeline.lfoDepth :
+					(c == 0xCB) ? t.timeline.lfoRate :
+					(c == 0xCD) ? t.timeline.lfoRange : t.timeline.lfoTarget;
+
+				setParam(rt, sc, currentSample, curve, 0, 127);
+
+				if (rt.stats) { ++rt.stats->lfoCommands; }
+
+				return;
+			}
+
+			// Mod delay (0xE0): time from note-on before the LFO engages, in 5 ms
+			// units (NW4R lfoParam.delay = arg * 5 ms). Stored as ms.
+			if (c == 0xE0)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
+				{
+					int32_t ms = (v > 0 ? v : 0) * 5;
+					t.timeline.lfoDelayMs.set(currentSample, static_cast<float>(ms), 0);
 
 					if (rt.stats) { ++rt.stats->lfoCommands; }
-
-					++t.cursor;
-					continue;
 				}
 
-				// Mod delay (0xE0): time from note-on before the LFO engages, in 5 ms
-				// units (NW4R lfoParam.delay = arg * 5 ms). Stored as ms.
-				if (c == 0xE0)
-				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						int32_t ms = (v > 0 ? v : 0) * 5;
-						t.timeline.lfoDelayMs.set(currentSample, static_cast<float>(ms), 0);
-
-						if (rt.stats) { ++rt.stats->lfoCommands; }
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// C10 track features. Bank switch (0xB6): re-point the track's instrument
-				// lookup to another CbnkRecords bank; captured per note at note-on.
-				if (c == 0xB6)
-				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop && v >= 0)
-					{
-						t.bankIndex = static_cast<uint32_t>(v);
-
-						if (rt.stats) { ++rt.stats->bankSwitches; }
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Velocity range (0xB3): scale note-on velocities (127 = identity).
-				if (c == 0xB3)
-				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						t.velRange = clamp<int32_t>(v, 0, 127);
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// Track mute (0xDD), SeqTrack::SetMute 0x191EF8 (Session 8 Q4). The mode
-				// is the argument's low byte: 0 unmutes; 1 mutes and leaves sounding notes
-				// alone; 2 mutes and releases every channel the track owns; 3 mutes and
-				// stops them at once; 4 and above do nothing. A muted track skips its
-				// note-ons and keeps its timing.
-				if (c == 0xDD)
-				{
-					bool drop = false;
-					int32_t v = cmd.Args.empty() ? 0 : resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						int mode = v & 0xFF;
-
-						if (mode == 0)
-						{
-							t.muted = false;
-						}
-						else if (mode <= 3)
-						{
-							if (mode >= 2)
-							{
-								releaseChannels(rt, t, currentSample, (mode == 3) ? Release::Stop : Release::All);
-							}
-
-							t.muted = true;
-						}
-					}
-
-					++t.cursor;
-					continue;
-				}
-
-				// LPF cutoff (0xD8) + damper (0xDF): live curves. The LPF cuts a sounding
-				// voice per frame; the damper defers a note's release while it is down.
-				if (c == 0xD8) { setParam(rt, track, cmd, currentSample, t.timeline.lpfCutoff, 0, 127); ++t.cursor; continue; }
-				if (c == 0xDF) { setParam(rt, track, cmd, currentSample, t.timeline.damper,    0, 127); ++t.cursor; continue; }
-
-				// Biquad type / value (0xB4 / 0xB5): a general voice biquad. The disasm
-				// doc records no filter topology, so these fold into the same LPF path
-				// (0xB5 as an added cut) and are FLAGGED -- the exact type mapping is a
-				// console-capture item. Tracked so they are audible, not dropped.
-				if (c == 0xB5) { setParam(rt, track, cmd, currentSample, t.timeline.lpfCutoff, 0, 127); ++t.cursor; continue; }
-				if (c == 0xB4) { ++t.cursor; continue; }   // biquad type select (flagged; no distinct topology modelled)
-
-				// Native volume / pan / pitch (C7), as LIVE curves. A `_t` suffix glides
-				// the parameter from its current value to the target over the trailing
-				// duration (ticks -> samples at the current tempo); a plain command is an
-				// instant step. Sounding voices sample these each frame.
-				if (c == 0xC1) { setParam(rt, track, cmd, currentSample, t.timeline.volume,     0, 127); ++t.cursor; continue; }
-				if (c == 0xC2) { setParam(rt, track, cmd, currentSample, rt.masterVolume,       0, 127); ++t.cursor; continue; }
-				if (c == 0xD5) { setParam(rt, track, cmd, currentSample, t.timeline.expression, 0, 127); ++t.cursor; continue; }
-				if (c == 0xC0) { setParam(rt, track, cmd, currentSample, t.timeline.pan,        0, 127); ++t.cursor; continue; }
-				if (c == 0xDC) { setParam(rt, track, cmd, currentSample, t.timeline.initPan,    0, 127); ++t.cursor; continue; }
-				if (c == 0xC4) { setParam(rt, track, cmd, currentSample, t.timeline.bend,    -128, 127); ++t.cursor; continue; }
-				if (c == 0xC5) { setParam(rt, track, cmd, currentSample, t.timeline.bendRange,   0, 127); ++t.cursor; continue; }
-				if (c == 0xC3) { setParam(rt, track, cmd, currentSample, t.timeline.transpose, -64,  63); ++t.cursor; continue; }
-
-				// FX send A/B and main send (0xD9/0xDA/0xDB): recorded for --trace only,
-				// then safe-skipped below exactly as before -- the player has no effect bus.
-				if (rt.captureOrigin && (c == 0xD9 || c == 0xDA || c == 0xDB) && !cmd.Args.empty())
-				{
-					bool drop = false;
-					int32_t sent = resolveArg(rt, track, cmd, 0, drop);
-
-					if (!drop)
-					{
-						int& slot = (c == 0xD9) ? t.fxSendA : (c == 0xDA) ? t.fxSendB : t.mainSend;
-						slot = sent;
-					}
-				}
-
-				// Everything else is a parameter/effect command that does NOT bear
-				// time (LFO, fx sends, tie, sweep, portamento, ...). Safe-skip it so the
-				// cursor never desyncs; native rendering of these is C8+.
-				rt.skipped.insert(c);
-				++t.cursor;
+				return;
 			}
+
+			// C10 track features. Bank switch (0xB6): re-point the track's instrument
+			// lookup to another CbnkRecords bank; captured per note at note-on.
+			if (c == 0xB6)
+			{
+				int32_t v = sc.value;
+
+				if (!drop && v >= 0)
+				{
+					t.bankIndex = static_cast<uint32_t>(v);
+
+					if (rt.stats) { ++rt.stats->bankSwitches; }
+				}
+
+				return;
+			}
+
+			// Velocity range (0xB3): scale note-on velocities (127 = identity).
+			if (c == 0xB3)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
+				{
+					t.velRange = clamp<int32_t>(v, 0, 127);
+				}
+
+				return;
+			}
+
+			// Track mute (0xDD), SeqTrack::SetMute 0x191EF8 (Session 8 Q4). The mode
+			// is the argument's low byte: 0 unmutes; 1 mutes and leaves sounding notes
+			// alone; 2 mutes and releases every channel the track owns; 3 mutes and
+			// stops them at once; 4 and above do nothing. A muted track skips its
+			// note-ons and keeps its timing.
+			if (c == 0xDD)
+			{
+				int32_t v = sc.value;
+
+				if (!drop)
+				{
+					int mode = v & 0xFF;
+
+					if (mode == 0)
+					{
+						t.muted = false;
+					}
+					else if (mode <= 3)
+					{
+						if (mode >= 2)
+						{
+							releaseChannels(rt, t, currentSample, (mode == 3) ? Release::Stop : Release::All);
+						}
+
+						t.muted = true;
+					}
+				}
+
+				return;
+			}
+
+			// LPF cutoff (0xD8) + damper (0xDF): live curves. The LPF cuts a sounding
+			// voice per frame; the damper defers a note's release while it is down.
+			if (c == 0xD8) { setParam(rt, sc, currentSample, t.timeline.lpfCutoff, 0, 127); return; }
+			if (c == 0xDF) { setParam(rt, sc, currentSample, t.timeline.damper,    0, 127); return; }
+
+			// Biquad type / value (0xB4 / 0xB5): a general voice biquad. The disasm
+			// doc records no filter topology, so these fold into the same LPF path
+			// (0xB5 as an added cut) and are FLAGGED -- the exact type mapping is a
+			// console-capture item. Tracked so they are audible, not dropped.
+			if (c == 0xB5) { setParam(rt, sc, currentSample, t.timeline.lpfCutoff, 0, 127); return; }
+			if (c == 0xB4) { return; }   // biquad type select (flagged; no distinct topology modelled)
+
+			// Native volume / pan / pitch (C7), as LIVE curves. A `_t` suffix glides
+			// the parameter from its current value to the target over the trailing
+			// duration (ticks -> samples at the current tempo); a plain command is an
+			// instant step. Sounding voices sample these each frame.
+			if (c == 0xC1) { setParam(rt, sc, currentSample, t.timeline.volume,     0, 127); return; }
+			if (c == 0xC2) { setParam(rt, sc, currentSample, rt.masterVolume,       0, 127); return; }
+			if (c == 0xD5) { setParam(rt, sc, currentSample, t.timeline.expression, 0, 127); return; }
+			if (c == 0xC0) { setParam(rt, sc, currentSample, t.timeline.pan,        0, 127); return; }
+			if (c == 0xDC) { setParam(rt, sc, currentSample, t.timeline.initPan,    0, 127); return; }
+			if (c == 0xC4) { setParam(rt, sc, currentSample, t.timeline.bend,    -128, 127); return; }
+			if (c == 0xC5) { setParam(rt, sc, currentSample, t.timeline.bendRange,   0, 127); return; }
+			if (c == 0xC3) { setParam(rt, sc, currentSample, t.timeline.transpose, -64,  63); return; }
+
+			// FX send A/B and main send (0xD9/0xDA/0xDB): recorded for --trace only,
+			// then safe-skipped below exactly as before -- the player has no effect bus.
+			if (rt.captureOrigin && (c == 0xD9 || c == 0xDA || c == 0xDB) && !cmd.Args.empty())
+			{
+				int32_t sent = sc.value;
+
+				if (!drop)
+				{
+					int& slot = (c == 0xD9) ? t.fxSendA : (c == 0xDA) ? t.fxSendB : t.mainSend;
+					slot = sent;
+				}
+			}
+
+			// Everything else is a parameter/effect command that does NOT bear
+			// time (LFO, fx sends, tie, sweep, portamento, ...). Safe-skip it;
+			// native rendering of these is C8+.
+			rt.skipped.insert(c);
 		}
 
 		// UpdateChannelLength (Session 8 Q2, 0x191B54): once per sequencer tick, for
@@ -1850,32 +1230,80 @@ namespace play
 			t.ticking.resize(kept);
 		}
 
-		void stepOneTick(Runtime& rt, uint32_t currentSample, uint32_t maxSamples)
+		// The player as the sequencing VM's consumer: every call lands on the Runtime
+		// at the frame sample the current tick is stamped with.
+		struct PlayerSink : SeqVmSink
 		{
-			// The engine's player loop (0x193508): the tracks in index order, each
-			// UpdateChannelLength FIRST and ParseNextTick second. The length update
-			// reads nothing the track parses, so a waiting, parked (finishWait) or
-			// muted track still gets it.
-			for (int t = 0; t < 16; ++t)
+			Runtime& rt;
+			uint32_t currentSample = 0;
+			uint32_t maxSamples = 0;
+
+			explicit PlayerSink(Runtime& r) : rt(r) {}
+
+			// UpdateChannelLength, before the track's wait and commands.
+			void beforeTrackTick(int track, uint64_t) override
 			{
-				if (!rt.tracks[t].active)
-				{
-					continue;
-				}
+				updateChannelLength(rt, rt.tracks[track], currentSample);
+			}
 
-				updateChannelLength(rt, rt.tracks[t], currentSample);
+			// Re-opening a track closes it first (Session 8 Q1, 0x2E3804 SeqTrack::Close),
+			// which releases every channel it owns at `currentSample`.
+			void openClosesTrack(const SeqVmOpen& open) override
+			{
+				releaseChannels(rt, rt.tracks[open.track], currentSample, Release::All);
+			}
 
-				if (rt.tracks[t].waitTicks > 0)
+			// A first open gives the track the parameters it was created with
+			// (SeqTrack::InitParam); a re-open keeps every one of them.
+			void trackOpened(const SeqVmOpen& open) override
+			{
+				if (open.firstOpen)
 				{
-					--rt.tracks[t].waitTicks;
-				}
-
-				if (rt.tracks[t].waitTicks == 0)
-				{
-					processTrack(rt, t, currentSample, maxSamples);
+					TrackState& t = rt.tracks[open.track];
+					t = TrackState{};
+					t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
+					t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
 				}
 			}
-		}
+
+			void trackStopped(int track, SeqVmStop why, uint64_t) override
+			{
+				TrackState& t = rt.tracks[track];
+
+				// Fin: the player loop closes the track (SeqTrack::Close, 0x201B68),
+				// releasing every channel it owns.
+				if (why == SeqVmStop::Fin)
+				{
+					releaseChannels(rt, t, currentSample, Release::All);
+					return;
+				}
+
+				if (why == SeqVmStop::LoopBack && rt.stats)
+				{
+					rt.stats->loopDetected = true;
+				}
+
+				// The player's own stops (the loop point, the exec budget, a stray
+				// return, the end of the bank).
+				releaseChannels(rt, t, currentSample, Release::Untimed);
+			}
+
+			void note(int track, const SeqVmNote& n) override
+			{
+				playNote(rt, track, n, currentSample, maxSamples);
+			}
+
+			void command(int track, const SeqVmCommand& c) override
+			{
+				runCommand(rt, track, c, currentSample);
+			}
+
+			// The note-finish wait: does any channel the track owns still sound?
+			bool trackSounding(int track) override
+			{
+				return trackHasChannels(rt, rt.tracks[track], currentSample);
+			}
+		};
 	}
 
 	void allocateVoicePool(vector<PoolVoice>& voices, uint32_t capSample, RenderStats& stats)
@@ -2049,39 +1477,37 @@ namespace play
 			return false;
 		}
 
-		Runtime rt(arch.seq->Commands);
+		Runtime rt;
 		rt.stats = &stats;
 		rt.captureOrigin = (trace != nullptr);
 		rt.defaultBankIndex = arch.bankIndex;   // C10: the bank 0xB6 switches away from
+
+		const uint32_t maxSamples = maxSeconds * kNativeRate;
+
+		PlayerSink sink(rt);
+		sink.maxSamples = maxSamples;
+
+		// The rules the converter's walk does differently stay the player's own.
+		SeqVmPolicy policy;
+		policy.loopBack = SeqVmPolicy::LoopBack::EndTrack;
+		policy.badOpenOffset = SeqVmPolicy::BadOpenOffset::KeepRoutine;
+		policy.maxOpens = 0;
 
 		// The INFO allocateTrackFlags word. Track 0 is always kept: the sequence starts
 		// by opening track 0, and eShop SDK 11.2 forces bit 0 on (0x2DB76C orr r1, #1);
 		// the older MiiPlaza SDK would leave such a sound silent. No corpus sound has a
 		// mask without bit 0, so the choice changes no render.
-		rt.allocMask = arch.allocMask | 1u;
+		SeqVm vm(arch.seq->Commands, arch.allocMask | 1u, policy, sink);
 
-		// Start the conductor track at the entry's start offset (fall back to the
-		// top if it is not a command boundary, as Cseq::Export does).
-		auto start = rt.commands.find(arch.startOffset);
-
-		if (start == rt.commands.end())
-		{
-			start = rt.commands.begin();
-		}
-
-		if (start == rt.commands.end())
+		// Start the conductor track at the entry's start offset; the first open
+		// gives it the sequence's bank.
+		if (!vm.start(arch.startOffset))
 		{
 			// An empty sequence: nothing to render, but not an error.
 			stats.tempoBpm = rt.tempoBpm;
 			stats.timebase = rt.timebase;
 			return true;
 		}
-
-		rt.tracks[0].active = true;
-		rt.tracks[0].cursor = start;
-		rt.tracks[0].bankIndex = arch.bankIndex;
-
-		const uint32_t maxSamples = maxSeconds * kNativeRate;
 
 		// A hard cap bounds each voice's envelope release tail (a release byte 0 is a
 		// 9.4-minute tail) so the bus cannot grow unbounded past the render window.
@@ -2117,24 +1543,22 @@ namespace play
 
 		uint64_t frame = 0;
 		double ticksToNext = 0.0;     // ticks left until the next tick is due
-		uint64_t totalTicks = 0;
 		uint32_t lastTickSample = 0;
 
-		while (rt.anyActive() && frame * kFrameSamples < maxSamples)
+		while (vm.anyActive() && frame * kFrameSamples < maxSamples)
 		{
 			uint32_t currentSample = static_cast<uint32_t>(frame * kFrameSamples);
+			sink.currentSample = currentSample;
 
 			double rest = frameSeconds;
 			double next = ticksToNext / ticksPerSecond();
 
-			while (next < rest && rt.anyActive())
+			while (next < rest && vm.anyActive())
 			{
 				rest -= next;
 
-				rt.currentTick = totalTicks;
 				lastTickSample = currentSample;
-				stepOneTick(rt, currentSample, maxSamples);
-				++totalTicks;
+				vm.step();
 
 				next = 1.0 / ticksPerSecond();
 			}
@@ -2146,7 +1570,7 @@ namespace play
 			++frame;
 		}
 
-		if (rt.anyActive() && frame * kFrameSamples >= maxSamples)
+		if (vm.anyActive() && frame * kFrameSamples >= maxSamples)
 		{
 			stats.cappedByMaxSeconds = true;
 		}
@@ -2258,15 +1682,15 @@ namespace play
 		}
 
 		// Stats.
-		for (const TrackState& t : rt.tracks)
+		for (int t = 0; t < 16; ++t)
 		{
-			if (t.ranAtAll)
+			if (vm.trackRan(t))
 			{
 				++stats.tracksOpened;
 			}
 		}
 
-		stats.tickLength = totalTicks;
+		stats.tickLength = vm.ticks();
 		stats.nativeSamples = bus.frames();
 		stats.tempoBpm = rt.tempoBpm;
 		stats.timebase = rt.timebase;

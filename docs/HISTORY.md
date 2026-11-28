@@ -7413,6 +7413,73 @@ its two documentation notes are in this commit.
 right physically, an attack that completes inside one update, and the sweep's
 tick stepping in the player.
 
+### #51, stage 1a: one sequencing VM, in the core library (2026-11-27)
+
+The owner chose the second route for #51: export MIDI from the player's
+schedule rather than keep a second walk of the command stream in the converter.
+This is the first step, and it changes no output.
+
+**The map, before any design.** Seventeen readers went through `Cseq::Export`
+and `src/play/SeqRuntime.cpp` rule by rule; every claimed difference was re-read
+by an independent one. Both engines walk the same object (`Cseq::Commands`; the
+player builds a real `Cseq` and binds its map by reference). They agree on
+almost every control-flow rule: OpenTrack and its tick rule, the Fin rule, the
+[If] gate and its `0xFE` exemption, jumps and the whole-song loop, Call and
+Return, every variable op and comparison, Rnd at the midpoint, both budgets,
+running off the end, note-wait, rests. They differ in 13 places, in four groups:
+
+| group | differences | what becomes of it |
+|---|---|---|
+| walk order | a re-open by a higher track met after the lower track was converted (the overlap notice, 53 in the corpus); shared variables visible in walk order, not tick order; a conditional loop that only sees its own track's writes | gone by construction in a tick-by-tick engine |
+| the zero-length note | under note-wait the player parks the track until every channel it owns has ended (at least a tick); the converter spends no tick; the note's own length differs too | the question "is this track still sounding?" goes to the consumer |
+| rules only one side has | the converter's one-shot escape from a random-gated whole-song loop; its cap of 256 opens; an open to an offset that is no command stops the old routine in the converter and not in the player | explicit policy on the engine, set by each consumer |
+| how notes end | the damper, releases at `0xC8`/`0xB2`/`0xDD`, a tie's retune against a new MIDI note, the one-tick floor, the timebase | stay with each consumer |
+
+**The structure.** The converter could not call the player's VM: it sat in an
+anonymous namespace of `caesar_play`, which depends on `caesar_core`. It is now
+`SeqVm` in core (`src/SeqVm.hpp`, `src/SeqVm.cpp`; 899 lines, no dependency on
+`src/play/`, no global state). It owns what decides WHAT executes WHEN: each
+track's read position, wait, note-finish wait, call stack, compare flag,
+variables, note-wait flag, loop bookkeeping and execution count; the shared
+variables and the allocation mask; the stepping of all sixteen tracks in index
+order; argument resolution; every control-flow rule. It reports to a
+`SeqVmSink`: every executed command it does not consume, with its arguments
+resolved; every note; every open (first or re-open) and every stop with its
+reason; the release that an open or a Fin implies, at the point the console
+does it; and one question back, `trackSounding`. `SeqRuntime.cpp` (2,277 lines
+down to 1,701) is the first sink: notes, timelines, ties, releases, the damper,
+the tempo and sample clock, the render and the trace stay there. The three
+one-sided rules are a `SeqVmPolicy` with only the player's side implemented;
+asking for the other side throws, in every build.
+
+**No output changes, checked five ways.** `caesar-play --trace` over the 93
+archives against the program built before the change: stdout, stderr and exit
+code identical for all 93 (1.66 million notes), run by the implementer and
+again by the orchestrator. The eight render goldens byte-identical; the gate's
+four nets pass. The three battery captures still pair 15 of 15, 17 of 17 and 8
+of 8. The converter's corpus A/B is byte-identical with identical console
+streams, with and without `-w` (its code is untouched). And an outside reviewer
+built old and new and drove both with 35 synthetic archives through the paths
+the corpus never takes (a stray Return, the execution budget across a re-open,
+the retake budget, running off the end, every OpenTrack guard, dropped
+variables): traces, stderr and exit codes identical, twelve renders identical.
+
+**What stage 1b inherits.** The implementer listed what the interface does not
+yet give a second consumer: no report of commands the VM consumes or gates off
+(the converter writes a command's label at every visit, gated ones included);
+the whole-song-loop stop does not carry the jump target or when it was last
+reached (the loop-start marker goes there); reads of never-written variables
+are not reported (the converter warns on them, and its loop escape keys on
+them). A design panel for 1b ran alongside this stage.
+
+**Review.** The gate ran degraded: the lab reviewer's slots were held by
+another session and the paid stand-in was at its daily cap, so one outside
+reviewer answered, with the 35-archive comparison above. Approve; one low (the
+policy guard was an assert, which a Release build drops: now a throw) and a
+note on the sink's contract (no re-entry; a stop is reported before the track
+is marked inactive: both now stated in the header). A second outside reviewer
+was still running at the commit.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7586,3 +7653,8 @@ tick stepping in the player.
 - `review_fast` on the Fin-release change and the player corrections: degraded. shop26 timed out with nothing filed (its sanitizer harness had passed every edge case and it was building an end-to-end fixture); glm-flash asked for changes, with one medium it had run (the end-of-track time left at a moved note's old end) and three lows (the per-note prune quadratic in notes all still sounding, measured; a comment that said "exactly like Fin"; identical end events being interchangeable). All four taken by the orchestrator.
 - `review_single` (glm-flash) on the end-of-track fix and the amortised sweep: approve, on a harness of its own; one low left as it is.
 - `review_single` (shop26) on #57, #52 and #54, in after their commit: approve. It rebuilt the fixes plain and under AddressSanitizer and LeakSanitizer, ran the whole smoke check under both, and rebuilt the parent to see the three failing-input fixtures fail. Two documentation notes taken; three older observations left (sections that overlap inside the file pass the new checks, bounded at twice the input; two paths in libsmfc and `Export` that only an allocation failure reaches).
+- Workflow `map-sequencing-engines` for #51: four Sonnet readers (the exporter's walk, the player's VM, the data model and build, the divergences) and thirteen Sonnet verifiers, one per claimed divergence. All thirteen divergences stood, most with corrections to the claim. Sonnet rather than the Haiku `scout`: Haiku is over its weekly limit until 2026-12-03.
+- `impl-opus` on stage 1a (the VM lifted into core): complete in one pass, all six acceptance checks run and passed, the trace net among them. Started at `impl-opus`, not at `implement_single`: a refactor of a 2,277-line subsystem whose acceptance check is the player's trace over a corpus that is not in the repository, on the Windows toolchain.
+- Workflow `design-exporter-as-sink` for stage 1b: three Opus designers under three lenses, a Sonnet critic for each, one Opus synthesis. Read-only. Opus for the designs because the plan decides a 2,100-line function's structure.
+- `review_fast` on stage 1a: degraded. glm-flash approved after building old and new and comparing 35 synthetic archives; shop26 was not admitted (both slots held by another session) and the deepseek-flash stand-in was at the daily cap. One low and one note, both taken by the orchestrator (9 lines).
+- `review_single` (dgx) on stage 1a: still running at the commit.
