@@ -157,3 +157,102 @@ probe's tick, payload offset, and signature bytes for deterministic location.
   assembler).
 - The DSP reverb (B1r) is a **console-only** signal: the dry player safe-skips
   `0xD9`, so the prediction is dry by design; the residual IS the reverb.
+
+---
+
+# Battery v4 — the OpenTrack probes
+
+`build_cartridge_v4.py` (no `.ps1` wrapper, like v3) asks the console what
+command `0x88` (OpenTrack) does, which the player so far knows only from the
+engine's disassembly. Track B is v3's track B unchanged; track A is new, on the
+same host as v3's (`BGM_MAIN_Mii_Only_One`, `BANK_MEET_SE_MAIN`, program 23), and
+the builder refuses a host whose INFO track mask is not `0x3F` (tracks 0 to 5).
+
+```powershell
+python tools\capture-cartridge\build_cartridge_v4.py --source "<dump>\MiiPlazaUpdate\region_common\frame\sound\MeetSound.bcsar" --out build\cartridge-v4
+```
+
+Track A opens with the v2 pilot, then runs the probes at tempo 25 (20 ticks/s, a
+50 ms tick) and returns to tempo 120 for the loop: 43.0 s per pass. Every probe
+has the opener play a 4-tick **marker** note at the tick of its `0x88` (keys 72
+to 83), and every note has its own key (routine notes 48 to 59), so the tap's
+capture pairs each voice with its command. Routine notes use release byte 114
+(tail about 0.88 s) so a release shows as a tail and a stop does not.
+
+| Probe | What the sequence does | The model's answer |
+|---|---|---|
+| A1 | track 0 rests 40 ticks, opens track 1 (20-tick note) | note starts in the marker's tick |
+| A2 | opens track 6 (unallocated), 2 s later track 5, same routine | nothing from track 6; the note from track 5 |
+| A3 | opens track 1 (100-tick note); 20 ticks later re-opens it on a second routine | first note released at the second marker; second note starts in that tick |
+| A4 | opens tracks 1 (100-tick note) and 2; track 2 re-opens track 1 after 20 ticks | first note released at the marker; second note ONE tick after it |
+| A5 | track 1 plays a 100-tick note unwaited, opens itself after 20 ticks, ends after 40 more | no second note; first note released at the track's end (60 ticks) |
+| A6 | opens track 3 on routine X and, in the same tick, on routine Y | only Y's note |
+| A7 | opens track 1 on a routine with volume 40, pan 0; 2 s later re-opens it on one that sets neither | second note at volume 127, centre pan |
+
+Predicted ticks and times: `caesar-play --trace <built archive> --seq
+BGM_MAIN_Mii_Only_One` (columns `track`, `tick`, `key`, `t_s`, `gate_s`,
+`trk_vol`, `trk_pan`); the trace agrees with the table above row for row.
+
+**What the v4 capture showed (2026-11-27).** An open after a wait starts the
+track in the tick of the command (A1). An open to an index outside the sound's
+allocation mask plays nothing (A2: nothing from track 6, the note from track 5).
+Two opens of one index in one tick play only the second routine (A6). And **a
+track that has reached its Fin is gone for the rest of the play**: every later
+`0x88` to that index did nothing, in the same pass and in the next loop pass.
+That last result invalidates A3, A4, A5 and A7, which all re-opened track 1
+after its first routine had ended and so showed only silence; do not repeat
+them. The player now has the Fin rule, so a trace of the v4 archive no longer
+matches the table above for those four. Battery v5 asks the questions again on
+tracks that are still running.
+
+---
+
+# Battery v5 — re-opening a track that is still running
+
+`build_cartridge_v5.py` reuses v4's machinery (`Battery4`, the marker, the
+routine helpers, the slow tick, the pilot) and its conventions. Because
+**a track index can be used only until its routine reaches Fin, once per play**,
+every probe has its own index, a routine that is to be re-opened is kept alive
+with a long rest after its note, and the **second loop pass is silent on every
+track index used in the first** (expected, not a fault: only the pilot and the
+opener's own markers repeat; the pilot at the loop jump marks the pass boundary).
+
+```powershell
+python tools\capture-cartridge\build_cartridge_v5.py --source "<dump>\MiiPlazaUpdate\region_common\frame\sound\MeetSound.bcsar" --out build\cartridge-v5
+```
+
+Track A (`BGM_MAIN_Mii_Only_One`, `BANK_MEET_SE_MAIN`, INFO mask `0x3F`, tracks 1
+to 5) is 35.00 s per pass; track B (`BGM_DEN_EMPTY_LANDSCAPE`, `BANK_MEET_LEGEND`,
+INFO mask `0x0F`, tracks 1 to 3) is 14.05 s. The builder refuses a host whose
+mask differs. Track B's routines play program 23, the sustained loop v2 already
+plays in that bank as its pilot (attack, decay and sustain 127 in the bank's own
+zone, so the envelope is instant with no override).
+
+| Probe | Tracks | What the sequence does | The model's answer |
+|---|---|---|---|
+| A1 | 1 | track 0 opens track 1 (100-tick note unwaited, 200-tick rest, Fin); 20 ticks later re-opens it (20-tick note, 100-tick rest, Fin) | first note released in the second marker's tick; second note starts in that same tick |
+| A2 | 2, 3 | track 0 opens tracks 2 (as A1's first routine) and 3; track 3 rests 20 ticks, plays a marker, re-opens track 2 | first note released in the marker's tick; second note ONE tick after the marker |
+| A3 | 4 | track 4: 100-tick note unwaited, 20-tick rest, marker, `0x88` to track 4 itself (20-tick note elsewhere), 40-tick rest, Fin | no second note; the first note is cut at the Fin, 60 ticks in, not at the self-open |
+| A4 | 5 | opens track 5 with volume 40, pan 0 (20-tick note, 200-tick rest); 40 ticks later re-opens it on a routine that sets neither | second note at volume 40, pan 0: a re-open keeps the track's parameters (before this capture the model said 127 and centre) |
+| A5 | 1 | after everything above, opens track 1 once more (its second routine reached Fin long before) | nothing |
+| B1 | 1 | opens track 1 (20-tick note waited, then Fin); exactly 20 ticks later marker + re-open on a second routine | second note in the marker's tick (track 0 is visited before track 1's Fin) |
+| B2 | 2, 3 | opens tracks 2 (20-tick note waited, then Fin) and 3; track 3 rests exactly 20 ticks, marker, opens track 2 | nothing from the second routine (track 2 reached Fin earlier in that tick) |
+
+Predicted ticks and times: `caesar-play --trace <built archive> --seq
+BGM_MAIN_Mii_Only_One` and `--seq BGM_DEN_EMPTY_LANDSCAPE`; the traces agree with
+the table row for row (17 rows on track A, 8 on track B, the notes the model
+says are silent absent). Marker keys are 72 and up, routine notes 48 and up,
+each key used once per track.
+
+**What the v5 capture showed (2026-11-27).** Every row of the table, with one
+correction. A re-open of a running track releases the note it is sounding at
+that tick, with its release tail (A1, A2). The restarted track plays in the same
+tick when the opener's index is lower and one tick later when it is higher (A1
+against A2). A track opening itself does nothing (A3). A track that has ended
+stays silent (A5). An open issued by a lower index in the very tick the target
+reaches its Fin still plays (B1); the same from a higher index does not (B2).
+The correction is A4: **a re-opened track keeps its parameters.** The second
+note came out at volume 40 and pan 0 (lane gains 0.07442 and 0), where the model
+had said 127 and centre. The player and the converter now carry a track's state
+through a re-open, and `tap_compare.py` pairs all 17 and all 8 predicted notes
+with the two captures (`--pass-seconds 35.0` and `14.05`), none absent.

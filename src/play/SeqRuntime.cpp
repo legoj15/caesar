@@ -183,9 +183,12 @@ namespace play
 
 			vector<uint32_t> callStack;
 
-			// Per-track control-flow bookkeeping (cleared implicitly by this track
-			// never being reset -- each track runs once). offsetVersion doubles as
-			// the "already reached" set for loop detection.
+			// Per-track control-flow bookkeeping. offsetVersion and condRetakes are
+			// cleared by openTrack: they belong to the routine the track is running,
+			// and a track can be opened on more than one. offsetVersion doubles as
+			// the "already reached" set for loop detection. execs is NOT cleared:
+			// the execution budget is per track across its re-opens, as the
+			// exporter's is per index.
 			map<uint32_t, uint64_t> offsetVersion;
 			map<uint32_t, uint32_t> condRetakes;
 			uint32_t execs = 0;
@@ -202,7 +205,9 @@ namespace play
 
 			// Which track objects exist (Session 8 Q1): SeqPlayer::Setup (0x14C14C)
 			// allocates a track only for each set bit, so a 0x88 to a clear bit finds no
-			// track (GetPlayerTrack 0x14BE8C returns NULL) and does nothing.
+			// track (GetPlayerTrack 0x14BE8C returns NULL) and does nothing. A track's
+			// bit is cleared when it reaches Fin: a track that has ended is given back
+			// and cannot be opened again for the rest of the play.
 			uint32_t allocMask = 1;
 
 			ParamCurve masterVolume;   // 0xC2, sequence-wide, live (C7)
@@ -923,7 +928,9 @@ namespace play
 			}
 		}
 
-		// Activate a track at `offset` with fresh per-track state (SeqTrack::InitParam).
+		// Activate a track at `offset`. The first open gives it fresh per-track state
+		// (SeqTrack::InitParam); a later one keeps its parameters and resets only the
+		// parse state (see below).
 		// Re-opening a track closes it first (Session 8 Q1, 0x2E3804 SeqTrack::Close),
 		// which releases every channel it owns at `currentSample` -- before the engine
 		// looks at the new offset (0x2E3814), so also when that offset is no command.
@@ -939,12 +946,35 @@ namespace play
 				return;
 			}
 
-			t = TrackState{};
-			t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
-			t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
+			// A track that has not run yet has the parameters it was created with
+			// (SeqTrack::InitParam, once, when the sound starts). A track that has
+			// run keeps every one of them through a re-open: the engine closes it,
+			// moves its read position and opens it again, and that resets only the
+			// parse state -- the wait, the note-finish wait and the call stack.
+			// Seen on the console (battery v5, 2026-11-27): a track set to volume 40
+			// and pan 0 kept both after another track re-opened it. The rest rests
+			// on the engine: its open routine (0x14D8B0) stores to those three
+			// fields and the open flag and to nothing else, so tie mode, note-wait,
+			// the compare flag, the variables, and the values armed for the next
+			// note (a sweep, a portamento start key) stand as well; no capture has
+			// probed those. (A track this player stopped itself -- at a whole-song
+			// loop-back, say, where the console's goes on -- is in the same
+			// position: its parameters stand.)
+			if (!t.ranAtAll)
+			{
+				t = TrackState{};
+				t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
+				t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
+			}
+
 			t.active = true;
 			t.cursor = it;
 			t.waitTicks = 0;
+			t.finishWait = false;
+			t.callStack.clear();
+			t.tieRegion = -1;          // the tied voice went with the channels released above
+			t.offsetVersion.clear();   // a new routine: nothing of it has been reached yet
+			t.condRetakes.clear();
 		}
 
 		// Run one track until it blocks (sets waitTicks > 0) or ends. currentSample
@@ -1390,11 +1420,17 @@ namespace play
 					return;
 				}
 
-				// Fin: the player loop closes the track (SeqTrack::Close, 0x201B68).
+				// Fin: the player loop closes the track (SeqTrack::Close, 0x201B68) and
+				// gives the track object back, so from here on a 0x88 to this index
+				// finds no track and does nothing, exactly like an index the mask never
+				// allocated. Seen on the console (battery v4, 2026-11-27): every open of
+				// a track after its first routine had reached Fin stayed silent, and in
+				// the second loop pass no track that had ended in the first played again.
 				if (c == 0xFF)
 				{
 					releaseChannels(rt, t, currentSample, Release::All);
 					t.active = false;
+					rt.allocMask &= ~(1u << track);
 					return;
 				}
 

@@ -26,6 +26,13 @@ House rules:
 
 ### Added
 
+- `tools/capture-cartridge/build_cartridge_v4.py` and `build_cartridge_v5.py`:
+  two capture batteries that ask the console what OpenTrack does (when an
+  opened track starts, a track outside the sound's allocation, a track that
+  has ended, a track re-opened while it runs, a track opening itself), built
+  to be read through the DSP tap and compared with `tap_compare.py`. No effect
+  on converter output or on rendered audio.
+
 - `tools/play-compare/mid_trace_compare.py`: checks the converter's `.mid`
   files against what `caesar-play` schedules, sequence by sequence and track
   by track (the same notes at the same ticks; a track missing, extra or
@@ -572,6 +579,31 @@ House rules:
 
 ### Fixed
 
+- **A track that has ended cannot be opened again.** Once a track reaches its
+  end the console gives it back, and every later OpenTrack to that track does
+  nothing for the rest of the play, the next loop pass included. The
+  converter and `caesar-play` both started such a track again and so produced
+  notes the console never plays. Measured on the console with two capture
+  batteries and read in the engine. 37 `.mid` files in 13 archives lose those
+  notes (Majora's Mask 3D 15, Luigi's Mansion 4, a Mii Plaza game 4, others 1
+  to 3), and a new notice, "OpenTrack to tracks that had already ended",
+  counts the opens that are no longer converted (55 across the corpus).
+  Changes `.mid` and the notices on stderr; in `caesar-play`, changes the
+  render of sequences that do this (none of the 8 render goldens).
+
+- **A track that is opened again keeps its settings.** The converter and
+  `caesar-play` both rebuilt a track from its defaults every time an OpenTrack
+  restarted it. The console does not: a re-open releases the notes the track
+  is sounding and moves it to the new position, and everything else it holds
+  stays (volume, pan, tie mode, note-wait, its variables). Measured on the
+  console for volume and pan, and read in the engine, whose open routine
+  resets only the wait, the note-finish wait and the call stack. 7 `.mid`
+  files in 3 archives change (a tie that was on before the re-open now holds
+  or joins the notes after it, as the engine's does), and the notice "tracks
+  opened more than once" is gone, since it described a reset that does not
+  happen. Changes `.mid` and the notices on stderr; in `caesar-play`, changes
+  the render of sequences that re-open a track (none of the 8 render goldens).
+
 - **Three positions the parser trusted without checking are now checked.** An
   archive's first string, its FILE block and a bank's INFO chunk each carry
   an offset that was kept but never read through, and `caesar-roundtrip`
@@ -638,11 +670,11 @@ House rules:
   file does. Checked against the player's own schedule, sequences with a track
   starting at the wrong tick fall from 233 to 2 and sequences missing a track
   from 21 to 13 (the rest wait on zero-length notes being timed), and none
-  that matched stops matching. Two new notices say where a `.mid` cannot
-  follow the console: "tracks opened more than once (the parts share one MIDI
-  channel; the console resets its state at each open)", and "OpenTrack
-  restarts that overlap an earlier part of the same track". Changes `.mid`
-  output for those 390 files only.
+  that matched stops matching. A new notice says where a `.mid` cannot follow
+  the console: "OpenTrack restarts that overlap an earlier part of the same
+  track". (A second notice this change first shipped with, about a track's
+  state being reset at each open, is gone again: the console keeps it, see the
+  entry under Fixed.) Changes `.mid` output for those 390 files only.
 
 - `caesar-play`: the tick clock follows the console's rule. It carries the
   time to the next tick and re-reads the tempo after every tick, so a tempo

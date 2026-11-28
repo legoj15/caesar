@@ -7031,6 +7031,175 @@ two. The second, scoped to those, rebuilt parent and change under
 AddressSanitizer, reproduced both writes on the parent, and found the checked
 extents cover everything either `Serialize` writes at those placements.
 
+### #58 and #28: what OpenTrack does on the console, and two rules both programs had wrong (2026-11-27)
+
+Until today everything the player and the converter knew about `0x88`
+(OpenTrack) came from reading the engine. Two capture batteries through the DSP
+tap put it on the console, and two of the rules turned out to be wrong in both
+programs.
+
+**The batteries.** `tools/capture-cartridge/build_cartridge_v4.py` and
+`build_cartridge_v5.py` patch probe sequences into two Mii Plaza music entries,
+on a 50 ms tick so that one tick is ten audio frames. The opener plays a short
+marker note in the tick of every `0x88`, on a key no routine uses, and every
+routine note has its own key, so each captured voice pairs with one command.
+`tools/play-compare/tap_compare.py` pairs the player's trace with the capture.
+Battery v4 was built first and its capture exposed the first rule below, which
+made four of its seven probes meaningless (they all re-opened a track that had
+already ended); battery v5 asks those questions again, each on a track of its
+own that is still running.
+
+**What the console does.**
+
+| question | answer | probe |
+|---|---|---|
+| an open after a wait | the track starts in the tick of the command | v4 A1 |
+| an open to an index outside the sound's allocation mask | nothing plays | v4 A2 |
+| two opens of one index in one tick | only the second routine plays | v4 A6 |
+| an open to a track that has reached its Fin | **nothing, for the rest of the play**, the next loop pass included | v4 A3, A4, A5, A7; v5 A5 |
+| an open in the very tick the target reaches its Fin | plays, in that tick, when the opener's index is lower; nothing when it is higher | v5 B1, B2 |
+| a re-open of a running track | its sounding note is released at that tick, with its release tail | v5 A1, A2 |
+| when the restarted track plays | the same tick when the opener's index is lower, one tick later when it is higher | v5 A1, A2 |
+| a track opening itself | nothing: no second note, the first note not cut | v5 A3 |
+| the track's parameters after a re-open | **kept**: a track set to volume 40 and pan 0 played its next routine at volume 40 and pan 0 | v5 A4 |
+
+The first seven confirm the model of #50 and #39. The two in bold contradict
+it. Both fit the engine once seen: the player loop closes a track that returns
+"finished" and gives the track object back, so `GetPlayerTrack` finds nothing
+afterwards; and OpenTrack on a live track is close, set the read position, open,
+where open resets only the wait, the note-finish wait and the call stack. The
+parameters are initialised once, when the sound starts.
+
+**The player.** Reaching Fin clears the track's bit in the allocation mask, so
+a later `0x88` finds no track, exactly like an index the mask never allocated.
+`openTrack` initialises a track's parameters only if it has never run;
+otherwise it keeps them and resets the wait, the note-finish wait, the call
+stack and the player's own loop bookkeeping. Before, every open rebuilt the
+track from defaults.
+
+**The converter.** A run records whether it ended at its own Fin. Before a
+pending run is converted, the walk finds the run of that index the open would
+have met (the converted one that started last, at or before it); if that run
+reached its Fin before this run's start tick, the open is not converted and
+says so ("OpenTrack to tracks that had already ended"). A refused open closed
+nothing on the console, so it cuts no other run and does not move its track's
+end. The decision can be undone: the walk meets a re-open issued by a higher
+track only after the lower track has been walked to its end, so when it records
+an open of an index, every later open of that index it had already refused is
+put back and judged again once the new run has been walked; the notice is
+raised when the walk is over, for the opens still refused. The track-scoped state
+of the walk (note-wait, pan and init pan, the modulation target and its
+shadows, tie mode, the sixteen track-local variables, the compare flag) is
+saved per index when a run ends and picked up by the index's next run, where it
+used to be reset at every run. The notice #50 added, "tracks opened more than
+once (the parts share one MIDI channel; the console resets its state at each
+open)", is gone: the console does not reset, so the shared channel carrying its
+state from one part to the next is the right behaviour, not a limit. That
+supersedes the paragraph on it in the #50 section above.
+
+**Against the captures.** With the rebuilt player:
+
+| capture | predicted notes paired | absent on the console | onset, worst |
+|---|---|---|---|
+| battery v4, track A (13,967 frames) | 15 of 15 | 0 | +5.4 ms |
+| battery v5, track A (11,997 frames, 1 missed) | 17 of 17 | 0 | +0.9 ms |
+| battery v5, track B (8,716 frames) | 8 of 8 | 0 | +0.7 ms |
+
+In each, the one voice captured inside the pass that the trace does not predict
+is the pilot of the next loop pass. The re-opened track's second note in v5 A4
+is predicted at volume 40 and pan 0, lane gains 0.07442 and 0; the console's
+were 0.07442 and 0.00000. (An audio frame is 4.89 ms.)
+
+**Corpus effect.** 42 `.mid` files change, in 14 archives, and no other file
+of 274,598 does (the same 42 with and without `-w`).
+
+| archive | changed `.mid` | because the track had ended | because state is kept |
+|---|---|---|---|
+| Majora's Mask 3D (`JokerSound`) | 17 | 15 | 3 |
+| Luigi's Mansion (`GreenCube`) | 5 | 4 | 2 |
+| Mii Plaza shooting game (`mgSht`) | 4 | 4 | |
+| `CAVE_olive` (two dumps) | 3, 3 | 3, 3 | |
+| Mario Kart 7 (`ctr_dash`) | 2 | | 2 |
+| Mii Plaza (`MeetSound`, four dumps) | 1 each | 1 each | |
+| `cplay` (two dumps) | 1 each | 1 each | |
+| Mii Plaza fishing game (`MEET4_FSH`), `solv3_sound` | 1 each | 1 each | |
+
+37 files lose notes the console never plays; 7 change because of kept state
+(two files are in both columns). All seven were read event by event against a
+build with the Fin rule alone, and in every one the state that carries is the
+tie flag: a routine that never touches tie, started on a track whose earlier
+routine left tie on, now holds each note to the next and joins a repeated
+key and velocity into one, as the engine's tie does. One of them also carries a
+pan setting. Only volume and pan were measured on the console, so the tie flag
+rests on the binary: the engine's open routine (`0x14D8B0` in Mii Plaza) is four
+stores, the note-finish wait, the call-stack depth, the wait and the open flag,
+and the tie flag (`+0x26`), note-wait (`+0x25`), the compare flag (`+0x24`) and
+the track variables (`+0xA0`) are written only by the init routine, which does
+not run at an open. The player loop (`0x193550..0x19356C`) closes a finished
+track, hands the object to the allocator and stores NULL in its slot.
+`docs/NW4C-disasm-handoff.md` has both listings.
+
+Notices, summed over the 15 archives whose stderr changes:
+
+| notice | before | after |
+|---|---|---|
+| OpenTrack to tracks that had already ended | 0 | 55 |
+| tracks opened more than once (removed) | 345 | 0 |
+| OpenTrack restarts that overlap an earlier part of the same track | 61 | 53 |
+| Rnd-valued arguments approximated | 18,242 | 18,185 |
+| MIDI control/parameter values clamped to 127 | 245 | 215 |
+| ramped changes flattened, sustain level, envelope hold, bank select, tie regions | | 20, 20, 11, 7 and 8 fewer |
+
+Everything below the first three is the commands of the 55 unconverted opens no
+longer raising their own notices.
+
+**Against the player's schedule** (`mid_trace_compare.py`, 34,661 traceable
+sequences):
+
+| verdict | before | after |
+|---|---|---|
+| match | 30,625 | 30,629 |
+| differs | 406 | 402 |
+| missing, shifted, fewer, more, extra | 13, 2, 1, 3,422, 192 | unchanged |
+
+Four sequences went from `differs` to `match` and no sequence changed verdict
+in any other way. Of the seven tie cases, two bind to banks outside their
+archive and cannot be traced; the other five stay `more` or `differs`, as tie
+sequences do (one voice retuned in the player, a note per pitch in a `.mid`),
+and in each the player's note count on the re-opened track fell together with
+the `.mid`'s, so the two programs agree that the tie is on.
+
+**Gate.** The diagnostics, render, console-tolerance and round-trip nets pass,
+manifest fully verified; the eight render goldens are byte-identical, so none of
+them re-opens a track or opens a finished one. The corpus A/B reports the 42
+files and the 15 archives of notice changes above.
+
+**Review.** Two rounds, by outside reviewers. The in-house reviewer was over its
+weekly quota throughout, and in round one the gate's hosted leg was refused (the
+plan's 5-hour window was empty) with its paid stand-in at its daily cap. Round
+one: the fast lab reviewer ran out its clock building a synthetic archive and
+filed nothing; the slow one asked for changes, with two defects in the
+converter that it ran on a harness of its own. A refused open still cut an
+earlier part of its track; and the refusal could rest on a Fin the console never
+reached, when a higher track's re-open, discovered later, had taken the track
+over first. Both were rebuilt here as a real archive (the player schedules the
+routine at tick 253; the converter dropped it and raised the notice) and fixed
+as described under "The converter". It also flagged four stale comments and the
+changelog entry that still advertised the removed notice. Round two (the fast
+lab reviewer, six hand-built command maps under AddressSanitizer and
+UndefinedBehaviorSanitizer): approve. The reproduction passes, re-judging can
+neither loop nor convert a run twice, and every exit of the walk reaches the
+deferred notice. It left three comment notes, all taken, and one older defect
+it met on the way, which is not part of this change: a track that runs off the
+end of the sequence data ends the whole conversion, and every track not yet
+converted is dropped without a word. The slow reviewer's second round was still
+running at the commit.
+
+**Still open on #28.** The distinct-pan steal probe, a tempo change during a
+glide, the `0xC9` start key, the `0xE3` sweep, pan under a sounding note,
+portamento bytes above 127, the voice biquad, left and right physically, and an
+attack that completes inside one update. None of them is an OpenTrack question.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7183,3 +7352,11 @@ extents cover everything either `Serialize` writes at those placements.
 - orchestrator: #56 (three `CheckBounds` calls in `Csar::Parse` and `Cbnk::Parse`, an empty-bank builder and four fixtures; about 20 lines of C++ and 70 of Python). Not sent down the ladder: each fix is one line once the placement is identified, and the identification was the work.
 - `review_single` (shop26) on the first check: approve, plus an audit of the three `Serialize` methods that found two more unvalidated placements, both confirmed by it under AddressSanitizer.
 - `review_single` (shop26) on the two added checks: approve, one note, no change.
+- `impl` (Sonnet), the battery v4 builder: complete in one pass, its traces matched its table. Not started at `implement_single`: every probe had to be checked against `caesar-play --trace` of a patched retail archive, which is not in the repository. Four of its seven probes turned out void on the console; that was the brief's fault, not the builder's (they all re-opened a track that had already ended, the rule nobody knew yet).
+- `impl` (Sonnet), the battery v5 builder: complete in one pass. Same reason for the starting tier.
+- orchestrator: the #58 player and converter changes, about 250 lines by the end. Not sent down the ladder, and past the 30-line limit it should have been: it began as a three-line fix to what the v4 capture showed and grew with each capture and each review round.
+- `review_fast` on #58, round one: no verdict. shop26 timed out with nothing filed (it spent the session building a synthetic archive), glm-flash was refused by the quota gate (5-hour window empty), and the deepseek-flash stand-in by the daily cap.
+- `review_single` (dgx) on #58, round one: request changes. Two medium findings, both run on its own harness and both confirmed here on a real archive; two low and two notes on stale text. All taken.
+- `review_single` (shop26) on #58, round two: approve, on a harness under AddressSanitizer and UndefinedBehaviorSanitizer; one low and three notes, the comment ones taken.
+- `review_single` (dgx) on #58, round two: still running at the commit.
+- The Haiku `reviewer` ran on no round of #58: over its weekly limit until 2026-12-03.

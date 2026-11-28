@@ -879,6 +879,36 @@ SDK a mask **without bit 0** leaves track 0 absent and the sequence silent.
 mask — later SDKs force track 0 on. Mid-stream `0xFE` is consumed and ignored by `Parse` (Session 4).
 Confidence: confirmed; System Settings byte-identical, eShop/Camera same shape.
 
+**What a re-open resets (read 2026-11-27, after battery v5).** `SetSeqData @ 0x14D8A0` stores the
+base at `+0x1C` and base + offset at `+0x20`. `Open @ 0x14D8B0` is four stores and nothing else:
+```
+0x14d8b0  mov r1,#0 ; strb r1,[r0,#0x4a]   ; note-finish wait = 0
+0x14d8b8  strb r1,[r0,#0x40]               ; call-stack depth = 0
+0x14d8c0  str  r1,[r0,#0x44]               ; wait = 0
+0x14d8c4  strb r2(=1),[r0,#5]              ; open flag
+```
+Every other field `InitParam @ 0x191FC4` sets is left as it was: cmpFlag `+0x24`, note-wait `+0x25`,
+tie `+0x26`, the portamento flag `+0x4B`, the bank `+0x4D`, volume, pan, the sixteen track variables
+at `+0xA0`. `InitParam` runs when the track object is set up for the sound, not at an open. So **a
+re-opened track keeps its parameters**; the console showed it for volume and pan (battery v5, A4:
+a track set to volume 40 and pan 0 played its next routine at both).
+
+**A finished track is given back.** The player loop (`0x193508..0x193584`) visits slots 0 to 15 in
+order, reading each slot when it gets to it. For a track whose `ParseNextTick @ 0x1918E8` returns
+negative:
+```
+0x193550  bl   0x201b68                    ; SeqTrack::Close
+0x193554  ldr  r0,[player,#0x7c]           ; the track allocator
+0x193558  ldr  r1,[slot,#0x88] ; ldr r2,[r0] ; ldr r2,[r2,#0xc] ; blx r2   ; free the track object
+0x193568  mov  r0,#0 ; str r0,[slot,#0x88] ; the slot is NULL from here on
+```
+So `GetPlayerTrack` returns NULL for that index afterwards: **a track that has reached Fin cannot be
+opened again** for the rest of the play (battery v4: every later `0x88` to such a track stayed
+silent, the next loop pass included). The visiting order gives the same-tick cases: a `0x88` from a
+lower index in the tick the target reaches its Fin still finds the object, and the target then runs
+its new routine when the loop gets to it (battery v5, B1); from a higher index the slot is already
+NULL (B2).
+
 ### Q2 — a note with length 0
 
 Note path in `Parse` (`0x2E3CD4..0x2E3D7C`):

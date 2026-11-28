@@ -1004,7 +1004,8 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	// The run list. Every OpenTrack the walk meets becomes one run of the
 	// target index: the commands at `offset`, from `startTick`, until the run
 	// ends or the same index is opened again -- which is where the console
-	// closes that track (releasing every note it is sounding) and re-inits it.
+	// closes that track (releasing every note it is sounding) and restarts it
+	// at the new offset, parameters untouched.
 	// The start tick follows the console's tick rule: the same tick as the
 	// open for a higher index (that track is visited later within the tick),
 	// the next tick for a lower one (already visited; what it was running did
@@ -1027,10 +1028,48 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		// executes anything (startTick).
 		uint32_t releaseTick = 0;
 		uint32_t noteEnd = 0;   // the latest tick any note this run wrote sounds to
+		// The run ended at its own Fin (not at a cut-off, a loop-back or a
+		// budget). The console gives a track that reaches Fin back, and no later
+		// 0x88 can open that index again.
+		bool endedAtFin = false;
+		// The open behind this run found no track (its index had reached Fin).
+		// The run is not converted and, unlike every other recorded open, it
+		// closed nothing on the console, so it is no cut-off for another run.
+		// Decided when the run comes up, and undone if the walk later meets an
+		// earlier open of the index, which may be what kept the track alive
+		// (see the 0x88 arm); the notice is therefore raised after the walk.
+		bool gone = false;
 	};
 
 	vector<TrackRun> trackRuns;
 	size_t currentRun = 0;
+
+	// What a track keeps through a re-open. The console initialises a track's
+	// parameters once, when the sound starts; a 0x88 to a running track closes
+	// it, moves its read position and opens it again, which resets only the
+	// parse state (the wait, the note-finish wait and the call stack; this walk
+	// has no note-finish wait to reset). Seen on the console (battery
+	// v5, 2026-11-27): a track set to volume 40 and pan 0 kept both. So the
+	// track-scoped state of the walk is saved per index when one of its runs
+	// ends and picked up by its next run; in the .mid the runs of an index
+	// share a channel, whose state carries over the same way.
+	struct TrackKept
+	{
+		bool valid = false;
+		bool noteWait = true;
+		int32_t trackPan = 64;
+		int32_t trackInitPan = 64;
+		int32_t trackModType = 0;
+		bool tieOn = false;
+		int32_t modShadow[4] = { -1, -1, -1, -1 };
+		int32_t modWire[4] = { -1, -1, -1, -1 };
+		int16_t vars[16] = { 0 };
+		bool varWritten[16] = { false };
+		bool cmpFlag = true;
+		bool lastCmpGameDriven = false;
+	};
+
+	TrackKept kept[16];
 	// The highest end tick of any finished run of each index. Runs of one
 	// index share one SMF track, so this -- not the last end alone -- is what
 	// that track's end timing must cover.
@@ -1187,7 +1226,7 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	// execution of one track: from the OpenTrack that started it (or the
 	// sequence's entry) until the track ends here -- Fin (0xFF), a whole-song
 	// loop's loop-back, a stray Return, the execution budget, or the run's
-	// cut-off (this index opened again, which closes and re-inits the track on
+	// cut-off (this index opened again, which closes and restarts the track on
 	// the console). Returns false when no run remains, i.e. the whole sequence
 	// has finished and the caller should stop the walk. A tie segment still
 	// sounding closes at the run's end tick, exactly where the hardware
@@ -1201,6 +1240,31 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		smfSetEndTimingOfTrack(smf, track, maxEndTick[track]);
 
 		indexExecs[track] = trackExecs;
+
+		{
+			TrackKept& k = kept[track];
+
+			k.valid = true;
+			k.noteWait = noteWait;
+			k.trackPan = trackPan;
+			k.trackInitPan = trackInitPan;
+			k.trackModType = trackModType;
+			k.tieOn = tieOn;
+			k.cmpFlag = cmpFlag;
+			k.lastCmpGameDriven = lastCmpGameDriven;
+
+			for (int32_t slot = 0; slot < 4; ++slot)
+			{
+				k.modShadow[slot] = modShadow[slot];
+				k.modWire[slot] = modWire[slot];
+			}
+
+			for (int32_t v = 0; v < 16; ++v)
+			{
+				k.vars[v] = vars[32 + v];
+				k.varWritten[v] = varWritten[32 + v];
+			}
+		}
 
 		while (true)
 		{
@@ -1248,6 +1312,47 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 				continue;
 			}
 
+			// A track that has reached Fin is gone: the console's player loop
+			// closes it and gives the track object back, and a 0x88 to that index
+			// then finds no track, like an index the mask never allocated (seen
+			// on the console, battery v4, 2026-11-27). An open that runs in the
+			// very tick of that Fin still finds the track, because it can only
+			// have been issued by a lower index, which the console visits first;
+			// its run has that tick as its start tick, hence the strict
+			// comparison. Such a run is not converted, and it cuts nothing.
+			//
+			// The run that decides is the one this open would have found: the
+			// converted run of the index that started last, at or before this
+			// one. An earlier run that reached its own Fin in the walk does not
+			// count when a later one took the track over first (a re-open by a
+			// higher index is found only after the earlier run was walked to its
+			// end, see the run list above).
+			size_t found = trackRuns.size();
+
+			for (size_t k = 0; k < trackRuns.size(); ++k)
+			{
+				if ((k != best) && (trackRuns[k].index == trackRuns[best].index) && trackRuns[k].walked
+					&& (trackRuns[k].startTick <= trackRuns[best].startTick)
+					&& ((found == trackRuns.size()) || (trackRuns[k].startTick >= trackRuns[found].startTick)))
+				{
+					found = k;
+				}
+			}
+
+			const bool trackGone = (found != trackRuns.size()) && trackRuns[found].endedAtFin
+				&& (trackRuns[found].endTick < trackRuns[best].startTick);
+
+			if (trackGone)
+			{
+				// The run ends where it would have begun and does not move its
+				// SMF track's end: nothing of it sounds.
+				trackRuns[best].state = RunState::Finished;
+				trackRuns[best].endTick = trackRuns[best].startTick;
+				trackRuns[best].gone = true;
+
+				continue;
+			}
+
 			// An index that has already spent its execution budget (the notice
 			// was raised when it did) converts nothing more.
 			if (indexExecs[trackRuns[best].index] > kTrackExecBudget)
@@ -1260,14 +1365,15 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 			// The run's cut-off: the earliest later run of the same index --
 			// later start tick, or the same start tick and later in the list.
 			// Pending or finished, on or off a command boundary: any recorded
-			// open closes the track on the console, converted or not.
+			// open closes the track on the console, converted or not -- except
+			// one that found no track (gone), which closed nothing.
 			runCutOffActive = false;
 			runCutOff = 0;
 			runRelease = 0;
 
 			for (size_t k = 0; k < trackRuns.size(); ++k)
 			{
-				if ((k == best) || (trackRuns[k].index != trackRuns[best].index))
+				if ((k == best) || (trackRuns[k].index != trackRuns[best].index) || trackRuns[k].gone)
 				{
 					continue;
 				}
@@ -1303,62 +1409,48 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 				continue;
 			}
 
-			// The console initialises a track's parameters every time it is
-			// opened. The .mid cannot: every run of an index shares one SMF
-			// track and one MIDI channel, so whatever one run leaves on that
-			// channel (volume, pan, program, bend) is what the next in time
-			// starts with. Say so, once per run converted after another.
-			bool followsAnother = false;
-
-			for (size_t k = 0; k < trackRuns.size(); ++k)
-			{
-				if ((k != best) && (trackRuns[k].index == trackRuns[best].index) && trackRuns[k].walked)
-				{
-					followsAnother = true;
-				}
-			}
-
-			if (followsAnother)
-			{
-				Ctx.Warning(trackRuns[best].openPos, "track converted in more than one part; the parts share one MIDI channel, whose state the console resets at each open",
-					"tracks opened more than once (the parts share one MIDI channel; the console resets its state at each open)");
-			}
-
 			trackRuns[best].state = RunState::Walking;
 			trackRuns[best].walked = true;
 			currentRun = best;
 			absTime = trackRuns[best].startTick;
 			track = trackRuns[best].index;
-			noteWait = true;
-			trackPan = 64;
-			trackInitPan = 64;
-			trackModType = 0;
-			tieOn = false;
+
+			// The track-scoped state: what an earlier run of this index left
+			// (see TrackKept), or, for an index opened for the first time, what
+			// the hardware's track init gives it (SeqTrack::InitParam): note-wait
+			// on, centre pan, no modulation, the 16 track-local vars at the init
+			// policy with their written flags clear, cmpFlag true. Player and
+			// global vars (0-31) and their written flags persist across the walk
+			// either way.
+			const TrackKept fresh;
+			const TrackKept& from = kept[track].valid ? kept[track] : fresh;
+
+			noteWait = from.noteWait;
+			trackPan = from.trackPan;
+			trackInitPan = from.trackInitPan;
+			trackModType = from.trackModType;
+			tieOn = from.tieOn;
+			cmpFlag = from.cmpFlag;
+			lastCmpGameDriven = from.lastCmpGameDriven;
 
 			for (int32_t slot = 0; slot < 4; ++slot)
 			{
-				modShadow[slot] = -1;
-				modWire[slot] = -1;
+				modShadow[slot] = from.modShadow[slot];
+				modWire[slot] = from.modWire[slot];
 			}
 
-			// Track-scoped VM state resets at every track init on hardware
-			// (SeqTrack::InitParam): the 16 track-local vars to the init
-			// policy, their written flags, and cmpFlag to true. Player and
-			// global vars (0-31) and their written flags persist across the
-			// walk. The conditional-loop bookkeeping is per-track too.
-			for (int32_t v = 32; v < 48; ++v)
+			for (int32_t v = 0; v < 16; ++v)
 			{
-				vars[v] = kVarInit;
-				varWritten[v] = false;
+				vars[32 + v] = kept[track].valid ? from.vars[v] : kVarInit;
+				varWritten[32 + v] = from.varWritten[v];
 			}
 
-			cmpFlag = true;
+			// The walk's own bookkeeping belongs to the routine being walked.
 			offsetVersion.clear();
 			condRetakes.clear();
 			trackExecs = indexExecs[trackRuns[best].index];
 			gatedExits.clear();
 			gatedExitUsed.clear();
-			lastCmpGameDriven = false;
 
 			// The engine keeps the 0x8A/0xFD call stack per track (NW4R
 			// callStack[]/callStackDepth). A run that ends inside a Call (via
@@ -1737,9 +1829,9 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 				// OpenTrack: record a run of the target track (see the run list
 				// at the top of Export). On the console this closes that track
 				// if it is running, releasing every note it is sounding, and
-				// starts it at the target offset with freshly initialised track
-				// parameters -- in this tick for a higher index, the next tick
-				// for a lower one. The track index is a full byte, but the
+				// starts it at the target offset with its parameters as they
+				// were (see TrackKept) -- in this tick for a higher index, the
+				// next tick for a lower one. The track index is a full byte, but the
 				// format only has 16 tracks (the enable mask at 0xFE is 16-bit,
 				// and every track array is [16]). No real archive uses an index
 				// >= 16 (verified across the corpus), so guard the run list
@@ -1782,8 +1874,16 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 
 							for (const TrackRun& run : trackRuns)
 							{
+								// (A part that ended at its Fin before this open is not
+								// one of those: the track is gone, and this open will
+								// not be converted at all -- unless another part of the
+								// index started in between and is what the open finds;
+								// then that part is the one tested here, and a note of
+								// the Fin part still ringing past this open goes
+								// unnoticed. No real sequence does that.)
 								if ((run.index == i->second.Args[0]) && run.walked
 									&& (run.state == RunState::Finished) && (run.startTick <= startTick)
+									&& !(run.endedAtFin && (run.endTick < startTick))
 									&& ((run.endTick > startTick) || (run.noteEnd > absTime)))
 								{
 									overlapsConverted = true;
@@ -1792,6 +1892,20 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 
 							trackRuns.push_back({ static_cast<uint8_t>(i->second.Args[0]),
 								static_cast<uint32_t>(i->second.Args[1]), startTick, RunState::Pending, 0, here, false, absTime, 0 });
+
+							// A later open of this index that the walk already
+							// refused as "track gone" was judged without this run,
+							// which may be the one it finds running. It is judged
+							// again once this run has been walked. (Each recorded
+							// open can cause this once, and opens are capped.)
+							for (TrackRun& run : trackRuns)
+							{
+								if ((run.index == i->second.Args[0]) && run.gone && (run.startTick > startTick))
+								{
+									run.gone = false;
+									run.state = RunState::Pending;
+								}
+							}
 
 							if (overlapsConverted)
 							{
@@ -2530,6 +2644,8 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 			}
 			else if (i->second.Cmd == 0xFF)
 			{
+				trackRuns[currentRun].endedAtFin = true;
+
 				if (!advanceToNextTrack())
 				{
 					break;
@@ -2757,6 +2873,17 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	// A track that runs off the end of the bank without a Fin exits the walk
 	// here; every other exit closes the tie segment inside advanceToNextTrack.
 	finalizeTie(absTime);
+
+	// The opens that found no track, said now that none of those decisions can
+	// change any more.
+	for (const TrackRun& run : trackRuns)
+	{
+		if (run.gone)
+		{
+			Ctx.Warning(run.openPos, "OpenTrack to a track that has already ended; not converted (the console cannot open a finished track again)",
+				"OpenTrack to tracks that had already ended (not converted; the console does not play them)");
+		}
+	}
 
 	if (smf->timebase == 0)
 	{
