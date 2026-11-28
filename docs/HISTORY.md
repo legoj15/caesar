@@ -7539,6 +7539,46 @@ with 29 hand-built sequences, and its points (the assert, already fixed; a stop
 report without a position, added in this step; two comments that still said
 the engine lives outside the core library) are closed here.
 
+### #51, stage 1b, step 2: the converter's emission becomes an object of its own (2026-11-28)
+
+The last step before the driver is swapped, and again one that must change
+nothing. What turns a command into MIDI events sat inline in `Cseq::Export`'s
+walk loop and used locals whose lifetime was "the run being walked", saved to
+and restored from `TrackKept` at run boundaries. A tick-by-tick driver has no
+current run, so the emission had to stop depending on one.
+
+It is now `CseqMidiSink` (same file, anonymous namespace): the SMF, the channel
+map, the end ticks, and per track index, for the whole sequence, the pan terms,
+the modulation target and its shadows, tie mode and the open tie segment, with
+a handful of per-run fields (the unwaited notes, the loop-marker ticks, the
+cut-off, the run's latest note end) reset where the walk used to clear them.
+The emission arms moved with their comments, their text unchanged apart from
+names bound to the per-index fields. The walk keeps the program counter, the
+run list and cut-offs, the convert-time variables, the gate, argument
+resolution and every control-flow decision, and calls the sink; arms that both
+decide and emit were split (the `0x88` notices, the whole-song loop's markers,
+Fin's note release, the label event, the note's time advance). `TrackKept`
+shrank to note-wait, the track variables and the compare state.
+`Cseq::Export` went from 2,121 lines to 1,174.
+
+**Why per-index state equals the old save and restore.** A walked run of index
+k used to start from what the last walked run of k had saved, or from defaults.
+Now it starts from what the last walked run of k left in `emit[k]`, which only
+sink calls made with that track index ever write, and runs are walked one at a
+time. Nothing changed a saved field between the save and the end of a run, and
+nothing emitted between two runs read track state. A skipped run (a target that
+is no command, a track already ended, a spent budget, a cut at its own start)
+never becomes the current run in either version.
+
+**Checks.** The corpus A/B against the committed tree is byte-identical in all
+274,598 files with identical console streams, with and without `-w`, run by the
+implementer and again by the orchestrator on the final source; the gate's four
+nets pass; the smoke check is 32 of 32; the Fin-release acceptance script is at
+four passes; the player's trace net is unaffected.
+
+**Review.** The outside gate was still reading this step at the commit; what
+it finds follows as its own commit.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7720,3 +7760,5 @@ the engine lives outside the core library) are closed here.
 - `review_single` (dgx) on stage 1a, in after its commit: request changes, on four points. The move itself it confirmed with 29 hand-built sequences through old and new. One point was already fixed (the assert), one was added by the next step (a position on the stop report), two were stale comments, corrected by the orchestrator.
 - `impl-opus` on stage 1b step 1 (the VM's converter side), the same agent continued: complete in one pass, with a scratch harness for the exporter policy and its seven checks run.
 - `review_fast` on step 1: degraded. glm-flash approve, four lows, all taken by the orchestrator (the escape flag, 6 lines; three comments). shop26 timed out with nothing filed.
+- `impl-opus` on stage 1b step 2 (the emission hoisted into `CseqMidiSink`), the same agent continued: complete in one pass, the corpus A/B run by the agent itself as the brief allowed (zero difference, both modes), with the equivalence argument for the state hand-off written out case by case.
+- `review_fast` on step 2: still running at the commit.
