@@ -1062,10 +1062,13 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		bool endedAtFin = false;
 		// The open behind this run found no track (its index had reached Fin).
 		// The run is not converted and, unlike every other recorded open, it
-		// closed nothing on the console, so it is no cut-off for another run.
-		// Decided when the run comes up, and undone if the walk later meets an
-		// earlier open of the index, which may be what kept the track alive
-		// (see the 0x88 arm); the notice is therefore raised after the walk.
+		// closed nothing on the console, so it is no cut-off for a run that
+		// starts walking after it was refused. (A run still pending counts as a
+		// cut-off: it is refused only if the run before it reached its Fin
+		// first, and then that run was not cut by it anyway.) Decided when the
+		// run comes up, and undone if the walk later meets an earlier open of
+		// the index, which may be what kept the track alive (see the 0x88 arm);
+		// the notice is therefore raised after the walk.
 		bool gone = false;
 	};
 
@@ -1080,7 +1083,10 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 	// v5, 2026-11-27): a track set to volume 40 and pan 0 kept both. So the
 	// track-scoped state of the walk is saved per index when one of its runs
 	// ends and picked up by its next run; in the .mid the runs of an index
-	// share a channel, whose state carries over the same way.
+	// share a channel, whose state carries over the same way. The hand-off
+	// follows the walk's order, which is time order except for a re-open the
+	// walk discovers late (the case the overlap notice reports): such a run
+	// starts from what a later one left.
 	struct TrackKept
 	{
 		bool valid = false;
@@ -2896,14 +2902,29 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		{
 			++i;
 		}
+
+		// A track that runs off the end of the sequence data without a Fin ends
+		// there, as the player's does. The walk goes on with the next pending
+		// run: stopping here dropped every track not yet converted, without a
+		// word.
+		if (i == commands.end())
+		{
+			if (!advanceToNextTrack())
+			{
+				break;
+			}
+
+			redirected = false;
+		}
 	}
 
-	// A track that runs off the end of the bank without a Fin exits the walk
-	// here; every other exit closes the tie segment inside advanceToNextTrack.
+	// Every exit above closes a held tie inside advanceToNextTrack; this covers
+	// a sequence with no command at all.
 	finalizeTie(absTime);
 
 	// The opens that found no track, said now that none of those decisions can
-	// change any more.
+	// change any more. (So under -w these lines come after the sequence's other
+	// warnings, in the order the opens were recorded, not at their positions.)
 	for (const TrackRun& run : trackRuns)
 	{
 		if (run.gone)

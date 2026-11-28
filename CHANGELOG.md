@@ -579,6 +579,15 @@ House rules:
 
 ### Fixed
 
+- **A track that runs off the end of its data no longer ends the
+  conversion.** The converter stopped at the first track that ran past the end
+  of the sequence data without a Fin, and every track it had not reached yet
+  was left out of the `.mid` without a notice. It now ends that one track
+  there, as `caesar-play` does, and carries on with the rest. No sequence in
+  the 93-archive corpus does this, so it is output-identical there (all output
+  files and both console streams, with and without `-w`); for a sequence that
+  does, the `.mid` gains the tracks that were dropped.
+
 - **A sequence whose label section lies about its size is rejected.** Two
   holes, both in what `caesar-roundtrip` writes back. A sequence's DATA and
   LABL sections each declare a length that was never compared with the file,

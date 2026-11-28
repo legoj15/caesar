@@ -972,7 +972,6 @@ namespace play
 			t.waitTicks = 0;
 			t.finishWait = false;
 			t.callStack.clear();
-			t.tieRegion = -1;          // the tied voice went with the channels released above
 			t.offsetVersion.clear();   // a new routine: nothing of it has been reached yet
 			t.condRetakes.clear();
 		}

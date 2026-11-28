@@ -7266,6 +7266,53 @@ data. Gate: the four nets pass, 33,790 parts round-trip byte-identically.
 
 **Review.** The outside review (the fast lab reviewer; the hosted lanes had no quota left when it was launched, and the slow lab lane was full) was still running at the commit. Its findings, if any, follow as their own commit.
 
+### After #58's second review round: a track that runs off the end, and the rest of that review (2026-11-27)
+
+The slow lab reviewer's second round on #58 came in after the commit. It asked
+for changes again, this time from reading alone (it built nothing), so each
+point was checked here before it was allowed to drive anything.
+
+**A track that runs off the end of the sequence data** (both round-two
+reviewers met it; older than #58). The walk loop ended when the track it was
+on ran past the last command without a Fin, and any run still pending was
+never converted and never mentioned. A synthetic archive shows it: track 0
+opens tracks 1 and 2, track 1's routine has no Fin and is the last thing in the
+data. The old build wrote track 1's note only, exit 0, nothing on stderr; the
+new one writes both. The walk now ends that run where it stands and goes on to
+the next pending one, which is what the player does with such a track. Corpus
+A/B: byte-identical, with and without `-w`; no real sequence runs off the end
+with a track still to convert. No fixture was added: the smoke check judges exit
+codes and messages, and this defect had neither.
+
+**"A run's notes are never released at its own Fin"** (medium, read only).
+Checked and true, and older than #58 too: a 96-tick note written with note-wait
+off, a 10-tick rest and a Fin leaves the note sounding to tick 96 in the `.mid`,
+where the console releases it at tick 10 (battery v5, probe A3, measured that
+release). #58 makes it more visible, because an open that used to be converted
+by mistake also used to cut such a note. It needs the note's end moved after
+the fact, which libsmfc has no call for, so it is its own change, not a
+follow-up here.
+
+**"The cut-off skip cannot fire for a run that was still pending"** (medium,
+read only). Not a defect. A pending run is refused only when the run before it
+reached its Fin first, and a run that reached its Fin was not cut by anything.
+The one case where the two disagree is the late-discovered re-open, and there
+the earlier run has too much in the `.mid`, not too little, which is what the
+overlap notice already says. The comment on the `gone` flag now states the
+ordering exactly.
+
+**The rest.** The kept track state is handed from one part of a track to the
+next in the walk's order, which differs from time order only in that same
+late-discovery case; the comment says so now. The deferred "already ended"
+notice prints after a sequence's other `-w` warnings; said in its comment.
+`openTrack` set `tieRegion` to −1 after `releaseChannels` had already done it
+through `closeTie`; the redundant line is gone. The overlap test's blind spot
+(a third part of the track in between) was documented after round one.
+
+**Checks.** Gate: the four nets pass, render goldens unchanged. The player
+still pairs every predicted note with the three battery captures. Smoke check
+32 of 32.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7429,3 +7476,6 @@ data. Gate: the four nets pass, 33,790 parts round-trip byte-identically.
 - `impl` (Sonnet) on #57, #52 and #54: complete in one pass. Not started at `implement_single`: the Z.ai quota gate was refusing every GLM launch at the time (5-hour window empty). It ran the census first, wrote the fixtures before the fixes and showed each failing, dropped a DATA-length fixture that could not fail first and said so, ran three mutants, and found a fourth defect of the same family (label entries that share a record). Its worktree had been cut from the pushed commit rather than local HEAD, so it lacked the #56 commit and its smoke-check edits needed a three-way merge (three union conflicts, resolved by the orchestrator).
 - orchestrator: the label-total check in `Cseq::Parse` (15 lines), a builder parameter and one fixture, shown failing first (a 160-byte sequence round-tripped to 192 bytes).
 - `review_single` (shop26) on these fixes: still running at the commit.
+- `review_single` (dgx) on #58, round two: request changes, from reading alone (it ran nothing). Two mediums: one true and older than the change (notes not released at a track's own Fin; confirmed here by a run, taken as its own piece of work), one not a defect (argued in the section above). Three lows and two notes: one already fixed (the run-off exit), the others answered in comments, one redundant line removed.
+- orchestrator: the run-off fix (12 lines) and the comment edits from both round-two reviews.
+- `implement_single` (glm-5.3) on the Fin-release change: the container killed the run after five minutes (exit 137) while it was still building the unfixed programs; empty patch. Not a failed attempt by the model. Went to `impl`.
