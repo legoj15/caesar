@@ -38,7 +38,11 @@ bool smfWriteFile(Smf* seq, const char* filename)
       result = (bool) fwrite(buffer, seqSize, 1, fileWriter);
       free(buffer);
     }
-    fclose(fileWriter);
+    /* a buffered write can fail only at the flush inside fclose */
+    if(fclose(fileWriter) != 0)
+    {
+      result = false;
+    }
   }
   return result;
 }

@@ -113,8 +113,9 @@ ChildKind SniffChild(const std::string& fileName);
 //         sequence bank: one <dir>/<name>/<label>.mid per distinct label
 //         target, each converted from that offset, the label made safe as an
 //         archive names a sequence (TypedName "SEQ"; the first label in file
-//         order names a shared target, and labels mapping to one safe name are
-//         suffixed _2, _3, ...).
+//         order names a shared target, and labels mapping to one safe name,
+//         compared case-folded as a wave sound's names are, are suffixed _2,
+//         _3, ...).
 //   CBNK  <dir>/<name>.sf2, but only for a bank that names no sample; a bank
 //         with samples is refused (see below).
 //   CWAR  <dir>/<name>/<n>.bcwav and <n>.wav, one pair per wave.

@@ -1666,6 +1666,12 @@ def build_standalone_cseq_case_collision():
     return build_cseq(CSEQ_TWO_ENTRIES, labels=[("Main", 0), ("main", 4)])
 
 
+def build_standalone_cseq_label_refused():
+    # A label longer than any file system allows in one name: the .mid cannot be
+    # created, and that must be the input's error, not a silent success.
+    return build_cseq(labels=[("A" * 300, 0)])
+
+
 def build_standalone_cbnk_empty():
     # A bank that names no sample needs no wave archive, so ExtractChild converts it.
     return build_cbnk_empty()
@@ -2101,6 +2107,9 @@ CASES = [
     Case("standalone-cseq-case-collision", "a loose .bcseq whose two labels differ only in case writes both entries, the later one suffixed",
          build_standalone_cseq_case_collision, 0, r"\S", r"ERROR IN",
          ext=".bcseq", check=check_standalone_cseq_entries("Main", "main_2")),
+    Case("standalone-cseq-label-refused", "a loose .bcseq whose label the file system refuses as a name fails that input instead of reporting success",
+         build_standalone_cseq_label_refused, 1, r"ERROR IN", None,
+         ext=".bcseq", check=check_not_written("{stem}/" + "A" * 300 + ".mid")),
     Case("standalone-cbnk-empty", "a loose .bcbnk that names no sample converts to a .sf2",
          build_standalone_cbnk_empty, 0, r"\S", r"ERROR IN",
          ext=".bcbnk", check=check_written("{stem}.sf2")),

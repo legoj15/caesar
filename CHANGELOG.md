@@ -547,9 +547,11 @@ House rules:
   keeps the one `<stem>.mid` from the top of the data, exactly as before.
   `tools/diag-smoke` gains fixtures for both (a two-entry bank whose entries
   play different notes, a label-less file, and two labels differing only in
-  case). A `.mid` the file system refuses to create is now an error for that
-  input instead of a silent success. Output impact: only loose `.bcseq` inputs
-  change; archive output is identical.
+  case, and a label the file system refuses as a name). A `.mid` the file
+  system refuses to create or finish writing is now an error for that input
+  instead of a silent success; for an archive that stops the run at that entry,
+  as a failed `.wav` write already does. Output impact: only loose `.bcseq`
+  inputs change; every successful archive conversion is identical.
 
 - **A wave whose sample rate would wrap the WAV byte rate is refused.** The shared
   RIFF writer (`WriteWav`, used for a wave's own `.wav` and for wave sounds) now
