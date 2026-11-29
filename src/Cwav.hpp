@@ -14,6 +14,14 @@ struct DspContext
 	int16_t SampHist2;
 };
 
+// An IMA-ADPCM channel's decoder state at one point in the stream: the last
+// sample (the predictor) and the position in the 89-entry step-size table.
+struct ImaContext
+{
+	int16_t Predictor;
+	uint8_t StepIndex;
+};
+
 struct CwavChan
 {
 	// Offsets are stored relative to the .bcwav span base (Cwav::Data), not as
@@ -23,11 +31,15 @@ struct CwavChan
 	uint32_t SampOffset;   // first sample, DATA section
 
 	uint32_t AdpcmType;
-	uint32_t AdpcmOffset;  // ADPCM info block, INFO section; 0 unless DSP-ADPCM
+	uint32_t AdpcmOffset;  // ADPCM info block, INFO section; 0 unless DSP- or IMA-ADPCM
 
 	int16_t DspCoeffs[16];
 	DspContext DspCntx;
 	DspContext DspLoopCntx;
+
+	// IMA-ADPCM (codec 3) only: the starting context and the loop-point context.
+	ImaContext ImaCntx;
+	ImaContext ImaLoopCntx;
 };
 
 struct Cwav
@@ -81,7 +93,7 @@ struct Cwav
 	~Cwav();
 
 	// Parse the INFO header and decode PCM into the model. No file output; every
-	// Assert, the IMA-ADPCM notice, and the codec/channel errors fire here.
+	// Assert and the codec/channel errors fire here.
 	bool Parse();
 
 	// Write the .wav beside FileName purely from the decoded model. Throws on a

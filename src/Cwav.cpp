@@ -13,6 +13,27 @@ using namespace std;
 
 const int8_t nibbles[] = { 0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1 };
 
+// The IMA-ADPCM step sizes, indexed by a channel's running step index (0-88),
+// and the amount each 4-bit code moves that index by (the sign bit is ignored:
+// codes 8-15 move it as 0-7 do).
+const int16_t imaStepSizes[89] =
+{
+	7, 8, 9, 10, 11, 12, 13, 14,
+	16, 17, 19, 21, 23, 25, 28, 31,
+	34, 37, 41, 45, 50, 55, 60, 66,
+	73, 80, 88, 97, 107, 118, 130, 143,
+	157, 173, 190, 209, 230, 253, 279, 307,
+	337, 371, 408, 449, 494, 544, 598, 658,
+	724, 796, 876, 963, 1060, 1166, 1282, 1411,
+	1552, 1707, 1878, 2066, 2272, 2499, 2749, 3024,
+	3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484,
+	7132, 7845, 8630, 9493, 10442, 11487, 12635, 13899,
+	15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794,
+	32767
+};
+
+const int8_t imaIndexAdjust[16] = { -1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8 };
+
 Cwav::Cwav(const string& fileName, uint8_t* data, streamoff length, ParseContext& ctx) : Ctx(ctx), FileName(fileName)
 {
 	Length = length;
@@ -246,7 +267,70 @@ bool Cwav::Parse()
 
 			case 3:
 			{
-				Ctx.Warning(Data + infoOffset + 8, "IMA ADPCM decoding not implemented", "waves left silent (IMA-ADPCM codec not implemented)");
+				ChannelInfo[i].AdpcmOffset = ChannelInfo[i].InfoOffset + adpcmOffset;
+
+				pos = Data + ChannelInfo[i].AdpcmOffset;
+
+				// The channel's starting context, then the one at the loop point:
+				// a predictor, a step index and a padding byte each. The padding is
+				// read past but not asserted: a wave whose pad byte is not zero
+				// still decodes, where an Assert here would end the whole wave
+				// archive's conversion.
+				ImaContext imaCntx{};
+				imaCntx.Predictor = Ctx.ReadFixLen(pos, 2, true, true);
+				imaCntx.StepIndex = Ctx.ReadFixLen(pos, 1);
+				Ctx.ReadFixLen(pos, 1);
+
+				ImaContext imaLoopCntx{};
+				imaLoopCntx.Predictor = Ctx.ReadFixLen(pos, 2, true, true);
+				imaLoopCntx.StepIndex = Ctx.ReadFixLen(pos, 1);
+				Ctx.ReadFixLen(pos, 1);
+
+				ChannelInfo[i].ImaCntx = imaCntx;
+				ChannelInfo[i].ImaLoopCntx = imaLoopCntx;
+
+				pos = Data + ChannelInfo[i].SampOffset;
+
+				// Like the DSP path, the loop context is carried but not used: the
+				// decode runs straight through from the starting context to loopEnd.
+				int32_t hist = ChannelInfo[i].ImaCntx.Predictor;
+
+				// The step table has 89 entries, so a step index past 88 (only a
+				// corrupt wave has one) is held to the last.
+				int32_t stepIndex = min<int32_t>(ChannelInfo[i].ImaCntx.StepIndex, 88);
+
+				uint8_t pair = 0;
+
+				for (uint32_t j = 0; j < loopEnd; ++j)
+				{
+					int32_t code;
+
+					if (j % 2 == 0)
+					{
+						// Each byte holds two samples, the low nibble first; this read
+						// is the bounds check for both.
+						pair = Ctx.ReadFixLen(pos, 1);
+
+						code = pair & 0xF;
+					}
+					else
+					{
+						code = pair >> 4;
+					}
+
+					int32_t step = imaStepSizes[stepIndex];
+					int32_t delta = step >> 3;
+
+					if (code & 1) { delta += step >> 2; }
+					if (code & 2) { delta += step >> 1; }
+					if (code & 4) { delta += step; }
+					if (code & 8) { delta = -delta; }
+
+					hist = clamp(hist + delta, -32768, 32767);
+					stepIndex = clamp(stepIndex + imaIndexAdjust[code], 0, 88);
+
+					pcm.push_back(static_cast<int16_t>(hist));
+				}
 
 				break;
 			}

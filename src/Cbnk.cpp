@@ -699,7 +699,7 @@ bool Cbnk::Export()
 
 		// A smpl chunk is written only when SampleMode is odd; it carried the raw
 		// loop points, which the old code recovered even when the decoded PCM was
-		// empty (the IMA-ADPCM case: a smpl chunk but zero samples).
+		// empty (a wave that declares no samples: a smpl chunk but zero samples).
 		uint32_t loopStart;
 		uint32_t loopEnd;
 

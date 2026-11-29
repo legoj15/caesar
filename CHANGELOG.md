@@ -608,6 +608,21 @@ House rules:
 
 ### Fixed
 
+- **IMA-ADPCM waves (codec 3) are decoded.** They were not: a wave of that
+  codec came out as a `.wav` with a header and no samples (and an empty SF2
+  sample), with a notice that said it had been left silent. The decoder is the
+  standard IMA step table, low nibble first, started from the predictor and
+  step index the wave's channel record carries; all 33 standalone IMA waves in
+  the corpus decode sample for sample the same as vgmstream's. The notice is
+  gone. No IMA wave in the corpus sits inside a `.bcsar` (the 53 there are
+  standalone `.bcwav` files; LZ-compressed containers were not scanned), so
+  converting the 93-archive corpus is output-identical (274,598 files, none
+  changed); every fixture is mono, so the stereo layout (each channel its own
+  run, as in DSP-ADPCM) is unverified; for an archive
+  that holds one, the `.wav` and the SF2
+  sample data change from empty to the audio, `caesar-play` renders it
+  instead of dropping the voice, and the notice line disappears.
+
 - **A note still sounding when its track ends is cut there.** When a track
   reaches its end the console releases whatever that track is still sounding.
   The converter gave a note written without note-wait its full written length

@@ -203,7 +203,7 @@ shared `Common`/`ParseContext` and the header-only `Options` (PUBLIC-linking the
 suite's player/tracker/editor will link the same library directly. Build-only, output-identical
 (compile flags verified identical per translation unit). Record offsets/lengths
 are stored; the discarded header words are retained as typed fields; and the regions never parsed
-today are held as opaque spans — CWAV IMA-ADPCM/raw DATA, CBNK `0x6001`/`DataRef` words, CGRP
+today are held as opaque spans — CWAV raw DATA (IMA-ADPCM decoded since #5), CBNK `0x6001`/`DataRef` words, CGRP
 **INFX** (a clean offset+length span from the chunk table), and CSAR's **player (`0x2102`)** and
 **set (`0x2104`)** tables (section start + the entry-offset arrays; the per-entry record payload
 and the section byte-length are the remaining stage-1 gap — the header gives no direct length, so

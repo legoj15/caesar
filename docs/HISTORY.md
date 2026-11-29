@@ -7760,6 +7760,82 @@ the gate.
 
 **Why nothing is extracted.** It holds no audio, no names, no timing and no lengths; it is the authoring recipe of the group. Everything the converter writes from a group comes from INFO's file table and the files themselves, and the names come from the archive's string table. The one thing it could add, "which sounds this group was built for", is reachable from the archive's own sound records. The "47 INFX chunks" figure in the migrated roadmap text was the notice count of one run, not a corpus total.
 
+### #5: IMA-ADPCM waves are decoded (2026-11-28)
+
+`Cwav::Parse` knew codec 3 only as a notice. A wave of that codec came out of
+the converter as a `.wav` with a header and no samples (44 bytes, or 112 with
+the loop chunk), and as an empty SF2 sample; `caesar-play` found no samples
+and dropped the voice (`EmptyChannel`). The player has no codec switch of its
+own: it reads the decoded `Cwav::Channels`, so the one decoder serves the
+converter, the SF2 path and the player.
+
+**The format**, read off the fixtures and checked against vgmstream's
+`bfwav.c` and `ima_decoder.c`. A channel record's ADPCM reference has type
+`0x0301` and points at 8 bytes: a signed 16-bit predictor, a step index byte
+and a padding byte, twice (the starting context, then the loop-point context).
+Each channel's samples are its own run of bytes at its own sample offset, two
+samples to a byte, the low nibble first. The arithmetic is the standard
+shift-and-add IMA step: `delta = step/8`, plus `step/4`, `step/2` and `step`
+for the three low code bits, negated by the fourth; predictor clamped to
+16 bits, step index moved by `-1,-1,-1,-1,2,4,6,8` and held to 0..88.
+
+**What the 33 fixtures pin.** The 33 standalone IMA waves in the corpus's
+`3DSNand/sound` (all mono, 16 to 48 kHz, 86 to 67,367 samples, seven of them
+looped) decode sample for sample equal to `vgmstream-cli -i` (r2023): no
+sample differs in any of them, nor in length or format. The starting step
+index is nonzero in 28 of the 33, and the starting predictor is zero in all 33.
+In six of the seven looped waves the loop context's predictor equals the
+decoded sample just before the loop start (`2091`, `1171`, `-585`, `-1029`,
+`2133` and `-4075` against `pcm[loopStart - 1]`), which fixes the layout of
+the context. The seventh carries a zeroed loop context (an encoder that was
+given none). Three
+decoder mutants the comparison catches: high nibble first (33 of 33 waves
+differ, from sample 0), the multiply form of the step (33 of 33; it differs by
+up to 11 LSB, so the shift-and-add form is the one), and the starting step
+index ignored (28 of 33; the five waves that start at index 0 are
+indistinguishable). The starting predictor's position in the record is not
+pinned by an output, only by symmetry with the loop context and by vgmstream.
+
+**What the decoder does not use.** The loop context, as the DSP-ADPCM path does
+not: the decode runs straight from the starting context to `loopEnd`, which is
+what the loop points index. The padding byte is read past, not asserted:
+`Cwar::Export` ends the whole archive on a failed `Cwav::Parse`, and the codec
+used to cost nothing. A step index past 88 is held to 88.
+
+**Where IMA waves are.** A byte scan of every `.bcsar`, `.bcwar`, `.bcgrp`,
+`.bcwav`, `.csar` and `.snd` in the corpus finds 53 CWAV headers of codec 3 and
+none in any archive: 33 in `3DSNand/sound`, 10 in `3DSPhotos/sound` and 10 in
+`Nintnedo/sound`, all standalone `.imaadpcm.bcwav` files (the 53 IMA-ADPCM waves of
+`SUITE-DESIGN.md`'s codec survey). The other 102,515 headers are codec 2 (DSP-ADPCM),
+332 codec 1 and 18 codec 0. LZ-compressed containers (`mint.bcwav.arc.lz`,
+`csnd.LZ`) are not scanned. So the corpus A/B cannot move, and the real
+end-to-end check is a synthetic archive: `diag-smoke`'s builder wraps three of
+the fixtures (the two looped ones and one short one) as the one wave of a
+direct wave archive. Old build against new, file by file: the three `.wav`s
+change (from 44 or 112 bytes to 338, 10,532 and 52,752), every other file in
+each output is byte-identical (`.log`, `.bcwar`, `.bcwav`), the PCM8 control
+archive is byte-identical, and the notice line is gone. The new `.wav`s' data
+chunks equal vgmstream's.
+
+**Gate.** Full pass (exit 0) on the working tree against baseline 10b88e4:
+diag-goldens, play-goldens, console-tolerance, roundtrip-verify and ab-verify
+all pass, and the corpus A/B reads 93 archives, 274,598 files a side, none
+changed, added or removed, no console difference. As the scan says it must:
+no archive carries an IMA wave, so the A/B shows only that the change moves
+nothing else.
+
+**Bad input.** Through the same synthetic archive: a loop end of 1 Mi and of
+4 Gi samples, an ADPCM-block offset outside the file and a sample offset
+outside the file each stop with the `archive damaged` error and exit 1 (the
+read is held to the wave's own buffer); a step index of 255 and a nonzero
+padding byte both decode and exit 0.
+
+**Not covered by any net.** The gate cannot see a change to the IMA decoder:
+no archive carries one. The comparison above ran from a scratch harness that
+links `Cwav.cpp` and `Common.cpp`; it is not committed. The decoder is not
+checked against the console: vgmstream's formula is the standard one, and the
+DSP firmware's own IMA could in principle differ in rounding.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7948,3 +8024,5 @@ the gate.
 - `review_fast` on step 3: degraded. glm-flash approve after about 95 synthetic sequences through old and new, three lows; one taken by the orchestrator (6 lines), one checked by a run and left, one already guarded. shop26 was killed by its container (exit 137) while building.
 - `review_single` (dgx) on step 3: request changes, all of it documentation or comment. No behavioural finding after about 640 synthetic archives through old and new. One medium (a stale changelog sentence) and two smaller points, all taken by the orchestrator (about 15 lines); its note on the doubled VM cost is the follow-up already recorded.
 - orchestrator: #9 (INFX), a docs-only decision from the scout's corpus scan, re-run before writing.
+- `impl` (Sonnet) on #5 (IMA-ADPCM): complete in one pass, 33 fixtures sample-exact against vgmstream, three decoder mutants caught. Not started at `implement_single`: the layout had to be pinned against local fixtures and vgmstream, not in the repository.
+- `review_fast` on #5: shop26 approve (independent IMA reference on 200 random streams), glm-flash approve; one low each (offset-sum wrap, pre-existing; no committed IMA fixture, moved to #59's acceptance). Haiku `reviewer`: pass with nits; the changelog's corpus claim, the mono-only evidence and a stale design-doc line fixed by the orchestrator.
