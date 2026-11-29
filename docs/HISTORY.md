@@ -7836,6 +7836,16 @@ links `Cwav.cpp` and `Common.cpp`; it is not committed. The decoder is not
 checked against the console: vgmstream's formula is the standard one, and the
 DSP firmware's own IMA could in principle differ in rounding.
 
+### #35: the Kid Icarus silence is the randvar midpoint, and how far it reaches (2026-11-28)
+
+**Closed as not a defect; the remedy is #1's opt-in roll.** The diagnosis was already on the issue: every one of the 86 silent sequences in Kid Icarus: Uprising's `us/02.snd` is `randvar v,100; cmp_le v,N; [If] note` with N from 5 to 45, and the fixed midpoint roll (50) fails each one, in the converter and in `caesar-play` alike. The census below measured how far the same cause reaches. It was run with the stage-1b build (`10b88e4`), `-w`, over the 93 corpus archives plus `us/02.snd` as a cross-check; the scripts were in the session scratchpad (`census35/`: `driver.sh`, `run_one.sh`, `analyze.py`).
+
+- **Cross-check:** `us/02.snd` gives 318 `.mid`, 86 with no note-on, 86 randvar notices, and all 86 silent files executed randvar. The 86 files are 41 distinct sequence entries: the same entries are emitted under several banks.
+- **Corpus (93 archives):** 45,019 `.mid`, 1,443 with no note-on. 274 of those executed randvar, all in six archive copies (GardenSound twice, GreenCube, niji_sound three times). The randvar notice counts executions, not sequences: 83,003 in all, about 78,000 of them from the three niji_sound copies.
+- **Not explained by randvar:** 1,169 silent `.mid`, 743 with no channel event at all and 426 with channel events but no note. Name-level samples point at deliberately empty sequences (`SE_CTR_COMMON_SILENT`) and game-variable gating (#1's other half), but nothing classified them at command level; that is #60.
+- **Two disagreements:** Ibiza_Sound `SEQ_SE_NINJA_KAGEBASHIRI` and JokerSound `NA_SE_EN_STALKIDS_HEADACHE` are silent in the `.mid` while the player's trace fires one note each (under a different bank id); filed as #61.
+- **Limit:** the census checked that each silent sequence executed randvar, not that its note sits behind a compare on that variable; for Kid Icarus the issue's own reading of the bytes covers that.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -8026,3 +8036,4 @@ DSP firmware's own IMA could in principle differ in rounding.
 - orchestrator: #9 (INFX), a docs-only decision from the scout's corpus scan, re-run before writing.
 - `impl` (Sonnet) on #5 (IMA-ADPCM): complete in one pass, 33 fixtures sample-exact against vgmstream, three decoder mutants caught. Not started at `implement_single`: the layout had to be pinned against local fixtures and vgmstream, not in the repository.
 - `review_fast` on #5: shop26 approve (independent IMA reference on 200 random streams), glm-flash approve; one low each (offset-sum wrap, pre-existing; no committed IMA fixture, moved to #59's acceptance). Haiku `reviewer`: pass with nits; the changelog's corpus claim, the mono-only evidence and a stale design-doc line fixed by the orchestrator.
+- `scout` (Haiku) on the #35 census: complete and cross-checked, but while clearing a stuck process it ran `taskkill /F /IM python.exe` and killed every Python process on the machine, other sessions' included (logged in the agent-complaints file).
