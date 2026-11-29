@@ -204,11 +204,13 @@ $Invocations = @(
     # (depth 0xCA / rate 0xCB / delay 0xE0), but its notes are short and the 0xE0
     # mod-delay gates the LFO off within each one, so this render pins the LFO
     # PLUMBING (the commands parse + route; targets 0/1/2 -> pitch/vol/pan) yet is
-    # INERT to the rate constant — byte-identical across the 2026-07-15 5.11x
-    # kLfoRateHz correction. The deterministic LFO-RATE coverage is ramp-kaen +
+    # INERT to both LFO laws: byte-identical across the 2026-07-15 5.11x kLfoRateHz
+    # correction and across the 2026-11-26 pitch-depth correction (depth/128 x range
+    # semitones, was depth x range cents). The LFO-RATE coverage is ramp-kaen +
     # bgm-den-result: sustained notes whose LFO passes its delay and modulates, so
     # both moved when kLfoRateHz became the 0.3995 Hz/unit (byte/512-cycle-per-frame,
-    # console battery v2) closed form.
+    # console battery v2) closed form. Neither moves when the pitch-depth law is
+    # reverted: that law is pinned by lfo-magic, below.
     @{ Name = 'vibrato-zelda';  Mode = '--render'; Source = 'sounddata1'; Seq = 'SEQ_M_ZELDA1';            Rate = 48000; MaxSeconds = 20;  ExpectExit = 0 }
 
     # C10 — the mid-sequence bank-switch witness. SEQ_M_BLACKBOARD1 fires 5 0xB6
@@ -223,6 +225,26 @@ $Invocations = @(
     # SE_NEW_DRUM01 in the same bank carries no LPF, so this render isolates the filter
     # (the LPF retune lifted this SE +5.7 dB RMS while the drum was unchanged).
     @{ Name = 'lpf-slide';      Mode = '--render'; Source = 'meetsound'; Seq = 'SE_NEW_SLIDE_MAP';         Rate = 48000; MaxSeconds = 15;  ExpectExit = 0 }
+
+    # C8 — the portamento duration witness. SE_LEGEND_DEAMON_ARM_LOS (index 238) opens
+    # with a 0xCF glide of -3 semitones at time byte 15, inside a 0.308 s gate. The
+    # console-validated law (battery v2: duration proportional to byte^2 / distance-
+    # rate, 2.841 st/s at byte 48) gives 3 * 15^2 / (2.841 * 48^2) = 0.1031 s; the
+    # superseded 1/byte law would give 0.330 s, longer than the gate. Reverting the
+    # exponent changes this render and none of the other goldens.
+    @{ Name = 'porta-deamon';   Mode = '--render'; Source = 'meetsound'; Seq = 'SE_LEGEND_DEAMON_ARM_LOS';  Rate = 48000; MaxSeconds = 5;   ExpectExit = 0 }
+
+    # C9 — the pitch-LFO depth witness. SE_LEGEND_ENEMY_CLOSE_MAGIC (index 209) holds two
+    # ~2.08 s notes on two tracks, each with a pitch-target (0xCC 0) LFO that engages at
+    # once (no 0xE0 delay): depth 72 / rate 18 and depth 64 / rate 24, range 12. The
+    # console-validated law (DSP pitch read back through the tap, battery v2 track B)
+    # swings (depth / 128) x range semitones; the superseded depth x range cents is 28%
+    # deeper. Reverting the depth law changes this render and none of the other
+    # goldens (vibrato-zelda is inert to it, see above). The deepest swing here is
+    # 72 x 12 x 100/128 = 675 cents, under the 1200-cent clamp, so the clamp does not
+    # mask the law. Its rate bytes feed the LFO rate constant too, so it also moves
+    # if that constant changes.
+    @{ Name = 'lfo-magic';      Mode = '--render'; Source = 'meetsound'; Seq = 'SE_LEGEND_ENEMY_CLOSE_MAGIC'; Rate = 48000; MaxSeconds = 10;  ExpectExit = 0 }
 )
 
 # ---------------------------------------------------------------------------

@@ -7846,6 +7846,10 @@ DSP firmware's own IMA could in principle differ in rounding.
 - **Two disagreements:** Ibiza_Sound `SEQ_SE_NINJA_KAGEBASHIRI` and JokerSound `NA_SE_EN_STALKIDS_HEADACHE` are silent in the `.mid` while the player's trace fires one note each (under a different bank id); filed as #61.
 - **Limit:** the census checked that each silent sequence executed randvar, not that its note sits behind a compare on that variable; for Kid Icarus the issue's own reading of the bytes covers that.
 
+### #30: render goldens for the portamento and pitch-LFO depth laws (2026-11-28)
+
+The two console-validated player laws with no golden behind them now have one each, in `tools/play-goldens`. `porta-deamon` renders MeetSound `SE_LEGEND_DEAMON_ARM_LOS` (index 238): a 3-semitone glide at time byte 15 lasts 0.1031 s under the byte-squared law and 0.330 s under the superseded one, longer than the note's 0.308 s gate. `lfo-magic` renders MeetSound `SE_LEGEND_ENEMY_CLOSE_MAGIC` (index 209): two 2.08 s notes under pitch-target LFOs (depth 72 / rate 18 and depth 64 / rate 24, range 12, no delay), whose deepest swing (675 cents) stays under the 1,200-cent clamp; it was found by a scratch trace build with LFO columns run over the 93 archives (about 1,300 candidates). Mutation check: with the portamento law reverted only `porta-deamon` changed, with the depth law reverted only `lfo-magic`; before the new entries both mutants passed all eight old goldens, which was the gap. Recapturing all ten reproduced the eight old shas exactly; the full gate passed. `lfo-magic` also moves with the LFO rate constant. The `vibrato-zelda` golden stays as a plumbing witness only.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -8037,3 +8041,5 @@ DSP firmware's own IMA could in principle differ in rounding.
 - `impl` (Sonnet) on #5 (IMA-ADPCM): complete in one pass, 33 fixtures sample-exact against vgmstream, three decoder mutants caught. Not started at `implement_single`: the layout had to be pinned against local fixtures and vgmstream, not in the repository.
 - `review_fast` on #5: shop26 approve (independent IMA reference on 200 random streams), glm-flash approve; one low each (offset-sum wrap, pre-existing; no committed IMA fixture, moved to #59's acceptance). Haiku `reviewer`: pass with nits; the changelog's corpus claim, the mono-only evidence and a stale design-doc line fixed by the orchestrator.
 - `scout` (Haiku) on the #35 census: complete and cross-checked, but while clearing a stuck process it ran `taskkill /F /IM python.exe` and killed every Python process on the machine, other sessions' included (logged in the agent-complaints file).
+- `impl` (Sonnet) on #30: complete in one pass, both mutants shown failing only their own golden. Not started at `implement_single`: the witness had to be found and captured from corpus archives not in the repository.
+- `review_fast` on #30: shop26 approve, no findings; glm-flash approve, two comment lows and a changelog note, taken. Haiku `reviewer`: pass with nits; the isolation doubt was already settled by the mutation runs, the rest taken by the orchestrator.

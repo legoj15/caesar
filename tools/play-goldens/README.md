@@ -48,11 +48,18 @@ more renders differ, `2` harness error (nothing verified — never a pass).
 The invocation list lives at the top of the script (`$Invocations`). Each entry
 renders one WAV and pins its `sha256` + the process exit code. Current set:
 
-| name             | mode            | source     | sequence                   | what it proves |
-|------------------|-----------------|------------|----------------------------|----------------|
-| `note-caravel`   | `--render-note` | caravel    | (bank of SE_CTR_COMMON_OK) | C2 single-voice DSP: one note at its root key |
-| `bgm-den-result` | `--render`      | meetsound  | BGM_DEN_RESULT             | C3 first audible sequence — 10 tracks, real 140 BPM tempo, ends naturally (loop-once), ~29 s |
-| `se-square`      | `--render`      | meetsound  | SE_SQUARE_CONGRATULATION   | C3 small SE whose duration matches its FluidSynth render in `caesar_AB_MiiPlaza` |
+| name             | mode            | source     | sequence                    | what it proves |
+|------------------|-----------------|------------|-----------------------------|----------------|
+| `note-caravel`   | `--render-note` | caravel    | (bank of SE_CTR_COMMON_OK)  | C2 single-voice DSP: one note at its root key |
+| `bgm-den-result` | `--render`      | meetsound  | BGM_DEN_RESULT              | C3 first audible sequence — 10 tracks, real 140 BPM tempo, ends naturally (loop-once), ~29 s |
+| `se-square`      | `--render`      | meetsound  | SE_SQUARE_CONGRATULATION    | C3 small SE whose duration matches its FluidSynth render in `caesar_AB_MiiPlaza` |
+| `ramp-kaen`      | `--render`      | torte      | SE_BossVo_KaenAttack        | C7 `_t` volume ramp (one ~10 s fade); sustained LFO, so it also moves with the LFO rate constant |
+| `tie-warpstar`   | `--render`      | torte      | SE_Map_WarpstarUp2          | C8 ties: ~246 tied notes collapse into 3 continuous voices, no re-attack |
+| `vibrato-zelda`  | `--render`      | sounddata1 | SEQ_M_ZELDA1                | C9 LFO plumbing only (commands parse and route); inert to the LFO rate and depth laws |
+| `bank-blackboard` | `--render`     | sounddata1 | SEQ_M_BLACKBOARD1           | C10 mid-sequence `0xB6` bank switches resolve all 122 notes |
+| `lpf-slide`      | `--render`      | meetsound  | SE_NEW_SLIDE_MAP            | C10 voice low-pass (`0xD8`): byte-to-corner mapping and the 1-pole topology |
+| `porta-deamon`   | `--render`      | meetsound  | SE_LEGEND_DEAMON_ARM_LOS    | portamento duration law (byte^2): a 3-semitone glide at time byte 15 lasts 0.1031 s; the superseded 1/byte law gives 0.330 s |
+| `lfo-magic`      | `--render`      | meetsound  | SE_LEGEND_ENEMY_CLOSE_MAGIC | pitch-LFO depth law, (depth / 128) x range semitones: two sustained notes with live pitch LFOs (depth 72 and 64, range 12); also moves with the LFO rate constant |
 
 ## What is NOT committed
 

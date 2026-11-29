@@ -227,7 +227,7 @@
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C9 LFO-plumbing witness (WarioWare SEQ_M_ZELDA1); inert to the LFO rate constant (re-point owed on roadmap). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha DCA6668EB7D9.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 02DD15047E29.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha CA93A0BE8EA2.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 2CBEA20B7237.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C9 LFO-plumbing witness (WarioWare SEQ_M_ZELDA1); inert to both the LFO rate constant and the pitch-depth law (the depth law is pinned by lfo-magic, #30). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha DCA6668EB7D9.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha 02DD15047E29.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha CA93A0BE8EA2.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 2CBEA20B7237.."
     },
     {
       "id": "play-bank-blackboard",
@@ -254,6 +254,32 @@
       "gates": false,
       "status": "local-regenerated",
       "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 LPF witness (MeetSound SE_NEW_SLIDE_MAP, 0xD8 voice low-pass); the battery-v2 5150 Hz + 1-pole re-pin. Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha F28273154DCD.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha E53BD863C10C.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha DB7BF353A620.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 17D5A940AF74.."
+    },
+    {
+      "id": "play-porta-deamon",
+      "net": "play-goldens",
+      "kind": "play-render",
+      "root": "LocalAppData",
+      "rel": "caesar-play-goldens/goldens/renders/porta-deamon/sha.txt",
+      "sha256": null,
+      "pinnedRenderSha256": "0573F7CCD9F484B69D3D888469443CB5C961AF995D92ABDF8D21106F44BECD7C",
+      "enforce": "none",
+      "gates": false,
+      "status": "local-regenerated",
+      "provenance": "caesar-play 0.5.1 (exe 82D65BD2..), pinned 2026-11-28 (#30). Portamento duration witness (MeetSound SE_LEGEND_DEAMON_ARM_LOS, index 238): a -3 semitone 0xCF glide at time byte 15 lasts 0.1031 s under the console-validated byte^2 law (battery v2), 0.330 s under the superseded 1/byte law. Reverting the exponent moves this render and none of the other nine."
+    },
+    {
+      "id": "play-lfo-magic",
+      "net": "play-goldens",
+      "kind": "play-render",
+      "root": "LocalAppData",
+      "rel": "caesar-play-goldens/goldens/renders/lfo-magic/sha.txt",
+      "sha256": null,
+      "pinnedRenderSha256": "67A6F6BF84CC742646C620D4B20A12AA7DE3D5CA7A832ADADEFD904EF458CA4B",
+      "enforce": "none",
+      "gates": false,
+      "status": "local-regenerated",
+      "provenance": "caesar-play 0.5.1 (exe 82D65BD2..), pinned 2026-11-28 (#30). Pitch-LFO depth witness (MeetSound SE_LEGEND_ENEMY_CLOSE_MAGIC, index 209): two ~2.08 s notes under live pitch-target LFOs (depth 72 / rate 18 and depth 64 / rate 24, range 12, no delay); (depth / 128) x range semitones, console-measured through the DSP tap (battery v2 track B). Reverting to depth x range cents moves this render and none of the other nine."
     },
     {
       "id": "diag-goldens-set",

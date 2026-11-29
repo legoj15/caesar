@@ -26,6 +26,10 @@ House rules:
 
 ### Added
 
+- **Render goldens pin the portamento duration and pitch-LFO depth laws.**
+  `tools/play-goldens` gains `porta-deamon` and `lfo-magic`; reverting either
+  law now fails its golden and no other. Tooling only; output-identical.
+
 - `tools/capture-cartridge/build_cartridge_v6.py`: a third OpenTrack battery,
   for what a re-opened track keeps (tie mode, note-wait, a pending sweep, a
   pending glide start key) and for pan under a sounding note, portamento time
