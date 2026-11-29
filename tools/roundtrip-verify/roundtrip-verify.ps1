@@ -464,7 +464,7 @@ switch ($verdict.Exit) {
     1 { Write-Host "   MISMATCH: $($verdict.Mismatched) child(ren) did not re-serialise identically." -ForegroundColor Red }
     2 {
         if ($verdict.PoisonShort -gt 0) {
-            Write-Host "   NOT PROVEN: $($verdict.PoisonShort) compared unit(s) were not made over a poisoned source." -ForegroundColor Yellow
+            Write-Host "   NOT PROVEN: the poisoned count is off from the compared count by $($verdict.PoisonShort) unit(s)." -ForegroundColor Yellow
             Write-Host '   Their matches say nothing about whether Serialize reads the buffer it was parsed from.' -ForegroundColor Yellow
         }
         elseif ($verdict.Matched -eq 0 -and $verdict.Mismatched -eq 0) {

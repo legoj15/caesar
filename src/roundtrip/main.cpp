@@ -150,7 +150,7 @@ namespace
 	// The waves inside one wave archive: each CWAV file its INFO table names, located
 	// as a span into the archive buffer (the wave archive's own archive offset plus
 	// the record's span-relative one) and de-duplicated by archive offset like every
-	// other child. Length is the table record's, which is exactly what Cwar::Export
+	// other child, except a sum past 32 bits, which is kept so it reports damaged. Length is the table record's, which is exactly what Cwar::Export
 	// dumps as the wave's own file. A wave whose record runs past the archive is still
 	// listed, so verifying it reports it as damaged rather than silently leaving it
 	// out. A wave archive that does not parse leaves its waves unenumerated: the
@@ -185,7 +185,7 @@ namespace
 
 				uint64_t at = min<uint64_t>(waveOffset, static_cast<uint64_t>(csar.Length));
 
-				out.push_back({ "BCWAV", "CWAR:" + to_string(archiveOffset), csar.Data + at, record.Length, static_cast<uint32_t>(waveOffset) });
+				out.push_back({ "BCWAV", "CWAR:" + to_string(archiveOffset), csar.Data + at, record.Length, static_cast<uint32_t>(at) });
 			}
 		}
 		catch (const exception&)
@@ -272,7 +272,21 @@ namespace
 					// gf.Offset is relative to the group blob; lift it to an
 					// archive offset so the dedup collapses it against the same
 					// file's top-level FILE entry.
-					uint32_t archOff = file.Offset + gf.Offset;
+					uint64_t archOff64 = static_cast<uint64_t>(file.Offset) + gf.Offset;
+					uint64_t at = min<uint64_t>(archOff64, static_cast<uint64_t>(csar.Length));
+
+					// A record whose file header is not inside the archive (a sum
+					// past 32 bits, or fewer than a header's 16 bytes left) is a
+					// damaged group: report it as a BCGRP unit that cannot be read,
+					// so it holds the exit, instead of dedup'ing a wrapped key or
+					// letting the header read throw away the group's other files.
+					if (archOff64 > UINT32_MAX || csar.Length - at < 16)
+					{
+						out.push_back({ "BCGRP", "CGRP:" + to_string(gf.Id), csar.Data + at, 16, static_cast<uint32_t>(at) });
+						continue;
+					}
+
+					uint32_t archOff = static_cast<uint32_t>(archOff64);
 					if (!seen.insert(archOff).second)
 					{
 						continue;
@@ -319,10 +333,15 @@ namespace
 	// The formats whose every present child must match for exit 0: each re-serialises
 	// from its parsed model. Only an opaque child (BCWSD) can be skipped without
 	// holding an archive short of a pass.
+	// A child whose magic is none of the known formats counts here too: no real
+	// archive holds one (the corpus has none), so it is damage, such as a FILE or
+	// group record pointing at the wrong bytes, and must hold the exit rather
+	// than read as an informational opaque skip. BCWSD is the one opaque format.
 	bool isDeepFormat(const string& format)
 	{
 		return format == "BCSEQ" || format == "BCBNK" || format == "BCSAR"
-			|| format == "BCWAR" || format == "BCWAV" || format == "BCGRP";
+			|| format == "BCWAR" || format == "BCWAV" || format == "BCGRP"
+			|| format == "unknown";
 	}
 
 	// The serializer seam. Returns the re-serialised bytes for a format that has a
@@ -331,8 +350,8 @@ namespace
 	// more branch here.
 	//
 	// Order inside every branch is the proof: parse the model, take the owned spans
-	// its Serialize reads (RetainSpans; BCSEQ and BCBNK hold none, their models are
-	// fully typed), POISON the buffer it was parsed from, and only
+	// its Serialize reads (RetainSpans; BCSEQ holds none, and BCBNK's only copies are
+	// the unread gap runs its Parse already takes), POISON the buffer it was parsed from, and only
 	// then Serialize. `data` is overwritten in place, so the caller hands a private copy
 	// for every child, and the BCSAR container -- whose buffer is the archive's own --
 	// is verified last. `poison` off is the control the self-test uses; `poisoned` says
