@@ -8068,6 +8068,32 @@ Cbnk::Parse now follows the chain and keeps every region, and the round-trip wri
 
 Still open: choosing the region by velocity, plus ignore-note-off, key group and interpolation in the SF2 and the player (all audible; #73, #74), the instrument-level 0x6002 first-key bug, and the player's zone lookup, which skips a dropped zone and can take a later overlapping one where the engine would drop the note-on (needs a non-monotonic range table; none in the corpus).
 
+### Non-ASCII paths, long output paths and unchecked output writes (#43), 2026-11-29
+
+Three separate faults, one change.
+
+**Non-ASCII names.** On Windows, argv, `ifstream`/`fopen` and `std::filesystem::path` built from a `std::string` all read the process's ANSI code page (MSVC's `path` converts through `__std_fs_code_page()`, which is `CP_ACP`). A Japanese input path therefore reached caesar as `??\???.bcsar` and could not be opened. An archive symbol in non-ASCII text became mojibake folder names: UTF-8 bytes read as Windows-1252 gave `BANK_CTR_共通`.
+
+The fix is an application manifest on `caesar`, `caesar-play` and `caesar-roundtrip` declaring `activeCodePage` UTF-8, which needs Windows 10 1903 or later. I rejected `wmain` with `u8path` everywhere: it would touch every `path(string)` and `ifstream(string)` and the vendored libsmfc `fopen`.
+
+A stored symbol is bytes. `TypedName` keeps it if it is well-formed UTF-8 (Unicode Table 3-7) and replaces each other byte with `_`, so the name is the same on every platform and a Windows build never has to refuse one. A scan of all 98,037 STRG symbol strings in the 93-archive corpus found none with a byte of 0x80 or above, so corpus output is unchanged.
+
+**Long paths.** The manifest also declares `longPathAware`. It only works where `LongPathsEnabled` is set, as it is on this machine. The old binary lost files here because it had no manifest.
+
+Measured on MiiPlaza `MeetSound.bcsar` with an archive folder of 218 characters: the pre-change exe stopped after 564 of 1,073 files (exit 1), because the `.mid` write had been checked recently and the earlier `.bcseq` dump was not. The new exe writes all 1,073. 236 of those have paths of 260 or more characters, matching the 236 missing files in the original report, and the longest is 273. Names, sha256 and sizes are identical to a shallow-root run, and console output is identical after normalising the root. With the manifest swapped back to the old one, the same run exits 1 naming the first refused `.bcseq`, so a machine without the setting gets a loud failure instead of a silent drop.
+
+**Unchecked writes.** The `.log`, every `.bcwar`, `.bcwav`, `.bcbnk`, `.bcseq` and `.bcgrp` dump (in `Csar`, `Cgrp` and `Cwar`) and the `.sf2` used raw `ofstream` calls whose state was never read. They now go through `WriteFileBytes` / `RequireWritten`, which throw a `runtime_error` naming the file, so the input fails and the exit is nonzero. The `.wav`, `.mid` and `.bcwsd` were already checked and now share the helper's message. The `.sf2` used to stop with sf2cute's bare stream error naming no file; its open is now checked before sf2cute is called.
+
+With a directory standing where a file must go, the old build exited 0 and wrote nothing for the `.log`, `.bcwar`, `.bcwav`, `.bcbnk`, `.bcseq` and group dumps. The new build exits 1 naming the file for all ten sites.
+
+**Tests.** diag-smoke gains 13 fixtures: 10 refused writes (an empty directory standing where the file must go) and 3 for non-ASCII names. The pre-change exe passes 82 of the 95; the new build passes on Windows (95/95) and Linux (95/95, also under the C locale).
+
+**Verification.** Corpus A/B against `da7b58f`: 93 archives, 313,739 files, byte-identical, stdout and stderr identical. Gate nets diag, play, console and roundtrip: PASS. Linux GCC 14 `-Werror` build clean.
+
+**Left.** A non-UTF-8 console shows non-ASCII names as mojibake (display only). `UniqueNames` and `KeyOf` fold ASCII case only, while NTFS and APFS fold Unicode case, so non-ASCII symbols differing only in case can still collide. The `.log` records the absolute input path.
+
+**Fixed at merge.** All three reviewers (Haiku, deepseek-flash, and glm-flash on the commit) caught that sf2cute's `RIFF::Write` leaves the stream's exception mask armed after a successful write, so a flush that failed in `close()` still threw a bare `ios_base::failure` naming no file. The mask is now cleared before `close()` and `RequireWritten` reads the state. The `.mid` write message now matches the helper's. Diag-smoke 98/98 and the full gate on the merged tree. Left: a non-stream exception from sf2cute (its >4 GiB `length_error`) still skips the named check.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -8290,3 +8316,4 @@ Still open: choosing the region by velocity, plus ignore-note-off, key group and
 - `implement_single` (GLM-5.3, `no_build`) on #71: patch applied clean; one compile error (leftover call) fixed by the orchestrator, no relaunch needed. Round 1: Haiku FAIL, deepseek-flash and shop26 request changes, all on the same external-wave-archive premise; fixed by the orchestrator (review fix on a change in hand). Round 2: Haiku pass with nits, glm-flash approve, shop26 comment; pre-existing findings filed as #72.
 - `impl` (Sonnet) on #17: complete (VM loop frames, `--loops`, `--no-counted-repeats`, `loop_check.py`). Not started at `implement_single`: it needed corpus trace digests and renders the container lacks. Round 1: Haiku FAIL with two reproduced rewind bugs, third-party approve; the same `impl` fixed them with a reach log. Round 2: Haiku pass with nits, glm-flash approve (lows: "runs out" wording taken, summary wording taken, reach-log memory bound accepted and documented); shop26 still running at commit.
 - `impl-opus` on #42 item A: complete (Session 9 disassembly, census, PutNoteFields, fixture fails first). Started at `impl-opus`: reverse-engineering class. Reviews: glm-flash and shop26 approve (lows: unknown table type dropped instead of failing the bank, pad position, stale comment, README; taken by the orchestrator at merge); Haiku `reviewer` on the fixes: pass with nits (taken; player zone fall-through left, recorded).
+- `impl` (Sonnet) on #43: complete (manifest, checked writes, 13 fixtures, long-path measurement, Linux build). Not started at `implement_single`: it needed live iteration on a Windows build, the manifest and file-system behaviour, and corpus runs. Reviews: Haiku FAIL and deepseek-flash request changes on the same `.sf2` close gap, glm-flash approve; fixed by the orchestrator at merge; Haiku on the fix: pass with nits (left: a non-stream sf2cute exception, a duplicated message literal).

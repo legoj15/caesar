@@ -1239,7 +1239,9 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
     table = bytearray(u32(len(symbols)))
     strings = bytearray()
     for symbol in symbols:
-        raw = symbol.encode("ascii") + b"\0"
+        # A symbol is text (written as UTF-8) or, to name bytes that are not text,
+        # the bytes themselves.
+        raw = (symbol.encode("utf-8") if isinstance(symbol, str) else bytes(symbol)) + b"\0"
         table += u32(0x1F01) + u32(4 + 12 * len(symbols) + len(strings)) + u32(len(raw))
         strings += raw
 
@@ -2078,6 +2080,13 @@ class SkipCase(Exception):
 # to caesar. A file system that cannot link skips the case.
 HardLink = collections.namedtuple("HardLink", "target")
 
+# An entry of a case's `inputs` that is a directory made where the run has to write a
+# file (the path is relative to the case directory, like any other). No file system
+# lets a file be created over a directory, on Windows and POSIX alike, so the write
+# is refused, which is how a case makes a write fail without a platform-specific
+# trick. It is created, not given to caesar.
+Obstacle = collections.namedtuple("Obstacle", "")
+
 
 def inputs_output_is_a_hard_link_of_the_input():
     # out/0.wav is a second name for the input in/0.bcwav (one file, two paths), so
@@ -2509,6 +2518,23 @@ def named_input(name, builder):
     return lambda: [(name + ".bcsar", builder())]
 
 
+def obstructed_input(name, builder, *in_the_way):
+    """The `inputs` of a one-archive case whose run must write somewhere a directory
+    already stands: the archive, named for the case, and an Obstacle at each path
+    (relative to the archive's own output folder, out/<case name>/) the run writes a
+    file to."""
+    return lambda: [(name + ".bcsar", builder())] + [
+        ("out/%s/%s" % (name, rel), Obstacle()) for rel in in_the_way]
+
+
+def refused_write(name, mechanism, builder, written):
+    """A case for one output file the run cannot create (a directory stands at its
+    path): the run exits 1 and the error names that file, where it used to exit 0
+    having written nothing (or, for the SoundFont, name nothing)."""
+    return Case(name, mechanism, None, 1, r"could not write file[^\n]*" + re.escape(os.path.basename(written)), None,
+                inputs=obstructed_input(name, builder, written))
+
+
 def check_contained(out_dir, stem):
     """A check that the archive's folder is the only thing the run wrote under -o."""
     stray = sorted(set(os.listdir(out_dir)) - {stem})
@@ -2832,6 +2858,46 @@ CASES = [
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_count(".bcbnk", 2), check_count(".sf2", 2), check_all_in_folders),
          inputs=named_input("bank-symbol-empty", build_bank_symbol_empty)),
+    # An output file the file system refuses: every dump and conversion a run writes
+    # is checked, so the run fails and names the file. One case per place that
+    # writes, because each is its own piece of code. The refusal is a directory
+    # standing at the file's path (Obstacle).
+    refused_write("refused-write-log", "the archive's .log cannot be created",
+                  build_direct_seq_control, "refused-write-log.log"),
+    refused_write("refused-write-archive-bcwar", "a wave archive of the archive's own cannot be dumped",
+                  build_direct_war_control, "WARC_0/WARC_0.bcwar"),
+    refused_write("refused-write-archive-bcwav", "a wave archive's wave cannot be dumped",
+                  build_direct_war_control, "WARC_0/0.bcwav"),
+    refused_write("refused-write-archive-bcbnk", "a bank of the archive's own cannot be dumped",
+                  lambda: build_named_archive(banks=["B"]), "B/B.bcbnk"),
+    refused_write("refused-write-soundfont", "a bank's .sf2 cannot be created",
+                  lambda: build_named_archive(banks=["B"]), "B/B.sf2"),
+    refused_write("refused-write-archive-bcseq", "a sequence of the archive's own cannot be dumped",
+                  build_direct_seq_control, "A/A.bcseq"),
+    refused_write("refused-write-archive-bcgrp", "a group cannot be dumped",
+                  build_group_seq_control, "A.bcgrp"),
+    refused_write("refused-write-group-bcwar", "a wave archive in a group cannot be dumped",
+                  build_group_seq_control, "WARC_1/WARC_1.bcwar"),
+    refused_write("refused-write-group-bcbnk", "a bank in a group cannot be dumped",
+                  lambda: build_named_archive(absent_banks=["B"]), "B/B.bcbnk"),
+    refused_write("refused-write-group-bcseq", "a sequence in a group cannot be dumped",
+                  build_group_seq_control, "SEQ_7.bcseq"),
+
+    # Names outside ASCII. A symbol is bytes in the archive; a name that is UTF-8 text
+    # becomes the folder it names, and bytes that are not text become underscores. The
+    # loose wave is found by a path outside ASCII.
+    Case("bank-symbol-non-ascii", "a bank whose symbol is Japanese text is written under that name",
+         None, 0, r"\S", r"ERROR IN",
+         files=("\u5171\u901a/\u5171\u901a.bcbnk", "\u5171\u901a/\u5171\u901a.sf2"),
+         inputs=named_input("bank-symbol-non-ascii", lambda: build_named_archive(banks=["\u5171\u901a"]))),
+    Case("bank-symbol-not-utf8", "a bank whose symbol is bytes that are not text is written under underscores",
+         None, 0, r"\S", r"ERROR IN",
+         files=("b__x/b__x.bcbnk", "b__x/b__x.sf2"),
+         inputs=named_input("bank-symbol-not-utf8", lambda: build_named_archive(banks=[b"b\xff\xfex"]))),
+    Case("input-path-non-ascii", "a loose wave whose own path is outside ASCII is read and converted",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_written("\u30c6\u30b9\u30c8.wav"),
+         inputs=lambda: [("\u97f3\u697d/\u30c6\u30b9\u30c8.bcwav", build_cwav_pcm8())]),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -2861,6 +2927,9 @@ def run_case(case, caesar, work, out_dir):
             for relative, data in case.inputs():
                 target = os.path.join(case_dir, relative)
                 os.makedirs(os.path.dirname(target), exist_ok=True)
+                if isinstance(data, Obstacle):
+                    os.makedirs(target)
+                    continue
                 if isinstance(data, HardLink):
                     try:
                         os.link(os.path.join(case_dir, data.target), target)
@@ -2884,8 +2953,11 @@ def run_case(case, caesar, work, out_dir):
         path = fixture if data is not None else None
 
     # Each run starts from an empty output folder, so a kept work directory (--keep)
-    # can never hand a file left by an earlier run to this one's checks.
-    shutil.rmtree(os.path.join(out_dir, case.name), ignore_errors=True)
+    # can never hand a file left by an earlier run to this one's checks. (A case with
+    # inputs already started from an empty directory of its own, and what it made
+    # under out/ is its own to keep: an obstacle stands there.)
+    if case.inputs is None:
+        shutil.rmtree(os.path.join(out_dir, case.name), ignore_errors=True)
 
     # cwd is the work directory so any stray relative output lands there, never
     # in the caller's checkout.

@@ -1324,7 +1324,7 @@ namespace
 		// failed flush) is an error, not a silent success, as a .wav's is (WriteWav).
 		if (!smfWriteFile(smf, path.c_str()))
 		{
-			throw runtime_error("could not write file " + path);
+			throw runtime_error("could not write file (write failed or incomplete): " + path);
 		}
 	}
 

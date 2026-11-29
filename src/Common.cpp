@@ -431,6 +431,59 @@ static bool IsReservedDeviceName(const string& name)
 		&& (static_cast<unsigned char>(stem[4]) == 0xB9 || static_cast<unsigned char>(stem[4]) == 0xB2 || static_cast<unsigned char>(stem[4]) == 0xB3);
 }
 
+// Replace, with an underscore, every byte of `text` that belongs to no well-formed
+// UTF-8 sequence (the byte ranges of the Unicode Standard's Table 3-7: no stray
+// continuation or lead byte, no overlong form, no surrogate, nothing past U+10FFFF).
+// ASCII is well-formed and is never touched.
+static void ReplaceInvalidUtf8(string& text)
+{
+	size_t i = 0;
+
+	while (i < text.size())
+	{
+		unsigned char lead = static_cast<unsigned char>(text[i]);
+
+		if (lead < 0x80)
+		{
+			++i;
+
+			continue;
+		}
+
+		// The sequence length, and the range the byte after the lead must lie in
+		// (every later byte is an ordinary 80..BF continuation).
+		size_t length = 0;
+		unsigned char low = 0x80;
+		unsigned char high = 0xBF;
+
+		if (lead >= 0xC2 && lead <= 0xDF) { length = 2; }
+		else if (lead == 0xE0)            { length = 3; low = 0xA0; }
+		else if (lead == 0xED)            { length = 3; high = 0x9F; }
+		else if (lead >= 0xE1 && lead <= 0xEF) { length = 3; }
+		else if (lead == 0xF0)            { length = 4; low = 0x90; }
+		else if (lead == 0xF4)            { length = 4; high = 0x8F; }
+		else if (lead >= 0xF1 && lead <= 0xF3) { length = 4; }
+
+		bool whole = length != 0 && i + length <= text.size();
+
+		for (size_t k = 1; whole && k < length; ++k)
+		{
+			unsigned char next = static_cast<unsigned char>(text[i + k]);
+
+			whole = next >= ((k == 1) ? low : 0x80) && next <= ((k == 1) ? high : 0xBF);
+		}
+
+		if (whole)
+		{
+			i += length;
+		}
+		else
+		{
+			text[i++] = '_';
+		}
+	}
+}
+
 // Normalize an archive-supplied output name. First replace characters that are
 // illegal in file names (the stored name is untrusted, and a path separator
 // could otherwise let extraction escape the output directory). Then, if the
@@ -446,11 +499,21 @@ static bool IsReservedDeviceName(const string& name)
 //     "__", "a." is "a_"): Windows strips them, so the name would not be the one
 //     asked for, and a name that is only dots is the folder itself or its parent;
 //   - a Windows device name (CON, NUL, COM1 ...) gets a leading underscore.
+// A stored symbol is bytes and a file name is text: on Windows the name becomes
+// UTF-16 (the build runs with a UTF-8 code page, src/caesar.manifest) and that
+// conversion refuses bytes that are not UTF-8, while on Linux any byte would be a
+// name. Every symbol in the corpus is plain ASCII, which this leaves as it was. A
+// name that is valid UTF-8 (a symbol written in Japanese) is kept, and each byte
+// that belongs to no well-formed UTF-8 sequence becomes an underscore, so one
+// archive extracts to the same names on every platform.
+//
 // Context-free (a pure name transform), so it stays a free function through the
 // fold rather than living on the context.
 string TypedName(const string& name, const string& type)
 {
 	string clean = name;
+
+	ReplaceInvalidUtf8(clean);
 
 	for (char& c : clean)
 	{
@@ -572,6 +635,23 @@ void ParseContext::Analyse(string tag, uint32_t val)
 	Log.push_back((Frames.empty() ? string() : Frames.back().Name) + "," + tag + "," + to_string(val));
 }
 
+void RequireWritten(const ostream& out, const string& path)
+{
+	if (!out)
+	{
+		throw runtime_error("could not write file (write failed or incomplete): " + path);
+	}
+}
+
+void WriteFileBytes(const string& path, const uint8_t* data, size_t length)
+{
+	ofstream ofs(path, ofstream::binary);
+	ofs.write(reinterpret_cast<const char*>(data), static_cast<streamsize>(length));
+	ofs.close();
+
+	RequireWritten(ofs, path);
+}
+
 void ParseContext::Dump(string fileName)
 {
 	ofstream ofs(fileName);
@@ -583,4 +663,6 @@ void ParseContext::Dump(string fileName)
 	}
 
 	ofs.close();
+
+	RequireWritten(ofs, fileName);
 }

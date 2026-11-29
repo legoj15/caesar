@@ -27,7 +27,10 @@ struct Frame
 // Normalize an archive-supplied output name (context-free; see the definition
 // in Common.cpp for the rationale). The result is never empty and is safe as a
 // file or folder name on every platform: it holds no path separator, is not "."
-// or "..", does not end in a dot or space, and is not a Windows device name.
+// or "..", does not end in a dot or space, is not a Windows device name, and is
+// well-formed UTF-8 (a stored symbol is bytes; the ones that are not text in any
+// encoding become underscores, so the same archive extracts to the same names on
+// every platform and a Windows build never has to refuse one).
 std::string TypedName(const std::string& name, const std::string& type);
 
 // Lower-case a name's ASCII letters: the case-insensitive comparison Windows and
@@ -35,6 +38,17 @@ std::string TypedName(const std::string& name, const std::string& type);
 // fallback check beside that pass) compares output names with, so a dump comes out
 // the same on every platform.
 std::string FoldedName(std::string name);
+
+// Every output file goes through one of these, so a write the file system refuses
+// is an error and never a silent success: it throws a runtime_error naming the
+// file, which the run reports against its input and turns into a nonzero exit.
+// RequireWritten is the check on its own, for a stream the caller wrote itself:
+// call it after close() (a flush that fails sets the stream's state then), and
+// it throws when the file never opened, a write failed or the flush did.
+// WriteFileBytes is the whole write for the common case, a byte span dumped to
+// `path` (created or replaced).
+void RequireWritten(const std::ostream& out, const std::string& path);
+void WriteFileBytes(const std::string& path, const uint8_t* data, size_t length);
 
 // Give each record of one kind (wave archives, banks or groups) a name no other
 // record of the kind shares. `records` are the kind's records in record order, each

@@ -880,6 +880,36 @@ House rules:
   output-identical over the 93-archive corpus (no archive holds either case),
   so only a crafted or future archive changes.
 
+- **File names outside ASCII work on Windows (#43).** A path with characters
+  outside the machine's legacy code page (a Japanese folder or file name on a
+  Western install) reached caesar as question marks, so the input could not be
+  opened, and an archive symbol written in such text became garbled folder
+  names. `caesar`, `caesar-play` and `caesar-roundtrip` now carry an application
+  manifest that makes the process's code page UTF-8 (Windows 10 version 1903 or
+  later; older Windows behaves as before), so the paths on the command line and
+  the names written to disk are the same text. A symbol that is UTF-8 text names
+  the folder it spells, and bytes in a symbol that are not text become
+  underscores on every platform, so an archive extracts to the same names
+  everywhere. Output impact: output-identical over the 93-archive corpus (313,739
+  files, stdout and stderr identical; all 98,037 symbol strings in its 89
+  archives with a symbol table are plain ASCII); only an input path or a symbol
+  outside ASCII changes. Evidence in `docs/HISTORY.md`.
+
+- **Output paths of 260 characters or more are written, and an output file the
+  file system refuses fails the run (#43).** A path past the limit was dropped
+  without a word and the run exited 0 (MiiPlaza's `MeetSound.bcsar` under a
+  218-character folder lost 236 files). The manifest above also declares the
+  executables long-path aware, so a deep output folder is written in full where
+  Windows allows long paths (the `LongPathsEnabled` setting; where it is off, the
+  file system still refuses a long path). And every output file is now written
+  through one checked path: the `.log`, every `.bcwar`, `.bcwav`, `.bcbnk`,
+  `.bcseq`, `.bcgrp` dump and the `.sf2` fail the input with the file's name
+  and a nonzero exit when it cannot be created or the write does not complete,
+  as the `.wav`, `.mid` and `.bcwsd` already did (the `.sf2` used to stop with a
+  bare stream error naming no file). Output impact: output-identical over the
+  93-archive corpus (313,739 files, stdout and stderr identical); a run that
+  used to succeed while dropping a file now exits 1 naming it.
+
 - **A drum kit is reachable from any channel of a converted `.mid` (#65).** A
   kit (a bank instrument of type `0x6002`) was written to SoundFont bank 128
   only, but a sequence's program change selects it like any instrument, through

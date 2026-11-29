@@ -410,9 +410,7 @@ bool Cgrp::Export()
 				Ctx.CheckBounds(pos, cwarLength);
 
 				string warcFile = (warcDir / (name + ".bcwar")).string();
-				ofstream ofs(warcFile, ofstream::binary);
-				ofs.write(reinterpret_cast<const char*>(pos), cwarLength);
-				ofs.close();
+				WriteFileBytes(warcFile, pos, cwarLength);
 
 				// The .bcwar was just written from [pos, pos + cwarLength) into
 				// this Cgrp's buffer; hand that span to the child instead of
@@ -463,9 +461,7 @@ bool Cgrp::Export()
 				Ctx.CheckBounds(pos, cbnkLength);
 
 				string bankFile = (bankDir / (name + ".bcbnk")).string();
-				ofstream ofs(bankFile, ofstream::binary);
-				ofs.write(reinterpret_cast<const char*>(pos), cbnkLength);
-				ofs.close();
+				WriteFileBytes(bankFile, pos, cbnkLength);
 
 				// The .bcbnk was just written from [pos, pos + cbnkLength) into this
 				// Cgrp's buffer; hand that span to the child instead of re-reading
@@ -495,9 +491,7 @@ bool Cgrp::Export()
 				Ctx.CheckBounds(pos, cseqLength);
 
 				string seqFile = (baseDir / (name + ".bcseq")).string();
-				ofstream ofs(seqFile, ofstream::binary);
-				ofs.write(reinterpret_cast<const char*>(pos), cseqLength);
-				ofs.close();
+				WriteFileBytes(seqFile, pos, cseqLength);
 
 				// The .bcseq was just written from [pos, pos + cseqLength) into this
 				// Cgrp's buffer; hand that span to the child instead of re-reading

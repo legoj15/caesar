@@ -887,9 +887,7 @@ bool Csar::Export(const string& archiveDir)
 			Ctx.CheckBounds(pos, cwarLength);
 
 			string warcFile = (warcDir / (cwar.FileName + ".bcwar")).string();
-			ofstream ofs(warcFile, ofstream::binary);
-			ofs.write(reinterpret_cast<const char*>(pos), cwarLength);
-			ofs.close();
+			WriteFileBytes(warcFile, pos, cwarLength);
 
 			// The .bcwar was just written from [pos, pos + cwarLength) into Csar's
 			// own buffer; hand that span to the child instead of re-reading the
@@ -945,9 +943,7 @@ bool Csar::Export(const string& archiveDir)
 			Ctx.CheckBounds(pos, cbnkLength);
 
 			string bankFile = (bankDir / (cbnk.FileName + ".bcbnk")).string();
-			ofstream ofs(bankFile, ofstream::binary);
-			ofs.write(reinterpret_cast<const char*>(pos), cbnkLength);
-			ofs.close();
+			WriteFileBytes(bankFile, pos, cbnkLength);
 
 			// The .bcbnk was just written from [pos, pos + cbnkLength) into Csar's
 			// own buffer; hand that span to the child instead of re-reading the
@@ -1099,9 +1095,7 @@ bool Csar::Export(const string& archiveDir)
 						seqMask = firstMask->second;
 					}
 
-					ofstream ofs(seqFile, ofstream::binary);
-					ofs.write(reinterpret_cast<const char*>(pos), cseqLength);
-					ofs.close();
+					WriteFileBytes(seqFile, pos, cseqLength);
 
 					// The .bcseq was just written from [pos, pos + cseqLength) into
 					// Csar's own buffer; hand that span to the child instead of
@@ -1160,9 +1154,7 @@ bool Csar::Export(const string& archiveDir)
 			Ctx.CheckBounds(pos, cgrpLength);
 
 			string grpFile = (baseDir / (cgrp.FileName + ".bcgrp")).string();
-			ofstream ofs(grpFile, ofstream::binary);
-			ofs.write(reinterpret_cast<const char*>(pos), cgrpLength);
-			ofs.close();
+			WriteFileBytes(grpFile, pos, cgrpLength);
 
 			// The .bcgrp was just written from [pos, pos + cgrpLength) into Csar's
 			// own buffer; hand that span to the child instead of re-reading the

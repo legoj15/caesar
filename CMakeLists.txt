@@ -21,9 +21,10 @@ if(NOT _is_multi_config AND NOT CMAKE_BUILD_TYPE)
 endif()
 
 # MSVC-wide settings applied to every target below (vendored libs included):
-# UTF-8 source/execution charset is the modern default and improves handling of
-# non-ASCII paths; the CRT-secure define silences MSVC's fopen/sprintf warnings
-# that the vendored C code would otherwise trip.
+# UTF-8 source/execution charset is the modern default (what makes non-ASCII
+# paths work at run time is the application manifest at the end of this file);
+# the CRT-secure define silences MSVC's fopen/sprintf warnings that the vendored
+# C code would otherwise trip.
 if(MSVC)
     add_compile_options(/utf-8)
     add_compile_definitions(_CRT_SECURE_NO_WARNINGS)
@@ -232,4 +233,17 @@ if(MSVC)
     target_compile_options(caesar-play PRIVATE /W3 /WX)
 else()
     target_compile_options(caesar-play PRIVATE -Wall -Wextra -Werror)
+endif()
+
+# ---------------------------------------------------------------------------
+# Windows application manifest, on all three executables (src/caesar.manifest
+# says what it declares and why): a UTF-8 active code page, so non-ASCII input
+# paths and archive symbol names reach the file system intact, and long-path
+# awareness, so output paths past 260 characters are written. Attached as a
+# source: CMake hands a .manifest source to the linker, which embeds it.
+# ---------------------------------------------------------------------------
+if(MSVC)
+    foreach(_target caesar caesar-roundtrip caesar-play)
+        target_sources(${_target} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/caesar.manifest")
+    endforeach()
 endif()

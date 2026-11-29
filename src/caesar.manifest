@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<!--
+  Application manifest shared by caesar, caesar-play and caesar-roundtrip
+  (Windows only; CMakeLists.txt attaches it under MSVC).
+
+  activeCodePage UTF-8 makes the process's ANSI code page UTF-8 (Windows 10
+  1903 and later): argv, getenv and every narrow file API (fopen, ifstream,
+  std::filesystem::path built from a std::string) read and write UTF-8, so a
+  file name outside the machine's legacy code page (Japanese, on a Western
+  install) reaches the file system unmangled, and an archive's symbol names
+  come out as the folders they name. Older Windows ignores the element and
+  keeps the legacy code page, as before.
+
+  longPathAware lifts the 260-character path limit for these processes. It only
+  takes effect where LongPathsEnabled is also set in the machine's registry
+  (or policy); where it is not, a path past the limit is refused by the file
+  system and caesar reports the write as an error instead of dropping it.
+-->
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <activeCodePage xmlns="http://schemas.microsoft.com/SMI/2019/WindowsSettings">UTF-8</activeCodePage>
+      <longPathAware xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">true</longPathAware>
+    </windowsSettings>
+  </application>
+</assembly>

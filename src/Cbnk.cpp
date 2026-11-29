@@ -1188,9 +1188,31 @@ bool Cbnk::Export()
 		}
 	}
 
-	ofstream ofs(FileName.substr(0, FileName.length() - 5).append("sf2"), ios::binary);
-	sf2.Write(ofs);
+	string sf2Name = FileName.substr(0, FileName.length() - 5).append("sf2");
+	ofstream ofs(sf2Name, ios::binary);
+
+	// The SoundFont is the bank's whole output, so a file the file system refused
+	// (an over-long path, a folder in the way) or a write that failed part way is an
+	// error naming the file. sf2cute raises its own bare stream error on a failed
+	// stream, which would name nothing: the open is checked before it is handed over,
+	// and a failure inside it is left to the same check once the stream is closed.
+	RequireWritten(ofs, sf2Name);
+
+	try
+	{
+		sf2.Write(ofs);
+	}
+	catch (const ios_base::failure&)
+	{
+	}
+
+	// sf2cute arms the stream's exception mask; disarm it so a flush that fails
+	// on close sets the state RequireWritten reads instead of throwing a bare
+	// stream error that names no file. Clearing the mask never throws.
+	ofs.exceptions(ios::goodbit);
 	ofs.close();
+
+	RequireWritten(ofs, sf2Name);
 
 	return true;
 }

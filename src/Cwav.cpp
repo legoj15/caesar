@@ -567,12 +567,9 @@ void WriteWav(const string& wavName, uint32_t sampleRate, const vector<vector<in
 
 	ofs.close();
 
-	// The ofstream was never checked before, so a failed or truncated write still
-	// reported success. This only fires on a real I/O error, never on healthy data.
-	if (!ofs)
-	{
-		throw runtime_error("could not write file (write failed or incomplete): " + wavName);
-	}
+	// A failed or truncated write is an error, not a silent success. This only fires
+	// on a real I/O error, never on healthy data.
+	RequireWritten(ofs, wavName);
 }
 
 void Cwav::ExportWav()

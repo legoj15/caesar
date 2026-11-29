@@ -90,16 +90,10 @@ void CwsdSet::Convert(ParseContext& ctx, int fileId, uint8_t* data, uint32_t len
 	// The raw file is kept whatever becomes of its wave sounds: its bytes are inside
 	// the archive, which is all the dump needs.
 	string wsdFile = (wsdDir / (name + ".bcwsd")).string();
-	ofstream ofs(wsdFile, ofstream::binary);
-	ofs.write(reinterpret_cast<const char*>(data), length);
-	ofs.close();
 
 	// A failed write is the one failure that ends the run: it is not about this file's
-	// bytes, and every later write would go the same way.
-	if (!ofs)
-	{
-		throw runtime_error("could not write file (write failed or incomplete): " + wsdFile);
-	}
+	// bytes, and every later write would go the same way (WriteFileBytes throws).
+	WriteFileBytes(wsdFile, data, length);
 
 	// The .bcwsd was just written from a window into the archive's own buffer; this
 	// Cwsd is converted and, unless wave sounds wait for Finish, destroyed here while

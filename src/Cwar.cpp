@@ -214,9 +214,7 @@ bool Cwar::Export()
 		Ctx.CheckBounds(cwavOffset, CwavRecords[i].Length);
 
 		string cwavFile = (dir / (to_string(i) + ".bcwav")).string();
-		ofstream ofs(cwavFile, ofstream::binary);
-		ofs.write(reinterpret_cast<const char*>(cwavOffset), CwavRecords[i].Length);
-		ofs.close();
+		WriteFileBytes(cwavFile, cwavOffset, CwavRecords[i].Length);
 
 		// The .bcwav was just written from [Offset, Offset + Length) into this
 		// wave archive's own buffer; hand that span to the child instead of

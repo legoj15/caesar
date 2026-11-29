@@ -272,6 +272,19 @@ folder. On Windows the old build stopped with a stream error on both; on a file 
 that keeps such names they pass whatever the build does, which is why they are the
 weaker pair.
 
+The `refused-write-*` fixtures (#43) are one per place that writes an output file: the
+`.log`, a direct wave archive's `.bcwar` and its `.bcwav`, a bank's `.bcbnk`, the `.sf2`, a
+direct sequence's `.bcseq`, a group's `.bcgrp`, and what a group dumps (`.bcwar`, `.bcbnk`,
+`.bcseq`). Each stands an empty directory at the one path the run has to write a file to
+(an `Obstacle` in the case's `inputs`: created, not given to caesar; no file system lets a
+file be made over a directory, so it is the same refusal on Windows and POSIX with short
+paths) and expects exit 1 with `could not write file` naming that file. The old build
+exited 0 having written nothing for all but the `.sf2`, where it stopped with a bare
+stream error that named no file. `bank-symbol-non-ascii` (a Japanese bank symbol is the
+folder it names) and `bank-symbol-not-utf8` (bytes that are not text become underscores)
+pin how a stored symbol becomes a name; `input-path-non-ascii` reads and converts a loose
+wave found by a Japanese path, which the old Windows build could not open.
+
 ## The crash check
 
 With `--roundtrip` and `--play` every fixture that was written is also given to
