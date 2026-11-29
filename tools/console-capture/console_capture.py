@@ -196,10 +196,11 @@ ROSALINA_VOLUME_ENTRY = "Control volume"
 #     player's list cursor moved down one entry) -- navigation state must be
 #     re-anchored after any menu round-trip, never assumed. On the HOME menu
 #     the leak can leave the cursor a row down, which the HOME->plaza prefix
-#     (a DLEFT saturation, which only fixes the column) does not undo; so every
-#     overlay round-trip the session makes (the volume walk, the process-list
-#     look) ends with one compensating DUP per chord sent
-#     (ConsoleCaptureSession._undo_overlay_leak).
+#     (a DLEFT saturation, which only fixes the column) does not undo; so the
+#     two overlay round-trips the session makes itself (the volume walk, the
+#     process-list look) end with one compensating DUP per chord sent
+#     (ConsoleCaptureSession._undo_overlay_leak). The screenshot eye does not;
+#     a step that uses it declares menu_leak_safe instead.
 #   * for ~1 s after the close pulse the resuming app DROPS inputs (a play tap
 #     vanished without a trace); POST_MENU_CLOSE_DEADZONE_S waits it out.
 POST_MENU_CLOSE_DEADZONE_S = 1.2
@@ -1055,6 +1056,9 @@ class RosalinaMenuDriver:
           while its GDB server runs) and the readout epoch counts glyphs, so it
           cannot count presses. A skipped page that is the last one wraps to the
           first page and refuses as "first page after a full page";
+        * a wrapped page that differs from the first page read: the list
+          changed mid-read (a process exited or started), which can move an
+          unread row into a page already read;
         * a torn, truncated or row-overflowed readout, or a row that does not
           parse (see :meth:`_read_process_page`).
 
@@ -1082,6 +1086,15 @@ class RosalinaMenuDriver:
                                 "two cannot be told apart. If the console really holds "
                                 f"{len(processes)} processes, check that by hand and run "
                                 "with --no-home-check")
+                        # the wrapped page must be the first page again, row for
+                        # row: a process that exited (or started) mid-read
+                        # re-paginates the list and can slide an unread row into
+                        # a page already read, which no page-to-page check sees
+                        if [r.pid for r in page] != [r.pid for r in processes[:len(page)]]:
+                            raise RuntimeError(
+                                "the process list changed while it was being read "
+                                "(the first page reads differently after the wrap); "
+                                "the list read may be short")
                         break
                     if not prev_full:
                         raise RuntimeError(

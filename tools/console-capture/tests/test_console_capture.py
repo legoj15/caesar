@@ -957,6 +957,33 @@ def test_list_processes_of_a_single_page_ends_at_the_wrap(monkeypatch):
     assert [(r.pid, r.name, r.started_ms) for r in rows] == few
 
 
+class ExitMidReadMenu(FakeRosalinaMenu):
+    """A process exits after the first page is read: the list re-paginates."""
+
+    def __init__(self, exiting_pid, **kw) -> None:
+        super().__init__(**kw)
+        self._exiting_pid = exiting_pid
+
+    def _apply(self, keys: set) -> None:
+        if self.state == "process-list" and "DRIGHT" in keys and self._exiting_pid is not None:
+            self.processes = [r for r in self.processes if r[0] != self._exiting_pid]
+            self._exiting_pid = None
+        super()._apply(keys)
+
+
+def test_a_process_exit_mid_read_is_an_unreadable_list_not_a_short_one(monkeypatch):
+    _no_deadzone(monkeypatch)
+    # A suspended title at the top of page 2. When pid 5 exits after page 1 is
+    # read, the title slides up into page 1, every page-to-page check still
+    # holds, and the wrapped page (which holds the title) is the only witness.
+    rows = ([r for r in REAL_HOME_PROCESSES if r[0] < 18] + [(18, "MEET", 88988871)]
+            + [(p + 1, n, t) for p, n, t in REAL_HOME_PROCESSES if p >= 18])
+    menu = ExitMidReadMenu(5, processes=rows)
+    with pytest.raises(RuntimeError, match="changed while it was being read"):
+        RosalinaMenuDriver(menu, menu).list_processes()
+    assert menu.state == "closed"
+
+
 def test_list_processes_closes_the_overlay_when_the_read_fails(monkeypatch):
     _no_deadzone(monkeypatch)
     menu = FakeRosalinaMenu(processes=[])   # "Process list" shows no rows at all
@@ -2101,7 +2128,9 @@ def test_preflight_applies_volume_when_configured(tmp_path, monkeypatch):
     _no_deadzone(monkeypatch)
     menu = FakeRosalinaMenu(enabled=False, value=85)
     cfg = _cfg(tmp_path, rosalina_volume=80)
+    # the menu is also the input client, so the re-anchor DUP reaches the fake
     sess = ConsoleCaptureSession(cfg, ntr_client=FakeNTR(), ftp_list=FakeFtp().list,
+                                 input_client=menu,
                                  rosalina_driver=RosalinaMenuDriver(menu, menu))
     res = sess.preflight()
     assert res.ok, res.message
