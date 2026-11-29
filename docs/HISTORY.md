@@ -8054,6 +8054,20 @@ The converter does not unroll counted loops: it writes the body once with EMIDI 
 
 Left out: per-pass synchronisation to the longest-looping track (189 of 1,628 sequences with two or more looping tracks have unequal loop lengths, and their shorter loops end early), the optional fade, and real-time device output. Two round-2 Haiku guesses (stamp erase order, retake mark placement) were reviewed and left as nits with no failing case. Not hardware-checked: the loop count semantics (from the Gota/EMIDI notes) and keeping loop frames on their own stack rather than sharing the call stack.
 
+### Bank notes read through the engine's references and flags (#42 item A), 2026-11-29
+
+The engine's bank-note read path was disassembled from Mii Plaza's code.bin (full notes in NW4C-disasm-handoff.md Session 9): the region reader at 0x2E1E00, the table lookups at 0x2E4148 and 0x2E441C, the bit-flag slot lookup at 0x2119A8, and NoteOn at 0x2E3100. The table lookup and the fast path are byte-identical in eShop (SDK 11.2), Camera and System Settings.
+
+A caesar "note" is a key region: a reference to a velocity table, which is direct (0x6000), range (0x6001) or index (0x6002). Each velocity region is a wave index, a flags word, and one slot per set bit. Bits 0, 1, 2, 3, 4 and 9 are read; an absent bit takes the engine default. The envelope is found by a reference from its slot, except when the flags word is exactly 0x21F: the engine's fast path then reads the curve at region + 0x28. Any other table type gives the lookup no region, so the engine drops that note-on; caesar now drops the note with a notice instead of refusing the bank (review fix at merge).
+
+The 0x6001 notes turned out to be two-region velocity splits. The "quartet" was their region references, and the bytes that were round-tripped as gaps were the second regions.
+
+A census of the 93-archive corpus found 68,085 direct notes and 46 range notes, 68,177 regions in all. Every region has flags 0x21F and the standard envelope reference. 7,208 set ignore-note-off, 731 a key group, and 598 an interpolation byte.
+
+Cbnk::Parse now follows the chain and keeps every region, and the round-trip writer is driven by the same field description (PutNoteFields) as the unread-byte capture. The corpus A/B is byte-identical (313,739 files, console identical) and the round-trip matches 11,277/11,277 banks; the gate passed in full on the merged tree. The new diag-smoke fixture, a note with flags 0x21D, fails on the old build and passes on the new one.
+
+Still open: choosing the region by velocity, plus ignore-note-off, key group and interpolation in the SF2 and the player (all audible; #73, #74), the instrument-level 0x6002 first-key bug, and the player's zone lookup, which skips a dropped zone and can take a later overlapping one where the engine would drop the note-on (needs a non-monotonic range table; none in the corpus).
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -8275,3 +8289,4 @@ Left out: per-pass synchronisation to the longest-looping track (189 of 1,628 se
 - `impl` (Sonnet) on #37: complete (instrumented census, ten fails-first fixtures, A/B, roundtrip). Not started at `implement_single`: the census needed the corpus and a build. Reviews: Haiku pass with nits, shop26 and glm-flash approve; the orchestrator took the HISTORY section, the ASCII qualifier and the contract wording, and filed the group-fallback bypass.
 - `implement_single` (GLM-5.3, `no_build`) on #71: patch applied clean; one compile error (leftover call) fixed by the orchestrator, no relaunch needed. Round 1: Haiku FAIL, deepseek-flash and shop26 request changes, all on the same external-wave-archive premise; fixed by the orchestrator (review fix on a change in hand). Round 2: Haiku pass with nits, glm-flash approve, shop26 comment; pre-existing findings filed as #72.
 - `impl` (Sonnet) on #17: complete (VM loop frames, `--loops`, `--no-counted-repeats`, `loop_check.py`). Not started at `implement_single`: it needed corpus trace digests and renders the container lacks. Round 1: Haiku FAIL with two reproduced rewind bugs, third-party approve; the same `impl` fixed them with a reach log. Round 2: Haiku pass with nits, glm-flash approve (lows: "runs out" wording taken, summary wording taken, reach-log memory bound accepted and documented); shop26 still running at commit.
+- `impl-opus` on #42 item A: complete (Session 9 disassembly, census, PutNoteFields, fixture fails first). Started at `impl-opus`: reverse-engineering class. Reviews: glm-flash and shop26 approve (lows: unknown table type dropped instead of failing the bank, pad position, stale comment, README; taken by the orchestrator at merge); Haiku `reviewer` on the fixes: pass with nits (taken; player zone fall-through left, recorded).

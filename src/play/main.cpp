@@ -19,8 +19,10 @@
 //   --zones  one row per existing zone of every in-archive bank: where the zone
 //            sits (bank, program, key range), the wave it references (raw index,
 //            wave-archive index resolved to a file id the way the player does,
-//            wave index, rate, frames, loop), its pitch/level/envelope fields and
-//            the unnamed words in hex, and a status: "ok" or why the zone cannot
+//            wave index, rate, frames, loop), its first velocity region's
+//            pitch/level/envelope fields, its velocity-table type and flags, every
+//            velocity region as upper-velocity:raw-wave-index:root-key, and a
+//            status: "ok" or why the zone cannot
 //            sound (";substituted-index" flags a raw index past the bank's sample
 //            table, which the parser repoints at sample 0).
 //   --trace  runs the same sequence VM as --render (every renderable sequence, or
@@ -464,7 +466,7 @@ namespace
 		cout << "bank_pos\tbank_id\tbank_name\tprogram\tinst_type\tzone\tkey_lo\tkey_hi"
 			"\tcwav_index_raw\twar_pos\twar_id\twave\twave_rate\twave_frames\tlooped"
 			"\troot_key\ttune\tvolume\tpan\tinterp\tattack\tdecay\tsustain\thold\trelease"
-			"\tid\tword08\tword0c\tflags\tword28\tw6001_10\tw6001_14\tw6001_18\tw6001_1c\tstatus\n";
+			"\tvel_table\tflags\tignore_note_off\tkey_group\tvel_regions\tstatus\n";
 
 		size_t rows = 0;
 		size_t silent = 0;
@@ -536,8 +538,6 @@ namespace
 						++silent;
 					}
 
-					bool layered = (n.Id == 0x6001);
-
 					vector<string> f;
 					f.push_back(to_string(b));
 					f.push_back(to_string(rec.Id));
@@ -564,15 +564,19 @@ namespace
 					f.push_back(to_string(static_cast<unsigned>(n.Sustain)));
 					f.push_back(to_string(static_cast<unsigned>(n.Hold)));
 					f.push_back(to_string(static_cast<unsigned>(n.Release)));
+					string regions;
+
+					for (const CbnkVelRegion& r : n.Regions)
+					{
+						regions += (regions.empty() ? "" : ",") + to_string(static_cast<unsigned>(r.VelHigh)) + ":"
+							+ to_string(r.CwavIndex) + ":" + to_string(r.RootKey);
+					}
+
 					f.push_back(fmtHex(n.Id));
-					f.push_back(fmtHex(n.Word08));
-					f.push_back(fmtHex(n.Word0C));
 					f.push_back(fmtHex(n.Flags));
-					f.push_back(fmtHex(n.Word28));
-					f.push_back(layered ? fmtHex(n.Word6001_10) : string());
-					f.push_back(layered ? fmtHex(n.Word6001_14) : string());
-					f.push_back(layered ? fmtHex(n.Word6001_18) : string());
-					f.push_back(layered ? fmtHex(n.Word6001_1C) : string());
+					f.push_back(n.Regions.empty() ? string() : to_string(static_cast<unsigned>(n.Regions[0].IgnoreNoteOff)));
+					f.push_back(n.Regions.empty() ? string() : to_string(static_cast<unsigned>(n.Regions[0].KeyGroup)));
+					f.push_back(regions);
 					f.push_back(status);
 
 					cout << joinTabs(f) << "\n";

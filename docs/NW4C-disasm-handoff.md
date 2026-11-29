@@ -286,7 +286,9 @@ the **f32 tune at `Note 0x24`** (`VR+0x14`): `1.0` for ~99 % of notes, but real 
 Latent robustness note: caesar hardcodes these offsets. All 1,628 sampled notes carry flags word
 `0x21F`; a bank with a different flags word would shift every field and caesar would silently
 misparse. Following the reference (`note+0x10 + *(note+0x2C)`, then `+8`) instead of the hardcoded
-`+0x38` would harden it. Not an observed bug.
+`+0x38` would harden it. Not an observed bug. *(Done for #42: Session 9 maps the engine's reader;
+the curve is `ref + *(ref+4)`, not a fixed `+8`, and for flags `0x21F` exactly the engine itself reads
+it at the fixed `VR+0x28`.)*
 
 ---
 
@@ -1278,6 +1280,94 @@ means "never steal". Confidence: confirmed.
 - Composition of `ch+0x104` (init pan `0xDC` + instrument note pan) not traced.
 - How often `Channel::Update` runs per DSP frame.
 - Meaning of channel `+0x128` (key-group-like exclusive release on note-on) not tied to a bank field.
+  *(Session 9: it is the velocity region's key-group byte.)*
+
+## Session 9 (2026-11-29) — the bank note read path: region tables, the flags word, `0x6001` (#42)
+
+Goal: replace caesar's fixed note offsets with what the engine reads. Everything below is
+`[self]`-disassembled from MiiPlaza `code.bin` (base `0x00100000`, capstone, ARM mode). The table
+lookup and the `0x21F` fast path are **byte-identical** in eShop (SDK 11.2, at `0x37A090` /
+`0x37A25C`), Photos_Camera (`0x30C27C` / `0x30C448`) and SystemSettings (`0x240938` / `0x240B04`);
+eShop's reader (`0x3765C8..`) matches field for field. Sound_SNOTE carries neither.
+
+### The chain, top to bottom
+
+`ReadVelocityRegionInfo(reader, out, prgNo, key, velocity)` at **`0x2E1E00`**, called only by the
+bank `NoteOn` at **`0x2E3100`** (`bl 0x2E1E00` at `0x2E3150`):
+
+```
+0x2E1E1C  inst table = info + [info+0xC]  (0x2E424C); prgNo >= count -> NULL
+0x2E1E40  inst      = 0x2E41FC(info, prgNo)    ; entry type must be 0x5900, offset rel. to the table
+0x2E1E54  keyRegion = 0x2E4148(inst, key)      ; region-table lookup (below)
+0x2E1E68  velRegion = 0x2E441C(keyRegion, vel) ; the same lookup, a byte-identical copy
+0x2E1E7C  wave = waveIdTable(info + [info+4]) + [VR+0]*8 ; out+0 = archive id (+4), out+4 = index (+8)
+0x2E1E9C  p = 0x2E4314(VR) ; [VR+4] == 0x21F ? VR+8 : NULL      <- the fast path
+```
+
+**Region-table lookup** (`0x2E4148` / `0x2E441C`), `r0` = a reference `{u16 type, u16 pad, u32
+offset}`; the table is at `ref + offset`, every entry reference's offset is relative to the table:
+
+| type | table layout | selection |
+|---|---|---|
+| `0x6000` direct | one reference `{type, offset}` (the type is never read) | always that region |
+| `0x6001` range | `u32 count`, `count` upper-bound bytes, pad to 4, `count` references | first entry with `bound >= value` (inclusive), none → NULL |
+| `0x6002` index | `u8 min`, `u8 max`, u16 pad, `max-min+1` references | `min <= value <= max` → entry `value-min`, else NULL |
+| other | — | NULL (the note-on is dropped) |
+
+So a caesar **note is a key region** and its first word is the velocity-table type; `0x6001` notes
+are **velocity splits**, not layers.
+
+**The velocity region** (`VR`): `u32 waveIdTableIndex`, `u32 flags`, then one 32-bit slot per set
+flag bit in bit order. `BitFlag::GetValue(&flags, &out, bit)` at **`0x2119A8`**: false unless the
+bit is set; otherwise `out = (&flags)[popcount(flags & ((2<<bit)-1))]`, i.e. the slot of `bit` is
+`VR + 8 + 4 * popcount(flags & ((1<<bit)-1))`. Per-field accessors (slow path), with defaults:
+
+| bit | accessor | reads | default |
+|---|---|---|---|
+| 0 | `0x2E42C0` | original key, `slot & 0xFF` | 60 |
+| 1 | `0x2E43F4` | volume, `slot & 0xFF` | 127 |
+| 2 | `0x2E4358` | pan, `slot & 0xFF` (the surround byte is never read) | 64 |
+| 3 | `0x2E4380` | pitch, `f32` slot (own popcount loop) | 1.0 |
+| 4 | `0x2E42E8` / `0x2E4258` / `0x2E432C` | ignore-note-off byte 0 (`!= 0`), key group byte 1, interpolation byte 2 | 0 |
+| 9 | `0x2E4284` | envelope: `ref = VR + slot`, curve `= ref + [ref+4]` | `0x365310` = `{127,127,127,127,127}` (static init `0x2F0980`) |
+
+No other bit is read; bits 5–8 and 10+ only shift the later slots. **Fast path:** when `flags ==
+0x21F` exactly, `0x2E1EAC..0x2E1EE8` reads `p = VR+8` at fixed offsets — key `p[0]`, volume `p[4]`,
+pan `p[8]`, pitch `[p+0xC]`, ignore-note-off `p[0x10]`, key group `p[0x11]`, interpolation
+`p[0x12]` — and the curve at **`p+0x20 = VR+0x28`**, *without* following the envelope reference.
+For any other flags word the accessors run. The curve copy (`0x2274C4`) takes 5 bytes: A, D, S, H, R.
+
+### Where each field lands (`NoteOn` `0x2E3100`, `out` at `sp+0x80`)
+
+ADSHR → the envelope setters exactly as in Session 2 (A `0x201DD8`, H `0x201D40`, D `0x201D60`,
+S `strb +0x18`, R `0x201E3C`); key → `ch+0x126`, original key → `ch+0x127`; volume →
+`ch+0x100 = vel² · volume / 127³` (`0x2E31CC..`, constant `4.8819e-7 = 1/2048383`); pan →
+`ch+0x104 = (pan + noteOnInitPan − 64) / 63` (`0x2E3230..`, constant `1/63`; this answers the
+Session 8 open item on `ch+0x104`); pitch → `ch+0x10C`; ignore-note-off → `ch+0xCA`; **key group →
+`ch+0x128`**; interpolation → `ch+0x129`.
+
+### `0x6001` on the corpus
+
+All 46 range-table notes (30 distinct note bodies in 5 distinct banks, found in MeetSound and its
+update/NAND copies, MEET5_CHF, mgTrd and WarioWare's SoundData1) have count 2, references `(0x5902, 0x18)` and `(0x5902, 0x48)` — so
+two `0x30`-byte regions at note `+0x20` and `+0x50`, the `0x80` stride — both flags `0x21F`. Bounds:
+`7E/7F` on 36 notes, `5E/68/65/5B/3F/78` on the rest, always `7F` last. The second region names a
+different wave on most of them (an accent sample: mgTrd's kit zone 38 plays wave 22 up to velocity
+94 and wave 23 above). The "quartet" Word6001_10.._1C was the two references; the 1,584 unread bytes
+were the second regions. Census over the 93-archive corpus: 68,085 direct notes + 46 range notes,
+68,177 regions, every one flags `0x21F`, envelope slot `0x20`, reference `(0, 8)`, key/volume/pan
+upper bytes 0, note-parameter pad 0; 7,208 regions set ignore-note-off, 731 a non-zero key group,
+598 a non-zero interpolation byte.
+
+### What caesar does with it (#42, 2026-11-29)
+
+`Cbnk::ParseNote`/`ParseVelRegion` follow the reference, the table type and the flags as above
+(fast path included) and keep every region; `PutNoteFields` is the one description the gap capture
+and `Serialize` share. Output is unchanged on the corpus. **Not acted on (audible, follow-up):**
+picking the region by velocity (SF2 velocity ranges; the player's zone lookup), ignore-note-off, key
+group (exclusive release), interpolation. **Latent caesar bug found on the way:** the instrument-level
+`0x6002` table is `u8 min, u8 max`, but `Cbnk::Parse` reads a big-endian half-word as `count - 1`,
+right only while `min == 0` (true for all 317 corpus kits).
 
 ## Still open
 

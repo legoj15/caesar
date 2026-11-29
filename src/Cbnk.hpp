@@ -38,6 +38,67 @@ struct WaveSmpl
 	uint32_t PlayCount;
 };
 
+// One velocity region: the sample and the parameters a note-on resolves (NW4C's
+// VelocityRegionInfo; the engine's reader is mapped in docs/NW4C-disasm-handoff.md,
+// "Session 9"). A region is the wave-table index, a flags word, and one 32-bit
+// slot per set flag bit, in bit order: bit 0 the original key, 1 the volume, 2 the
+// pan, 3 the f32 pitch ratio, 4 the note parameters (ignore-note-off, key group,
+// interpolation, a zero pad byte), 9 the envelope (an offset from the region's
+// start to a reference whose offset, relative to that reference, names the five
+// ADSHR bytes). The engine reads no other bit, though every set bit takes a slot.
+// A parameter whose bit is clear takes the engine's default (key 60, volume 127,
+// pan 64, pitch 1.0, note parameters 0, all five envelope bytes 127). A flags word
+// of exactly 0x21F -- every observed region -- takes the engine's fast path, which
+// reads the curve at region + 0x28 whatever the reference says; Parse does too.
+struct CbnkVelRegion
+{
+	// The region's absolute offset within the .bcbnk, and the velocity-table entry
+	// that names it: its reference type word (0x5902 on every observed region; the
+	// engine does not read it) and its offset, relative to the velocity table.
+	uint32_t BodyOffset = 0;
+	uint32_t RefType = 0;
+	uint32_t RefOffset = 0;
+
+	// The highest velocity this region answers: a range table's bound byte, the
+	// velocity of an index table's entry, 127 for a direct table.
+	uint8_t VelHigh = 127;
+
+	// The raw wave-table index (only the primary region's is resolved, as the
+	// note's Cwav), the flags word, and every slot word the flags lay out, raw and
+	// in bit order (Serialize writes them back verbatim, including the slot of a
+	// bit the engine does not read).
+	uint32_t CwavIndex = 0;
+	uint32_t Flags = 0;
+	std::vector<uint32_t> Slots;
+
+	// The decoded parameters (the engine reads only the low byte of the key,
+	// volume and pan slots).
+	uint32_t RootKey = 60;
+	uint32_t Volume = 127;
+	uint32_t Pan = 64;
+	float Tune = 1.0f;
+	uint8_t IgnoreNoteOff = 0;
+	uint8_t KeyGroup = 0;
+	uint8_t Interpolation = 0;
+
+	// The envelope: where its reference sits and the reference's two words (all
+	// zero when bit 9 is clear), and where the curve was read (zero when the
+	// default curve applies).
+	uint32_t EnvRefAt = 0;
+	uint32_t EnvRefType = 0;
+	uint32_t EnvRefOffset = 0;
+	uint32_t EnvAt = 0;
+	uint8_t Attack = 127;
+	uint8_t Decay = 127;
+	uint8_t Sustain = 127;
+	uint8_t Hold = 127;
+	uint8_t Release = 127;
+
+	bool HasParam(uint32_t bit) const { return ((Flags >> bit) & 1) != 0; }
+};
+
+// One key region of an instrument -- the "note" the exporter and the player pick by
+// key: a reference to a velocity table, which names one or more velocity regions.
 struct CbnkNote
 {
 	bool Exists = true;
@@ -54,19 +115,33 @@ struct CbnkNote
 	// body through it and the release-127 warning positions against it.
 	uint32_t BodyOffset = 0;
 
-	// The note body's first word. 0x6001 gates the four extra Word6001 words below;
-	// any other value is a plain single-note body. Retained because NoteCount alone
-	// cannot tell a layered 0x6001 note from a plain one at the same key.
+	// The note body is a reference to its velocity table: Id is the reference's
+	// type word -- 0x6000 a direct table (one region), 0x6001 a range table
+	// (regions split by an upper velocity bound each), 0x6002 an index table (one
+	// region per velocity from IndexMin to IndexMax) -- and VelTableOffset the
+	// table's offset relative to the note body (8 on every observed note). The
+	// engine reads the type as a half-word; the upper half is retained in Id.
 	uint32_t Id = 0;
+	uint32_t VelTableOffset = 0;
+	uint8_t IndexMin = 0;
+	uint8_t IndexMax = 0;
 
-	// The raw CWAV index as stored in the note body. Kept separate from the resolved
-	// Cwav pointer: the out-of-range substitution path repoints Cwav to the first
-	// sample, so the original index would otherwise be lost to Serialize.
+	// Every velocity region the table names, in table order. Serialize writes the
+	// note from these.
+	std::vector<CbnkVelRegion> Regions;
+
+	// The first region's sample and parameters, which the SF2 exporter and the
+	// player use: neither splits a zone by velocity yet (on the corpus only the 46
+	// range-table notes carry a second region, and the engine picks it for
+	// velocity 127 alone). A copy of Regions[0] made by Parse; Serialize does not
+	// read it. CwavIndex is the raw index, kept apart from Cwav because the
+	// out-of-range substitution repoints Cwav to the first sample.
 	uint32_t CwavIndex = 0;
 
 	CbnkCwav* Cwav = nullptr;
 	uint8_t StartNote = 0;
 	uint8_t EndNote = 0;
+	uint32_t Flags = 0;
 	uint32_t RootKey = 0;
 	uint32_t Volume = 0;
 	uint32_t Pan = 0;
@@ -77,23 +152,6 @@ struct CbnkNote
 	uint8_t Sustain = 0;
 	uint8_t Hold = 0;
 	uint8_t Release = 0;
-
-	// Note words the parse walk reads and logs (Ctx.Analyse) but does not yet act
-	// on, retained here so the model is lossless for the stage-1 round-trip. The
-	// 0x6001 quartet is only present on layered (0x6001) notes; Flags is the note
-	// flags word at 0x14 (0x21F on every observed bank); DataRef2C/30/34 are the
-	// self-referential ADSHR DataRef chain (see the tune history in HISTORY.md).
-	uint32_t Word08 = 0;
-	uint32_t Word0C = 0;
-	uint32_t Word6001_10 = 0;
-	uint32_t Word6001_14 = 0;
-	uint32_t Word6001_18 = 0;
-	uint32_t Word6001_1C = 0;
-	uint32_t Flags = 0;
-	uint16_t Word28 = 0;
-	uint32_t DataRef2C = 0;
-	uint32_t DataRef30 = 0;
-	uint32_t DataRef34 = 0;
 };
 
 struct CbnkInst
@@ -202,4 +260,11 @@ struct Cbnk
 	// stage-1 round-trip harness (caesar-roundtrip) compares the result against a
 	// saved copy of the source span. Call only after Parse().
 	std::vector<uint8_t> Serialize();
+
+private:
+	// Parse one key region: its velocity table and every velocity region the
+	// table names. The primary region (the first) feeds the note's flat fields,
+	// the .log and the sample warnings.
+	bool ParseNote(CbnkNote& note);
+	bool ParseVelRegion(CbnkNote& note, CbnkVelRegion& region, bool primary);
 };

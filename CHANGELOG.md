@@ -566,6 +566,23 @@ House rules:
 
 ### Changed
 
+- **Bank notes are read the way the engine reads them (#42).** A bank note is a
+  reference to a velocity table (direct, range or index) that names one or more
+  velocity regions, and a region's parameters sit wherever its flags word puts
+  them. The converter used to read every field at a fixed offset, which is right
+  only for the one flags word every known bank uses. A bank with another flags
+  word now converts with the right key, volume, pan, pitch and envelope (a
+  parameter the flags leave out takes the engine's default) instead of a
+  plausible misreading, and the "unrecognized flags word" notice gives way to one
+  for flag bits the engine itself does not read. A note whose velocity-table
+  type the engine does not know is dropped with a notice, as the engine drops
+  it, rather than refusing the bank. The velocity-split notes of five
+  banks are now parsed whole; the SF2 and the player still use the first region,
+  as before. `caesar-play --zones` shows the velocity-table type, the flags, the
+  ignore-note-off and key-group bytes and every region (bound:wave:key) in place
+  of the raw note words. Output-identical on the corpus (console included);
+  `caesar-roundtrip` re-serialises all 11,277 banks byte-identically.
+
 - **A loose multi-entry `.bcseq` writes one `.mid` per label (#67).** Most loose
   `.bcseq` files are shared sequence banks: every sound starts at its own offset
   into the data, which an archive's INFO record names for an embedded copy and

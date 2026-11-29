@@ -174,20 +174,110 @@ Cbnk::~Cbnk()
 	// child); do not delete it here.
 }
 
-// The two body-length rules the parse walk reads by, factored out so the gap
-// capture (which marks read bytes) and Serialize (which writes them) agree on
-// every extent -- a drift between them would break the round-trip. A note body is
-// 0x40 bytes, or 0x50 when its id is 0x6001 (the layered-note quartet inserts four
-// extra words). An instrument "header" runs from its body offset through the end
-// of its note-offset table: the 8-byte type+0x8 header, the type-specific block
-// (0x6000 none, 0x6001 the note count + one EndNote byte each + 4-byte-alignment
-// pad, 0x6002 the note-count-1 half-word + a zero half-word), then NoteCount 8-byte
-// note-table entries.
-static uint32_t NoteBodyLength(const CbnkNote& note)
+// The flag bits of a velocity region the engine reads (key, volume, pan, pitch,
+// note parameters, envelope), and the one flags word its fast path takes.
+static constexpr uint32_t EngineRegionFlags = 0x21F;
+
+static uint32_t BitCount(uint32_t value)
 {
-	return note.Id == 0x6001 ? 0x50 : 0x40;
+	uint32_t count = 0;
+
+	for (; value != 0; value &= value - 1)
+	{
+		++count;
+	}
+
+	return count;
 }
 
+// A reference may name any 32-bit offset; hold it to the bank before a pointer is
+// formed from it, with the damage report CheckBounds gives a read past the data.
+static uint8_t* SpanAt(uint8_t* data, streamoff length, uint64_t offset, uint64_t bytes)
+{
+	if (offset > static_cast<uint64_t>(length) || bytes > static_cast<uint64_t>(length) - offset)
+	{
+		throw runtime_error("archive damaged: a file offset points outside the loaded data");
+	}
+
+	return data + offset;
+}
+
+// Every field of a note, handed to put(offset, value, bytes) in the form Serialize
+// writes it: the gap capture marks exactly these extents as read and Serialize
+// writes exactly these values, so the two cannot disagree on what a note covers (a
+// drift would break the round-trip). A note is its velocity-table reference, the
+// table (a direct table is the one region reference; a range table its count, one
+// upper-velocity byte a region and, past a pad to 4 bytes, the references; an
+// index table its first and last velocity bytes and, past a pad half-word, the
+// references), then every region: the wave index, the flags and the slot words,
+// and with bit 9 the envelope reference and the curve with its three zero pad
+// bytes. Table padding is never read and is left to the gap capture.
+template <typename Put>
+static void PutNoteFields(const CbnkNote& note, Put&& put)
+{
+	size_t body = note.BodyOffset;
+	put(body, note.Id, 4);
+	put(body + 4, note.VelTableOffset, 4);
+
+	size_t table = body + note.VelTableOffset;
+	size_t refs = table;
+
+	if ((note.Id & 0xFFFF) == 0x6001)
+	{
+		uint32_t count = static_cast<uint32_t>(note.Regions.size());
+		put(table, count, 4);
+
+		for (size_t r = 0; r < note.Regions.size(); ++r)
+		{
+			put(table + 4 + r, note.Regions[r].VelHigh, 1);
+		}
+
+		refs = table + 4 + ((static_cast<size_t>(count) + 3) & ~static_cast<size_t>(3));
+	}
+	else if ((note.Id & 0xFFFF) == 0x6002)
+	{
+		put(table, note.IndexMin, 1);
+		put(table + 1, note.IndexMax, 1);
+		refs = table + 4;
+	}
+
+	for (size_t r = 0; r < note.Regions.size(); ++r)
+	{
+		const CbnkVelRegion& region = note.Regions[r];
+		put(refs + r * 8, region.RefType, 4);
+		put(refs + r * 8 + 4, region.RefOffset, 4);
+
+		size_t at = region.BodyOffset;
+		put(at, region.CwavIndex, 4);
+		put(at + 4, region.Flags, 4);
+
+		for (size_t k = 0; k < region.Slots.size(); ++k)
+		{
+			put(at + 8 + k * 4, region.Slots[k], 4);
+		}
+
+		if (region.HasParam(9))
+		{
+			put(region.EnvRefAt, region.EnvRefType, 4);
+			put(static_cast<size_t>(region.EnvRefAt) + 4, region.EnvRefOffset, 4);
+
+			size_t curve = region.EnvAt;
+			put(curve, region.Attack, 1);
+			put(curve + 1, region.Decay, 1);
+			put(curve + 2, region.Sustain, 1);
+			put(curve + 3, region.Hold, 1);
+			put(curve + 4, region.Release, 1);
+			put(curve + 5, 0, 3);
+		}
+	}
+}
+
+// The instrument "header" length the parse walk reads by, shared by the gap
+// capture and Serialize for the same reason. It runs from the instrument's body
+// offset through the end of its note-offset table: the 8-byte type+0x8 header,
+// the type-specific block (0x6000 none, 0x6001 the note count + one EndNote byte
+// each + 4-byte-alignment pad, 0x6002 the note-count-1 half-word + a zero
+// half-word), then NoteCount 8-byte note-table entries.
 static uint32_t InstHeaderLength(const CbnkInst& inst)
 {
 	uint32_t length = 8;
@@ -412,133 +502,10 @@ bool Cbnk::Parse()
 
 		for (uint32_t j = 0; j < Insts[i].NoteCount; ++j)
 		{
-			if (!Insts[i].Notes[j].Exists)
+			if (Insts[i].Notes[j].Exists && !ParseNote(Insts[i].Notes[j]))
 			{
-				continue;
-			}
-
-			pos = Data + Insts[i].Notes[j].BodyOffset;
-
-			// The note body's first word gates the layered-note quartet below and is
-			// retained: a 0x6001-id note is not recoverable from NoteCount alone.
-			Insts[i].Notes[j].Id = Ctx.ReadFixLen(pos, 4);
-
-			if (!Ctx.Assert(pos, 0x8, Ctx.ReadFixLen(pos, 4))) { return false; }
-
-			// Read each retained word into a local, then Analyse (feeding .log,
-			// unchanged) and store it in the model. Reading into the local keeps the
-			// exact read order and value the inline Analyse argument had.
-			uint32_t note08 = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x08", note08);
-			Insts[i].Notes[j].Word08 = note08;
-
-			uint32_t note0C = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x0C", note0C);
-			Insts[i].Notes[j].Word0C = note0C;
-
-			if (Insts[i].Notes[j].Id == 0x6001)
-			{
-				uint32_t note6001_10 = Ctx.ReadFixLen(pos, 4);
-				Ctx.Analyse("Note 0x6001 0x10", note6001_10);
-				Insts[i].Notes[j].Word6001_10 = note6001_10;
-
-				uint32_t note6001_14 = Ctx.ReadFixLen(pos, 4);
-				Ctx.Analyse("Note 0x6001 0x14", note6001_14);
-				Insts[i].Notes[j].Word6001_14 = note6001_14;
-
-				uint32_t note6001_18 = Ctx.ReadFixLen(pos, 4);
-				Ctx.Analyse("Note 0x6001 0x18", note6001_18);
-				Insts[i].Notes[j].Word6001_18 = note6001_18;
-
-				uint32_t note6001_1C = Ctx.ReadFixLen(pos, 4);
-				Ctx.Analyse("Note 0x6001 0x1C", note6001_1C);
-				Insts[i].Notes[j].Word6001_1C = note6001_1C;
-			}
-
-			uint32_t cwav = Ctx.ReadFixLen(pos, 4);
-
-			// Retain the raw index: the out-of-range substitution below repoints Cwav
-			// to the first sample, which would otherwise lose the original index.
-			Insts[i].Notes[j].CwavIndex = cwav;
-
-			if (cwav < Cwavs.size())
-			{
-				Insts[i].Notes[j].Cwav = &Cwavs[cwav];
-			}
-			else if (!Cwavs.empty())
-			{
-				Ctx.Warning(pos - 4, "CWAV " + to_string(cwav) + " does not exist", "instrument notes referencing a missing sample (substituted the first sample)");
-
-				Insts[i].Notes[j].Cwav = &Cwavs[0];
-			}
-			else
-			{
-				// The bank has no samples at all, so there is nothing to substitute
-				// and every following field dereferences Cwav. Fail this bank cleanly
-				// (the per-input handler isolates it) rather than deref an empty vector.
-				Ctx.Error(pos - 4, "a bank containing at least one sample", cwav);
-
 				return false;
 			}
-
-			uint32_t noteFlags = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x14", noteFlags);
-			Insts[i].Notes[j].Flags = noteFlags;
-
-			// For ordinary (non-0x6001) notes this word is the note's flags, which
-			// is 0x21F across every observed bank; the field layout parsed below is
-			// hardcoded for that value. Surface a note whose flags differ, since its
-			// envelope/pitch/pan fields may then sit at other offsets and misparse.
-			if (Insts[i].Notes[j].Id != 0x6001 && noteFlags != 0x21F)
-			{
-				ostringstream flagsMsg;
-				flagsMsg << "note flags 0x" << hex << uppercase << noteFlags << " (expected 0x21F)";
-
-				Ctx.Warning(pos - 4, flagsMsg.str(), "bank notes with an unrecognized flags word (envelope/pitch/pan may be misparsed)");
-			}
-
-			Insts[i].Notes[j].RootKey = Ctx.ReadFixLen(pos, 4);
-			Insts[i].Notes[j].Cwav->Key = Insts[i].Notes[j].RootKey;
-			Insts[i].Notes[j].Volume = Ctx.ReadFixLen(pos, 4);
-			Insts[i].Notes[j].Pan = Ctx.ReadFixLen(pos, 4);
-
-			// Note 0x24 is an f32 pitch ratio (frequency multiplier on top of the
-			// root key), stored as raw little-endian bits. Reinterpret those bits
-			// as a float and keep it; emitted as SF2 tune generators below.
-			uint32_t tuneBits = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x24", tuneBits);
-
-			float tune;
-			memcpy(&tune, &tuneBits, sizeof(tune));
-			Insts[i].Notes[j].Tune = tune;
-
-			uint16_t note28 = static_cast<uint16_t>(Ctx.ReadFixLen(pos, 2));
-			Ctx.Analyse("Note 0x28", note28);
-			Insts[i].Notes[j].Word28 = note28;
-
-			Insts[i].Notes[j].Interpolation = Ctx.ReadFixLen(pos, 1);
-
-			if (!Ctx.Assert(pos, 0x0, Ctx.ReadFixLen(pos, 1))) { return false; }
-
-			uint32_t note2C = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x2C", note2C);
-			Insts[i].Notes[j].DataRef2C = note2C;
-
-			uint32_t note30 = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x30", note30);
-			Insts[i].Notes[j].DataRef30 = note30;
-
-			uint32_t note34 = Ctx.ReadFixLen(pos, 4);
-			Ctx.Analyse("Note 0x34", note34);
-			Insts[i].Notes[j].DataRef34 = note34;
-
-			Insts[i].Notes[j].Attack = Ctx.ReadFixLen(pos, 1);
-			Insts[i].Notes[j].Decay = Ctx.ReadFixLen(pos, 1);
-			Insts[i].Notes[j].Sustain = Ctx.ReadFixLen(pos, 1);
-			Insts[i].Notes[j].Hold = Ctx.ReadFixLen(pos, 1);
-			Insts[i].Notes[j].Release = Ctx.ReadFixLen(pos, 1);
-
-			if (!Ctx.Assert(pos, 0x0, Ctx.ReadFixLen(pos, 3))) { return false; }
 		}
 	}
 
@@ -549,8 +516,9 @@ bool Cbnk::Parse()
 	// linearly. Mark every read extent in a coverage map, then retain each maximal
 	// unread run that carries a non-zero byte (Serialize zero-fills the rest, and
 	// corpus-wide only ~1.5 KB across 5 banks is ever non-zero here). The extents
-	// use the same length rules Serialize writes by (NoteBodyLength /
-	// InstHeaderLength), so the two never disagree on where a body ends.
+	// come from the same descriptions Serialize writes by (PutNoteFields for a
+	// note, InstHeaderLength for an instrument), so the two never disagree on
+	// where a body ends.
 	std::vector<uint8_t> covered(static_cast<size_t>(Length), 0);
 
 	auto mark = [&](size_t offset, size_t length)
@@ -579,7 +547,7 @@ bool Cbnk::Parse()
 		{
 			if (note.Exists)
 			{
-				mark(note.BodyOffset, NoteBodyLength(note));
+				PutNoteFields(note, [&](size_t offset, uint32_t, size_t length) { mark(offset, length); });
 			}
 		}
 	}
@@ -612,6 +580,317 @@ bool Cbnk::Parse()
 		}
 
 		i = j;
+	}
+
+	return true;
+}
+
+// A key region, as the engine's VelocityRegion lookup reads it (Session 9 of
+// docs/NW4C-disasm-handoff.md): the note body is a reference (type, offset) to a
+// velocity table, and the table names the regions through references whose
+// offsets are relative to the table. Every observed note is a direct table (one
+// region) or a two-region range table, placed right after the reference.
+//
+// The .log keeps the labels and values it always had on such notes: the table's
+// first two words as "Note 0x08"/"Note 0x0C", a range table's references labelled
+// by their position (the old "Note 0x6001 0x10".."0x1C" for two regions), then the
+// first region's fields under the labels of the direct layout.
+bool Cbnk::ParseNote(CbnkNote& note)
+{
+	uint8_t* pos = SpanAt(Data, Length, note.BodyOffset, 8);
+
+	note.Id = Ctx.ReadFixLen(pos, 4);
+	note.VelTableOffset = Ctx.ReadFixLen(pos, 4);
+
+	uint64_t table = static_cast<uint64_t>(note.BodyOffset) + note.VelTableOffset;
+
+	pos = SpanAt(Data, Length, table, 8);
+
+	uint32_t word0 = Ctx.ReadFixLen(pos, 4);
+	Ctx.Analyse("Note 0x08", word0);
+
+	uint32_t word1 = Ctx.ReadFixLen(pos, 4);
+	Ctx.Analyse("Note 0x0C", word1);
+
+	uint64_t refs = table;
+	uint64_t count = 0;
+
+	switch (note.Id & 0xFFFF)
+	{
+		case 0x6000:
+		{
+			count = 1;
+
+			break;
+		}
+
+		case 0x6001:
+		{
+			count = word0;
+			refs = table + 4 + ((count + 3) & ~static_cast<uint64_t>(3));
+
+			break;
+		}
+
+		case 0x6002:
+		{
+			note.IndexMin = static_cast<uint8_t>(word0);
+			note.IndexMax = static_cast<uint8_t>(word0 >> 8);
+			count = note.IndexMax >= note.IndexMin ? note.IndexMax - note.IndexMin + 1u : 0u;
+			refs = table + 4;
+
+			break;
+		}
+
+		// Any other table type gives the engine's lookup no region, so it drops
+		// the note-on and plays the rest of the bank; this note is dropped the
+		// same way rather than refusing the bank. Its table bytes are left to the
+		// gap capture, so the round-trip still writes them back.
+		default:
+		{
+			ostringstream msg;
+			msg << "Note velocity table type 0x" << hex << uppercase << (note.Id & 0xFFFF) << " is not one the engine plays; note dropped";
+			Ctx.Warning(Data + note.BodyOffset, msg.str(), "unknown velocity table type (note dropped)");
+			note.Exists = false;
+
+			return true;
+		}
+	}
+
+	// A table that names no region gives the engine nothing to play for this key
+	// (its lookup returns no region and the note-on is dropped).
+	if (count == 0)
+	{
+		note.Exists = false;
+
+		return true;
+	}
+
+	// The whole reference list (and a range table's bound bytes) lies inside the
+	// bank, or the bank is damaged; checked once, before a count drives the loop.
+	SpanAt(Data, Length, refs, count * 8);
+
+	for (uint64_t r = 0; r < count; ++r)
+	{
+		CbnkVelRegion region;
+		uint64_t ref = refs + r * 8;
+
+		pos = Data + ref;
+		region.RefType = Ctx.ReadFixLen(pos, 4);
+		region.RefOffset = Ctx.ReadFixLen(pos, 4);
+
+		if ((note.Id & 0xFFFF) != 0x6000)
+		{
+			region.VelHigh = (note.Id & 0xFFFF) == 0x6001 ? Data[table + 4 + r] : static_cast<uint8_t>(note.IndexMin + r);
+
+			ostringstream tag;
+			tag << "Note 0x" << hex << uppercase << (note.Id & 0xFFFF) << " 0x" << (8 + (ref - table));
+			Ctx.Analyse(tag.str(), region.RefType);
+
+			tag.str("");
+			tag << "Note 0x" << hex << uppercase << (note.Id & 0xFFFF) << " 0x" << (8 + (ref - table) + 4);
+			Ctx.Analyse(tag.str(), region.RefOffset);
+		}
+
+		uint64_t at = table + region.RefOffset;
+		SpanAt(Data, Length, at, 8);
+		region.BodyOffset = static_cast<uint32_t>(at);
+
+		note.Regions.push_back(std::move(region));
+	}
+
+	for (size_t r = 0; r < note.Regions.size(); ++r)
+	{
+		if (!ParseVelRegion(note, note.Regions[r], r == 0))
+		{
+			return false;
+		}
+	}
+
+	const CbnkVelRegion& first = note.Regions[0];
+	note.CwavIndex = first.CwavIndex;
+	note.Flags = first.Flags;
+	note.RootKey = first.RootKey;
+	note.Volume = first.Volume;
+	note.Pan = first.Pan;
+	note.Tune = first.Tune;
+	note.Interpolation = first.Interpolation;
+	note.Attack = first.Attack;
+	note.Decay = first.Decay;
+	note.Sustain = first.Sustain;
+	note.Hold = first.Hold;
+	note.Release = first.Release;
+
+	return true;
+}
+
+// One velocity region, field by field as the engine's accessors read it: the slot
+// of a parameter is region + 8 + 4 * (the number of set flag bits below its bit),
+// and a parameter whose bit is clear takes the engine default. Only the primary
+// region resolves its sample (and gives the sample its root key), logs, and can
+// raise the sample warnings: the exporter and the player use it alone, so a later
+// region's fields change no output.
+bool Cbnk::ParseVelRegion(CbnkNote& note, CbnkVelRegion& region, bool primary)
+{
+	uint8_t* pos = Data + region.BodyOffset;
+
+	region.CwavIndex = Ctx.ReadFixLen(pos, 4);
+
+	if (primary)
+	{
+		uint32_t cwav = region.CwavIndex;
+
+		if (cwav < Cwavs.size())
+		{
+			note.Cwav = &Cwavs[cwav];
+		}
+		else if (!Cwavs.empty())
+		{
+			Ctx.Warning(pos - 4, "CWAV " + to_string(cwav) + " does not exist", "instrument notes referencing a missing sample (substituted the first sample)");
+
+			note.Cwav = &Cwavs[0];
+		}
+		else
+		{
+			// The bank has no samples at all, so there is nothing to substitute
+			// and the exporter dereferences Cwav. Fail this bank cleanly (the
+			// per-input handler isolates it) rather than deref an empty vector.
+			Ctx.Error(pos - 4, "a bank containing at least one sample", cwav);
+
+			return false;
+		}
+	}
+
+	region.Flags = Ctx.ReadFixLen(pos, 4);
+
+	if (primary)
+	{
+		Ctx.Analyse("Note 0x14", region.Flags);
+	}
+
+	// A bit the engine reads no parameter for still takes a slot, so the others
+	// stay where it puts them; its value is retained raw but means nothing here.
+	if ((region.Flags & ~EngineRegionFlags) != 0)
+	{
+		ostringstream flagsMsg;
+		flagsMsg << "note flags 0x" << hex << uppercase << region.Flags << " set parameters the engine does not read (mask 0x"
+			<< (region.Flags & ~EngineRegionFlags) << ")";
+
+		Ctx.Warning(pos - 4, flagsMsg.str(), "bank notes with a parameter the engine does not read (skipped)");
+	}
+
+	uint32_t slotCount = BitCount(region.Flags);
+	pos = SpanAt(Data, Length, static_cast<uint64_t>(region.BodyOffset) + 8, static_cast<uint64_t>(slotCount) * 4);
+
+	for (uint32_t k = 0; k < slotCount; ++k)
+	{
+		region.Slots.push_back(static_cast<uint32_t>(Ctx.ReadFixLen(pos, 4)));
+	}
+
+	auto slotIndex = [&](uint32_t bit) { return BitCount(region.Flags & ((1u << bit) - 1)); };
+	auto slot = [&](uint32_t bit) { return region.Slots[slotIndex(bit)]; };
+
+	if (region.HasParam(0))
+	{
+		region.RootKey = slot(0) & 0xFF;
+	}
+
+	if (primary)
+	{
+		note.Cwav->Key = region.RootKey;
+	}
+
+	if (region.HasParam(1))
+	{
+		region.Volume = slot(1) & 0xFF;
+	}
+
+	if (region.HasParam(2))
+	{
+		region.Pan = slot(2) & 0xFF;
+	}
+
+	// The pitch slot is an f32 ratio (frequency multiplier on top of the root
+	// key), stored as raw little-endian bits; emitted as SF2 tune generators.
+	if (region.HasParam(3))
+	{
+		uint32_t tuneBits = slot(3);
+
+		if (primary)
+		{
+			Ctx.Analyse("Note 0x24", tuneBits);
+		}
+
+		float tune;
+		memcpy(&tune, &tuneBits, sizeof(tune));
+		region.Tune = tune;
+	}
+
+	// The note parameters: ignore-note-off, key group, interpolation, and a pad
+	// byte the parser has always required to be zero.
+	if (region.HasParam(4))
+	{
+		uint32_t param = slot(4);
+
+		if (primary)
+		{
+			Ctx.Analyse("Note 0x28", static_cast<uint16_t>(param));
+		}
+
+		region.IgnoreNoteOff = static_cast<uint8_t>(param);
+		region.KeyGroup = static_cast<uint8_t>(param >> 8);
+		region.Interpolation = static_cast<uint8_t>(param >> 16);
+
+		uint8_t* padAt = Data + region.BodyOffset + 8 + slotIndex(4) * 4 + 3;
+
+		if (!Ctx.Assert(padAt, 0x0, static_cast<int32_t>(param >> 24))) { return false; }
+	}
+
+	// The envelope: the slot is an offset from the region to a reference, whose
+	// offset (relative to itself) names the curve. The fast path the engine takes
+	// for a flags word of exactly 0x21F reads the curve at region + 0x28 instead,
+	// where that layout puts it; the reference is still read and retained.
+	if (region.HasParam(9))
+	{
+		uint32_t field = slot(9);
+
+		if (primary)
+		{
+			Ctx.Analyse("Note 0x2C", field);
+		}
+
+		uint64_t refAt = static_cast<uint64_t>(region.BodyOffset) + field;
+		pos = SpanAt(Data, Length, refAt, 8);
+		region.EnvRefAt = static_cast<uint32_t>(refAt);
+
+		region.EnvRefType = Ctx.ReadFixLen(pos, 4);
+
+		if (primary)
+		{
+			Ctx.Analyse("Note 0x30", region.EnvRefType);
+		}
+
+		region.EnvRefOffset = Ctx.ReadFixLen(pos, 4);
+
+		if (primary)
+		{
+			Ctx.Analyse("Note 0x34", region.EnvRefOffset);
+		}
+
+		uint64_t curve = region.Flags == EngineRegionFlags
+			? static_cast<uint64_t>(region.BodyOffset) + 0x28
+			: refAt + region.EnvRefOffset;
+
+		pos = SpanAt(Data, Length, curve, 8);
+		region.EnvAt = static_cast<uint32_t>(curve);
+
+		region.Attack = Ctx.ReadFixLen(pos, 1);
+		region.Decay = Ctx.ReadFixLen(pos, 1);
+		region.Sustain = Ctx.ReadFixLen(pos, 1);
+		region.Hold = Ctx.ReadFixLen(pos, 1);
+		region.Release = Ctx.ReadFixLen(pos, 1);
+
+		if (!Ctx.Assert(pos, 0x0, Ctx.ReadFixLen(pos, 3))) { return false; }
 	}
 
 	return true;
@@ -1031,45 +1310,9 @@ vector<uint8_t> Cbnk::Serialize()
 				continue;
 			}
 
-			size_t q = note.BodyOffset;
-			put(q, note.Id, 4);
-			put(q + 4, 0x8, 4);
-			put(q + 8, note.Word08, 4);
-			put(q + 12, note.Word0C, 4);
-
-			size_t k = q + 16;
-
-			if (note.Id == 0x6001)
-			{
-				put(k, note.Word6001_10, 4); k += 4;
-				put(k, note.Word6001_14, 4); k += 4;
-				put(k, note.Word6001_18, 4); k += 4;
-				put(k, note.Word6001_1C, 4); k += 4;
-			}
-
-			put(k, note.CwavIndex, 4); k += 4;
-			put(k, note.Flags, 4); k += 4;
-			put(k, note.RootKey, 4); k += 4;
-			put(k, note.Volume, 4); k += 4;
-			put(k, note.Pan, 4); k += 4;
-
-			// Tune is the f32 pitch ratio stored as raw bits; copy the bits back out
-			// (no float arithmetic, so it round-trips exactly).
-			uint32_t tuneBits;
-			memcpy(&tuneBits, &note.Tune, sizeof(tuneBits));
-			put(k, tuneBits, 4); k += 4;
-
-			put(k, note.Word28, 2); k += 2;
-			out[k] = note.Interpolation; k += 2;   // interp byte + a zero pad byte
-			put(k, note.DataRef2C, 4); k += 4;
-			put(k, note.DataRef30, 4); k += 4;
-			put(k, note.DataRef34, 4); k += 4;
-			out[k++] = note.Attack;
-			out[k++] = note.Decay;
-			out[k++] = note.Sustain;
-			out[k++] = note.Hold;
-			out[k++] = note.Release;
-			// three trailing zero-pad bytes are already zero.
+			// The velocity table and every region it names, slot words raw (the f32
+			// pitch ratio is written from its bits, so it round-trips exactly).
+			PutNoteFields(note, [&](size_t offset, uint32_t value, size_t bytes) { put(offset, value, bytes); });
 		}
 	}
 

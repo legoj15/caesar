@@ -511,7 +511,44 @@ def build_cbnk_empty(info_offset=0x20, table_offsets=(16, 20)):
     return bytes(bank)
 
 
-def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None):
+def velocity_region(wave, flags=0x21F, key=60, volume=127, pan=64, adshr=(127, 127, 127, 0, 127)):
+    # One velocity region as the engine reads it: the wave-table index, the flags
+    # word, then one 32-bit slot per set flag bit in bit order -- bit 0 the
+    # original key, 1 the volume, 2 the pan, 3 the f32 pitch ratio (1.0 here), 4
+    # the note parameters (ignore-note-off, key group, interpolation, a zero pad;
+    # all zero here), 9 the envelope: an offset from the region's start to a
+    # reference (type 0, offset 8 relative to itself) right after the slots, and
+    # the five ADSHR bytes and three zero pad bytes it names. With flags 0x21F the
+    # reference lands at region + 0x20 and the curve at + 0x28, the layout of
+    # every observed region.
+    slots = bytearray()
+    if flags & 0x1:
+        slots += u32(key)
+    if flags & 0x2:
+        slots += u32(volume)
+    if flags & 0x4:
+        slots += u32(pan)
+    if flags & 0x8:
+        slots += struct.pack("<f", 1.0)
+    if flags & 0x10:
+        slots += u32(0)
+    region = bytearray(u32(wave) + u32(flags) + slots)
+    if flags & 0x200:
+        region += u32(len(region) + 4)                      # the envelope slot: where the reference sits
+        region += u32(0) + u32(8)                           # the reference: type 0, curve 8 bytes on
+        region += bytes(adshr) + bytes(3)
+    return bytes(region)
+
+
+def direct_note_body(region):
+    # A note body whose velocity table is direct: the reference to the table (type
+    # 0x6000, 8 bytes on), the table's one reference (0x5902, 8 bytes on), then the
+    # region, zero-padded to the 64 bytes every observed direct note takes.
+    body = u32(0x6000) + u32(0x8) + u32(0x5902) + u32(0x8) + region
+    return body + bytes(-len(body) % 0x40)
+
+
+def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None, note_bodies=None):
     # Cbnk::Parse, for a bank the player can sound: instrument i is a single-zone
     # instrument (type 0x6000, one zone over keys 0..127) playing wave i of the
     # first wave archive (wave wave_indices[i] of it, when given) at its own rate
@@ -519,7 +556,8 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None):
     # full volume, centred, with an instant attack and release and full sustain.
     # kit_keys, a dict {instrument index: key count}, makes those instruments
     # drum kits instead (type 0x6002, one zone a key over keys 0..count-1, every
-    # zone playing the instrument's wave).
+    # zone playing the instrument's wave). note_bodies, a dict {instrument index:
+    # bytes}, gives a single-zone instrument that note body instead.
     # The layout is the 0x20-byte header, the 24-byte INFO header at 0x20 (its
     # table offsets relative to INFO + 8), the wave table (a count, then one
     # (0x5000000 + wave-archive position, wave index) pair a wave), the
@@ -527,9 +565,11 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None):
     # the offset relative to the end of the INFO header), then each instrument:
     # its type, the 0x8 word, its note-table entries (0x5901, offset) -- a kit
     # first has the note count less one (a big-endian half-word) and a zero
-    # half-word -- and, past the entries, the 64-byte note bodies Parse reads
-    # field by field.
+    # half-word -- and, past the entries, the 64-byte note bodies: a reference
+    # (0x6000 direct table, 8 bytes on) to a velocity table that is one reference
+    # (0x5902, 8 bytes on) to one velocity region (velocity_region).
     kit_keys = kit_keys or {}
+    note_bodies = note_bodies or {}
     tables = bytearray()
     wave_table_off = len(tables) + 16          # relative to INFO + 8
     tables += u32(wave_count)
@@ -543,13 +583,7 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None):
     bodies = bytearray()
 
     def note_body(i):
-        body = u32(0x6000) + u32(0x8) + u32(0) + u32(0)            # note id, 0x8, words 0x08 and 0x0C
-        body += u32(i) + u32(0x21F)                                # the wave-table index, the flags
-        body += u32(60) + u32(127) + u32(64)                       # root key, volume, pan
-        body += struct.pack("<f", 1.0) + u16(0) + bytes([0, 0])    # tune, word 0x28, interpolation, 0
-        body += u32(0) + u32(0) + u32(0)                           # words 0x2C, 0x30, 0x34
-        body += bytes([127, 127, 127, 0, 127]) + bytes(3)          # attack, decay, sustain, hold, release
-        return body
+        return direct_note_body(velocity_region(i))
 
     for i in range(wave_count):
         tables += u32(0x5900) + u32(body_rel + len(bodies))
@@ -563,7 +597,7 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None):
                 bodies += note_body(i)
         else:
             bodies += u32(0x6000) + u32(0x8) + u32(0x5901) + u32(8)
-            bodies += note_body(i)
+            bodies += note_bodies.get(i) or note_body(i)
 
     info = bytearray(b"INFO")
     info += u32(0)                                  # chunk length, patched below
@@ -1610,6 +1644,26 @@ def build_kit_program_change():
                                   build_bcwar(waves), track_mask=0x1)
 
 
+def build_bank_note_flags_without_volume():
+    # Not a failure fixture: a bank of two instruments playing the same wave with
+    # the same parameters (root key 62, pan 30, a distinctive envelope). Instrument
+    # 0's region writes every parameter (flags 0x21F, the only flags word the
+    # corpus holds) with volume 127; instrument 1's leaves the volume out (flags
+    # 0x21D), so the engine plays its default, 127, and every later parameter sits
+    # one slot earlier -- the envelope reference at region + 0x1C, the curve at
+    # + 0x24, not the + 0x28 the 0x21F layout fixes. Both instruments must convert
+    # to the same SF2 zone (check_same_zones). The zero tail keeps a reader of the
+    # fixed 0x21F layout inside the bank, so it misreads instead of refusing.
+    adshr = (100, 90, 80, 10, 70)
+    full = velocity_region(0, flags=0x21F, key=62, volume=127, pan=30, adshr=adshr)
+    no_volume = velocity_region(0, flags=0x21D, key=62, pan=30, adshr=adshr)
+    waves = [build_cwav_pcm8(bytes([0x40, 0xC0]) * 32, sample_rate=32728, looped=True)]
+    bank = build_cbnk_instruments(2, wave_indices=[0, 0],
+                                  note_bodies={0: direct_note_body(full), 1: direct_note_body(no_volume)})
+    return build_playable_archive(build_cseq(bytes([0x81, 0x00, 0x3C, 0x64, 0x18, 0xFF])), bank,
+                                  build_bcwar(waves), track_mask=0x1)
+
+
 def build_direct_wsd_control():
     # Not a failure fixture: a wave sound file of the archive's own, one wave
     # sound that plays wave 0 of the archive's wave archive, named by one sound
@@ -2364,6 +2418,56 @@ def check_kit_reachable(out_dir, stem):
     return None
 
 
+def read_sf2_instrument_zones(path):
+    """{instrument name: [zone generators, each a sorted list of (operator, amount)]}
+    of a SoundFont, from the pdta inst/ibag/igen lists."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+    if data[:4] != b"RIFF" or data[8:12] != b"sfbk":
+        raise ValueError("not a SoundFont")
+    lists, pos = {}, 12
+    while pos + 8 <= len(data):
+        tag, size = data[pos:pos + 4], struct.unpack("<I", data[pos + 4:pos + 8])[0]
+        if tag == b"LIST" and data[pos + 8:pos + 12] == b"pdta":
+            at, end = pos + 12, pos + 8 + size
+            while at + 8 <= end:
+                name, length = data[at:at + 4], struct.unpack("<I", data[at + 4:at + 8])[0]
+                lists[name] = data[at + 8:at + 8 + length]
+                at += 8 + length + (length & 1)
+        pos += 8 + size + (size & 1)
+
+    def records(name, width):
+        blob = lists[name]
+        return [blob[i:i + width] for i in range(0, len(blob) - width + 1, width)]
+
+    insts = records(b"inst", 22)
+    bags = [struct.unpack("<HH", raw)[0] for raw in records(b"ibag", 4)]
+    gens = [struct.unpack("<Hh", raw) for raw in records(b"igen", 4)]
+    zones = {}
+    for k in range(len(insts) - 1):                         # the last record is EOI
+        name = insts[k][:20].split(b"\0", 1)[0].decode("latin-1")
+        first, last = struct.unpack("<H", insts[k][20:22])[0], struct.unpack("<H", insts[k + 1][20:22])[0]
+        zones[name] = [sorted(gens[bags[z]:bags[z + 1] if z + 1 < len(bags) else len(gens)])
+                       for z in range(first, last)]
+    return zones
+
+
+def check_same_zones(out_dir, stem):
+    """build_bank_note_flags_without_volume's two instruments carry the same zone
+    generators: the region that leaves the volume out converts like the one that
+    writes the engine's default for it."""
+    sf2 = os.path.join(out_dir, stem, "A", "A.sf2")
+    if not os.path.isfile(sf2):
+        return "%s was not written" % os.path.relpath(sf2, out_dir)
+    zones = read_sf2_instrument_zones(sf2)
+    full, no_volume = zones.get("0"), zones.get("1")
+    if not full or not no_volume:
+        return "the .sf2 lacks instrument 0 or 1 (has %s)" % sorted(zones)
+    if full != no_volume:
+        return "instrument 1 (flags 0x21D) converts to %s, instrument 0 (flags 0x21F) to %s" % (no_volume, full)
+    return None
+
+
 def check_wave_pcm(relative, samples, then=None):
     """A check that a written .wav (relative to -o) decodes to the given PCM8 wave,
     and that every path in `then` (also relative to -o) was written too."""
@@ -2676,6 +2780,9 @@ CASES = [
     Case("kit-program-change-off-the-drum-channel", "a program change to a drum kit from channel 0 reaches the kit's preset, not another instrument",
          build_kit_program_change, 0, r"\S", r"ERROR IN",
          check=check_kit_reachable),
+    Case("bank-note-flags-without-volume", "a bank note leaves its volume out (flags 0x21D): it converts like the note that writes the default",
+         build_bank_note_flags_without_volume, 0, r"\S", r"ERROR IN",
+         check=check_same_zones),
 
     Case("warc-symbol-dotdot", "a wave archive whose symbol is '..': everything it writes stays in the archive's folder",
          None, 0, r"\S", r"ERROR IN",

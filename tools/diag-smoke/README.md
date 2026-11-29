@@ -38,8 +38,12 @@ controls (`control`, `group-control`, `group-warc-id-collision`,
 `direct-war-control`, `direct-adpcm-control`, `bank-control`,
 `direct-seq-control`, `group-seq-control`) and
 `group-seq-warning-names-sequence` (which passes `-w` and exits 0) and
-`kit-program-change-off-the-drum-channel` (exits 0, output checked) must exit
-exactly 1 (never a crash) and print its marker.
+`kit-program-change-off-the-drum-channel` and `bank-note-flags-without-volume`
+(exit 0, output checked) must exit exactly 1 (never a crash) and print its
+marker. `bank-note-flags-without-volume` gives two instruments one sound, once
+with every note parameter written (flags `0x21F`) and once with the volume left
+out (flags `0x21D`, so the later parameters and the envelope sit elsewhere); the
+two must convert to the same SF2 zone.
 
 `bank-control` swaps the stub for a whole bank with no samples and no
 instruments (`build_cbnk_empty`), which parses, converts and re-serialises.
@@ -137,8 +141,10 @@ player such as FluidSynth fell back to instrument 0.
 The `standalone-*` fixtures are not archives: each is one child file given
 to caesar alone (`ext` in the case row is its name suffix; main routes by the
 file's magic, never its name, and `ExtractChild` in `src/Standalone.cpp` does the
-rest). They are the only fixtures with an output check (`check`, run once the exit
-code and marker pass: it reads what landed under `-o`). The checks for a wave
+rest). They carry an output check (`check`, run once the exit code and marker
+pass: it reads what landed under `-o`), as do many archive fixtures (the name
+collision and unsafe-name ones, and the playable ones such as
+`bank-note-flags-without-volume`). The checks for a wave
 archive and a group look for files of each type under the folder named for the
 input, not for the names the archive format gives the files inside.
 `standalone-cwav-ima` is the one that pins bytes: a codec-3 wave (`build_cwav_ima(IMA_CODES)`) whose
