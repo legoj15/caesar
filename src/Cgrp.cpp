@@ -416,7 +416,10 @@ bool Cgrp::Export()
 				// Cgrp::Cbnks and is freed in ~Cgrp before Cgrp::Data, so the borrow
 				// is safe even though its conversion is deferred to later in this
 				// same Export call.
-				Cbnks.push_back(new Cbnk(bankFile, pos, cbnkLength, Cwars, Opts, Ctx));
+				// A standalone group has no wave-archive table behind it (Standalone),
+				// so its banks are built without one: their sample indices are then
+				// neither checked nor resolved.
+				Cbnks.push_back(new Cbnk(bankFile, pos, cbnkLength, Standalone ? nullptr : Cwars, Opts, Ctx));
 
 				break;
 			}
@@ -470,7 +473,22 @@ bool Cgrp::Export()
 		// convention below). Deferred to this loop exactly as the old single
 		// Convert() was, so the group's per-file interleave is unchanged; the parse
 		// model now survives into Export instead of living in Convert's locals.
-		if (!Cbnks[i]->Parse() || !Cbnks[i]->Export())
+		if (!Cbnks[i]->Parse())
+		{
+			return false;
+		}
+
+		if (Standalone)
+		{
+			// The bank is a valid file, written out above; what it cannot be is
+			// converted, for want of the archive's wave-archive table (see the member).
+			Ctx.Warning(Cbnks[i]->Data, "bank " + path(Cbnks[i]->FileName).filename().string() + " not converted: its samples are named by its archive's wave-archive table, which a standalone group does not carry",
+				"banks not converted (a standalone group has no wave-archive table to resolve their samples)");
+
+			continue;
+		}
+
+		if (!Cbnks[i]->Export())
 		{
 			return false;
 		}

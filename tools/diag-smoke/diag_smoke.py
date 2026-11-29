@@ -187,6 +187,123 @@ def build_cwav_dsp_adpcm(sample_count, frames=ADPCM_FRAMES, sample_rate=16384, c
     return bytes(wav)
 
 
+def build_cwav_ima(codes, start_predictor=0, start_step_index=88, sample_rate=16000):
+    # Cwav::Parse, codec 3 (IMA-ADPCM), mono, one-shot. The header and INFO prefix
+    # are the DSP-ADPCM wave's with the codec byte 3; the channel record is the
+    # same four words with the ADPCM type 0x0301, and the 8-byte block its offset
+    # names holds twice (starting context, loop context) a signed predictor
+    # half-word, a step-index byte and a padding byte. DATA holds the 4-bit codes
+    # two to a byte, the FIRST code in the LOW nibble. `codes` is one code (0-15)
+    # per sample; it must be even in length so no byte carries an unused nibble.
+    if len(codes) % 2 != 0 or any(not 0 <= code <= 15 for code in codes):
+        raise HarnessError("IMA codes must be an even-length list of 4-bit values")
+
+    info_off = 0x40
+    data = bytes(codes[i] | (codes[i + 1] << 4) for i in range(0, len(codes), 2))
+
+    info = bytearray(b"INFO")
+    info += u32(0)  # block length, patched once the padding is known
+    info += bytes([3, 0]) + u16(0)
+    info += u32(sample_rate) + u32(0) + u32(len(codes)) + u32(0)
+    info += u16(1) + u16(0)
+    info += u32(0x7100) + u32(0xC)
+    info += u32(0x1F00) + u32(0) + u32(0x0301) + u32(16)
+    info += struct.pack("<h", start_predictor) + bytes([start_step_index, 0])
+    info += struct.pack("<h", 0) + bytes([0, 0])
+    pad32(info)
+    info[4:8] = u32(len(info))
+
+    data_off = info_off + len(info)
+    data_len = 8 + len(data)
+
+    wav = bytearray(b"CWAV")
+    wav += b"\xFF\xFE" + u16(0x40)
+    wav += u32(0x02010000) + u32(data_off + data_len) + u32(2)
+    wav += u32(0x7000) + u32(info_off) + u32(len(info))
+    wav += u32(0x7001) + u32(data_off) + u32(data_len)
+    wav += b"\0" * (info_off - len(wav))
+    wav += info
+    wav += b"DATA" + u32(data_len) + data
+
+    return bytes(wav)
+
+
+def ima_descent(count, phase=0):
+    # Codes 0-3 and their sign-bit twins 8-11 in turn. Every one of them moves the
+    # step index DOWN by one, so `count` of them walk the index down `count` places
+    # while the predictor swings by a different mix of the step's shifted copies.
+    cycle = [0, 8, 1, 9, 2, 10, 3, 11]
+    return [cycle[(i + phase) % 8] for i in range(count)]
+
+
+# The codes of the IMA wave below, chosen so that one decode touches every entry
+# of both decoder tables and both kinds of clamp. It starts at step index 88 (the
+# largest step) with a predictor of 0, and walks:
+#   1. 89 codes down from index 88 to 0: every step size is decoded once, by the
+#      small codes (step/8 plus shifted copies), and the index sits at 0 after.
+#   2. the three-fold climb 15,7,14,6,13,5,12,4 (index moves +8,+8,+6,+6,+4,+4,
+#      +2,+2): every adjustment entry above 3, the index clamped at 88 early in
+#      the last pass.
+#   3. 88 codes down to index 0 again.
+#   4. 22 pairs of 4,12 (each moves the index up by two): from index 0 these decode
+#      every EVEN step size with the code that adds the whole step; the index ends
+#      at 88. Then four codes (5,13,6,14) that stay clamped at 88.
+#   5. 87 codes down to index 1, then 22 more pairs of 4,12: every ODD step size,
+#      decoded with the whole-step code.
+#   6. eight codes of 7 then eight of 15: the predictor driven into +32767 and
+#      then -32768, each clamped.
+#   7. ten codes of 0 as a tail.
+# The sign-bit codes keep the predictor near the middle of its range for steps 1-5,
+# which is what lets a change of one in any step size show in the output: a
+# predictor stuck on a rail would hide it. Checked offline against a reference
+# decoder with each of the 89 step sizes and 16 adjustments changed by one, either
+# way: every change moves the decode.
+IMA_CODES = (
+    ima_descent(89)
+    + [15, 7, 14, 6, 13, 5, 12, 4] * 3
+    + ima_descent(88, 3)
+    + [4, 12] * 22
+    + [5, 13, 6, 14]
+    + ima_descent(87)
+    + [4, 12] * 22
+    + [7] * 8 + [15] * 8
+    + [0] * 10
+)
+
+# The int16 samples that wave decodes to, little-endian, as written by
+# `vgmstream-cli -i` (r2023, the decoder this one was checked against) on the
+# file build_cwav_ima(IMA_CODES) produces: not caesar's own output, so a decoder
+# change cannot move it. 406 samples.
+IMA_EXPECTED_PCM = bytes.fromhex(
+    "ff0f73011f290f05b53b070a4249c70f3e177510f6222412a22b7614f4312517"
+    "a01a761717203f18222453191527931a321cb81abe1e161ba220971b01222d1c"
+    "ef1c3f1c1f1e6b1c011fa81ca61fee1c481df61cd51d091d3d1e251d8a1e471d"
+    "711d4b1db21d541de31d611d061e701d831d721da21d771db91d7d1dca1d841d"
+    "8d1d851d9b1d881da71d8c1daf1d901d941d911d9b1d921d9f1d931da21d941d"
+    "961d951d991d951d9b1d951d9c1d951d951d8a1da81d711dd21d401d171e151d"
+    "4e1ed71b24214a17bc28940ee234ff06853e8bceff7f02b0ff7f02d0ff7f01f0"
+    "ff7f0150ff7fdf3dff7f7d336c3d6434064da1368f58b739f860483dea41b43d"
+    "3149bf3e934e30407f52db4104440d4269478b42ed493843c14bfd43ff441544"
+    "94464e44bf479e449948fa44724505452f462045bb46464522477345ab457845"
+    "02468445434696457246aa45c445ad45ed45b3450b46ba452046c445d045c545"
+    "e345c845f145cc45fa45cf45d445cf45dc45d045e245d145e645d445d645d445"
+    "da45d445dc45d545df45d745d845d745da45e145d745e345d545e745d245eb45"
+    "cc45f245c445fc45b9450b46a84520468e453e4669456b463245ad46e2440d47"
+    "6d449b47c2436a48c8429a495a41564b423fe04d2f3c9651b03707571b31fe5e"
+    "7827a86a5c19bb7bb404ff7f02d0ff7f02b001c075b121d911b5b7eb09ba44f9"
+    "c9bf40c777c0f8d226c2a4db78c4f6e127c7a2ca78c719d041c824d455c917d7"
+    "95ca34ccbacac0ce18cba4d099cb03d22fccf1cc41cc21ce6dcc03cfaacca8cf"
+    "f0cc4acdf8ccd7cd0bcd3fce27cd8cce49cd73cd4dcdb4cd56cde5cd63cd08ce"
+    "72cd85cd74cda4cd79cdbbcd7fcdcccd86cd8fcd87cd9dcd8acda9cd8ecdb1cd"
+    "92cd96cd93cd9dcd94cda1cd95cda4cd96cd98cd97cd9bcd97cd9dcd97cd9ecd"
+    "a7cd9ccda9cd9acdadcd96cdb2cd90cdb9cd87cdc4cd7acdd4cd67cdebcd4bcd"
+    "0dce22cd3ecee5cc86ce8dccf1ce0dcc8ccf51cb70d03dcabdd1a9c8a4d35ac6"
+    "6fd6fac285da07be80e0c9b643e92fac17f6aa9cde08f085ec75ff7fff7fff7f"
+    "ff7fff7fff7fff7f03900080008000800080008000800080ff8f8b9ec4abc9b7"
+    "b7c2a6ccaed5e4dd5be524ec"
+)
+
+
 # The commands of a synthetic sequence, in the plain command map Cseq::Parse reads:
 # a note is a key, a velocity and a variable-length note length; 0x80 is a rest
 # (one variable-length argument); 0xB1 is the envelope-hold override with one
@@ -1098,6 +1215,104 @@ def build_missing_file():
 
 
 # ---------------------------------------------------------------------------
+# Standalone child files: a .bcwav, .bcwar, .bcbnk, .bcseq or .bcgrp given to
+# caesar on its own, with no archive around it. main sniffs the magic (never the
+# name) and ExtractChild converts it. Each fixture's `ext` is the file's name
+# suffix and its `check` looks at what was written under -o.
+# ---------------------------------------------------------------------------
+
+
+def build_standalone_cwav_ima():
+    # ExtractChild -> Cwav::Parse/ExportWav on a codec-3 wave. The one fixture whose
+    # output bytes are pinned: the 16-bit PCM must equal IMA_EXPECTED_PCM, which came
+    # from vgmstream, not from caesar (see IMA_CODES).
+    return build_cwav_ima(IMA_CODES)
+
+
+def build_standalone_cwav_adpcm_offset_outside():
+    # The channel record's ADPCM-block offset (0x74: the record sits at 0x68, the
+    # word is its fourth) names a place far outside the file. Cwav::Parse reads the
+    # block through its own buffer's bounds check, reached through ExtractChild.
+    data = bytearray(build_cwav_ima(IMA_CODES))
+    put32(data, 0x74, 0x10000000)
+    return bytes(data)
+
+
+def build_standalone_cwar():
+    # ExtractChild -> Cwar::Parse/Export: a wave archive of one PCM8 wave.
+    return build_bcwar([build_cwav_pcm8()])
+
+
+def build_standalone_cseq():
+    # ExtractChild -> Cseq::Parse/Export from the top of the data, no bank.
+    return build_cseq()
+
+
+def build_standalone_cbnk_empty():
+    # A bank that names no sample needs no wave archive, so ExtractChild converts it.
+    return build_cbnk_empty()
+
+
+def build_standalone_cbnk_samples():
+    # A bank whose two samples are named by index into an archive's wave-archive
+    # table, which a lone file does not have: ExtractChild refuses it.
+    return build_cbnk_instruments(2)
+
+
+def build_standalone_cgrp():
+    # ExtractChild -> Cgrp::Parse/Export in standalone mode: a wave archive, a bank
+    # with a sample and a sequence. The wave archive and sequence convert; the
+    # bank is written out and parsed but not converted (no wave-archive table).
+    return build_bcgrp([
+        (1, build_bcwar([build_cwav_pcm8()])),
+        (2, build_cbnk_instruments(1)),
+        (GROUP_SEQUENCE_FILE_ID, build_cseq()),
+    ])[0]
+
+
+def read_wav_pcm(path):
+    """(channels, rate, sample width, PCM bytes) of a RIFF/WAVE file."""
+    import wave
+
+    with wave.open(path, "rb") as handle:
+        return (handle.getnchannels(), handle.getframerate(), handle.getsampwidth(),
+                handle.readframes(handle.getnframes()))
+
+
+def check_ima_pcm(out_dir, stem):
+    wav = os.path.join(out_dir, stem + ".wav")
+    if not os.path.isfile(wav):
+        return "no %s.wav was written" % stem
+    channels, rate, width, pcm = read_wav_pcm(wav)
+    if (channels, rate, width) != (1, 16000, 2):
+        return "wrong format: %d channel(s), %d Hz, %d-byte samples" % (channels, rate, width)
+    if pcm != IMA_EXPECTED_PCM:
+        first = next((i for i in range(min(len(pcm), len(IMA_EXPECTED_PCM)))
+                      if pcm[i] != IMA_EXPECTED_PCM[i]), min(len(pcm), len(IMA_EXPECTED_PCM)))
+        return "PCM differs from the pinned decode (%d vs %d bytes, first difference at byte %d)" % (
+            len(pcm), len(IMA_EXPECTED_PCM), first)
+    return None
+
+
+def check_written(*relative):
+    """A check that every path (relative to -o, with {stem} filled in) exists."""
+    def check(out_dir, stem):
+        missing = [rel for rel in relative
+                   if not os.path.isfile(os.path.join(out_dir, rel.format(stem=stem)))]
+        return "not written: " + ", ".join(missing) if missing else None
+    return check
+
+
+def check_not_written(*relative):
+    """A check that none of the paths exists (a refusal must leave no output)."""
+    def check(out_dir, stem):
+        present = [rel for rel in relative
+                   if os.path.exists(os.path.join(out_dir, rel.format(stem=stem)))]
+        return "written despite the refusal: " + ", ".join(present) if present else None
+    return check
+
+
+# ---------------------------------------------------------------------------
 # The fixture table. `marker` is a regex searched in stdout + stderr; `forbid`
 # (control only) must NOT appear. Markers are the family markers the code
 # prints, not whole messages:
@@ -1111,10 +1326,12 @@ def build_missing_file():
 # `args` go to caesar before the fixture path (-w must precede it). `tool_markers`
 # maps one of the other programs' modes ("--verify" for caesar-roundtrip) to a
 # regex its output must carry on this fixture; every other run asserts only that
-# the program ends on its own.
+# the program ends on its own. `ext` is the fixture's file-name suffix (a standalone
+# child file is not a .bcsar); `check(out_dir, stem)` looks at what was written under
+# -o once the exit code and marker have passed, and returns None or a reason it failed.
 Case = collections.namedtuple(
-    "Case", "name mechanism build expect_exit marker forbid args tool_markers",
-    defaults=((), {}),
+    "Case", "name mechanism build expect_exit marker forbid args tool_markers ext check",
+    defaults=((), {}, ".bcsar", None),
 )
 
 CASES = [
@@ -1182,6 +1399,33 @@ CASES = [
          build_group_seq_control, 0, r"\S", r"ERROR IN"),
     Case("group-seq-warning-names-sequence", "-w: a warning from a group's sequence names the sequence, not a wave archive",
          build_group_seq_warning, 0, r"WARNING IN\s+SEQ_7\.bcseq", r"ERROR IN", args=("-w",)),
+    Case("standalone-cwav-ima", "a loose IMA-ADPCM .bcwav converts to the PCM vgmstream decodes",
+         build_standalone_cwav_ima, 0, r"\S", r"ERROR IN",
+         ext=".imaadpcm.bcwav", check=check_ima_pcm),
+    Case("standalone-cwav-adpcm-offset-outside", "a loose .bcwav whose ADPCM-block offset is outside the file",
+         build_standalone_cwav_adpcm_offset_outside, 1, r"archive damaged", None,
+         ext=".bcwav", check=check_not_written("{stem}.wav")),
+    Case("standalone-cwar", "a loose .bcwar's waves are written into a folder named for it",
+         build_standalone_cwar, 0, r"\S", r"ERROR IN",
+         ext=".bcwar", check=check_written("{stem}/0.bcwav", "{stem}/0.wav")),
+    Case("standalone-cseq", "a loose .bcseq converts to a .mid under -o",
+         build_standalone_cseq, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_written("{stem}.mid")),
+    Case("standalone-cbnk-empty", "a loose .bcbnk that names no sample converts to a .sf2",
+         build_standalone_cbnk_empty, 0, r"\S", r"ERROR IN",
+         ext=".bcbnk", check=check_written("{stem}.sf2")),
+    Case("standalone-cbnk-samples", "a loose .bcbnk that names samples is refused, with no output",
+         build_standalone_cbnk_samples, 1, r"MESSAGE", None,
+         ext=".bcbnk", check=check_not_written("{stem}.sf2")),
+    Case("standalone-cgrp", "a loose .bcgrp extracts its waves and sequence; its bank is written but not converted",
+         build_standalone_cgrp, 0, r"\S", r"ERROR IN",
+         ext=".bcgrp",
+         check=lambda out_dir, stem: (
+             check_written("{stem}/WARC_1/0.wav", "{stem}/BANK_2/BANK_2.bcbnk", "{stem}/SEQ_7.mid")(out_dir, stem)
+             or check_not_written("{stem}/BANK_2/BANK_2.sf2")(out_dir, stem))),
+    Case("standalone-cgrp-bank-notice", "the bank a loose group could not convert is reported in the default notice",
+         build_standalone_cgrp, 0, r"content skipped or approximated", r"ERROR IN",
+         ext=".bcgrp"),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -1199,7 +1443,7 @@ def run_case(case, caesar, work, out_dir):
 
     The path is None for a fixture that writes no file (the missing-file case).
     """
-    fixture = os.path.join(work, "fixtures", case.name + ".bcsar")
+    fixture = os.path.join(work, "fixtures", case.name + case.ext)
     data = case.build()
     if data is not None:
         with open(fixture, "wb") as handle:
@@ -1241,10 +1485,21 @@ def run_case(case, caesar, work, out_dir):
     else:
         exit_label = "%d" % proc.returncode
 
-    passed = exit_ok and marker_found and not forbidden
+    # What the run wrote, once it has otherwise passed: a standalone child's check
+    # reads the files under -o. The stem is the fixture's name less its last
+    # extension, which is what ExtractChild names its outputs by.
+    output_problem = None
+    if exit_ok and marker_found and not forbidden and case.check is not None:
+        output_problem = case.check(out_dir, os.path.splitext(os.path.basename(fixture))[0])
+        if output_problem is not None:
+            combined += "\nOUTPUT CHECK FAILED: " + output_problem
+
+    passed = exit_ok and marker_found and not forbidden and output_problem is None
     marker_label = "found" if marker_found else "MISSING"
     if forbidden:
         marker_label += ",forbidden-text-present"
+    if output_problem is not None:
+        marker_label += ",OUTPUT-WRONG"
     line = "%s %-26s exit=%s (want %d)  marker=%s  %s" % (
         "PASS" if passed else "FAIL", case.name, exit_label,
         case.expect_exit, marker_label, case.mechanism)

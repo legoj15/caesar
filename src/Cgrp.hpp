@@ -62,6 +62,13 @@ struct Cgrp
 	std::map<int, std::string> NamesFromCsar;
 	Options Opts;
 
+	// True when the group is a file converted on its own rather than a member of
+	// an archive (Standalone.hpp). A bank's samples are named by index into the
+	// ARCHIVE's wave-archive table, which a lone group does not have, so its banks
+	// are dumped and parsed but not converted, and a notice says so; everything
+	// else in the group extracts as it does inside an archive. Set before Export.
+	bool Standalone = false;
+
 	// --- Retained parse model ---
 	//
 	// Header words read and discarded before the split, retained for the stage-1

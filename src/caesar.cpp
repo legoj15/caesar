@@ -2,6 +2,7 @@
 #include "Common.hpp"
 #include "Csar.hpp"
 #include "Options.hpp"
+#include "Standalone.hpp"
 
 #include <cstring>
 #include <exception>
@@ -132,11 +133,27 @@ int main(int argc, char* argv[])
 			// partial parse cannot leak into the next input.
 			try
 			{
-				Csar csar(argv[i], opts, ctx);
+				// A file whose magic is a child format's (a loose .bcwav, .bcwar,
+				// .bcbnk, .bcseq or .bcgrp) is converted on its own; anything else,
+				// an archive or a file that is not one, takes the archive path and
+				// is reported by it exactly as before.
+				ChildKind child = SniffChild(argv[i]);
 
-				if (!csar.Extract(outputDir))
+				if (child != ChildKind::None)
 				{
-					exitCode = 1;
+					if (!ExtractChild(child, argv[i], opts, ctx, outputDir))
+					{
+						exitCode = 1;
+					}
+				}
+				else
+				{
+					Csar csar(argv[i], opts, ctx);
+
+					if (!csar.Extract(outputDir))
+					{
+						exitCode = 1;
+					}
 				}
 			}
 			catch (const exception& e)

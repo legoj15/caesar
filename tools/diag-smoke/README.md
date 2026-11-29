@@ -123,6 +123,27 @@ the second fixture's sequence holds a command the exporter cannot render, so
 never parses a sequence's bytes (only playing or tracing one does, and that needs
 a real bank), so neither sequence fixture says anything about the player.
 
+The `standalone-*` fixtures are not archives: each is one child file given
+to caesar alone (`ext` in the case row is its name suffix; main routes by the
+file's magic, never its name, and `ExtractChild` in `src/Standalone.cpp` does the
+rest). They are the only fixtures with an output check (`check`, run once the exit
+code and marker pass: it reads what landed under `-o`). `standalone-cwav-ima` is
+the one that pins bytes: a codec-3 wave (`build_cwav_ima(IMA_CODES)`) whose
+codes visit all 89 step sizes, every index adjustment and both predictor rails,
+converted and compared with `IMA_EXPECTED_PCM`, a literal that came from
+`vgmstream-cli -i` (r2023) on the same file and equals a textbook reference
+decoder, so it does not move with caesar's decoder. Changing any one step size or
+adjustment by one, or the nibble order, the predictor clamp, the `step/8` term or
+the starting step index, fails it (the mutation run is in the HISTORY entry for
+#59). To change the codes or the rate, regenerate the literal the same way: build
+the file, decode it with vgmstream, cross-check against a reference, paste the
+hex. `standalone-cwar`, `-cseq` and `-cbnk-empty` check that each format converts;
+`-cbnk-samples` that a bank naming samples is refused (nonzero exit, no `.sf2`);
+`-cgrp` and `-cgrp-bank-notice` that a loose group extracts its waves and sequence,
+writes its bank out unconverted, and says so in the default notice;
+`-cwav-adpcm-offset-outside` that a damaged loose wave stops at the bounds check.
+All of them fail on a build without the loose-file route.
+
 ## The crash check
 
 With `--roundtrip` and `--play` every fixture that was written is also given to
@@ -180,6 +201,8 @@ failure mechanism still fail cleanly with the right family".
    and landmark, not a line number).
 2. Add a `Case(...)` row to `CASES` with the expected exit code and a marker
    regex. Use a family marker the code prints, not a whole message.
+   A loose child file (not an archive) also sets `ext`; to look at what it wrote
+   under `-o`, give it a `check(out_dir, stem)` that returns None or a reason.
 3. Run the script with `-v` against a fresh build and read the fixture's output:
    confirm it failed at the landmark you aimed at, not earlier.
 4. Keep it honest: if a fixture exposes a crash or a wrong exit code in caesar,

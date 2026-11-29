@@ -26,6 +26,29 @@ House rules:
 
 ### Added
 
+- **caesar converts a loose `.bcwav`, `.bcwar`, `.bcseq`, `.bcgrp` or `.bcbnk`
+  given as input (#59).** The file's first four bytes pick the reader, never
+  its name, so the wave files and extracted trees of a game work without an
+  archive around them; the IMA-ADPCM waves, which only ever exist loose, are
+  now reachable from the command line. A wave writes `<name>.wav`, a sequence
+  `<name>.mid` (from the top of its data, with no bank, as a group's sequence
+  does), a wave archive a folder `<name>/` of `<n>.bcwav` and `<n>.wav`, a group
+  a folder `<name>/` laid out as inside an archive. A bank is converted only if
+  it names no sample; otherwise it is refused with a one-line reason (its
+  samples are named by index into its archive's wave-archive table), and a
+  loose group's banks are written out as `.bcbnk` and reported in the default
+  notice instead of converted. No `.log` is written for a loose file. Every
+  archive input is output-identical, console included; only inputs that were
+  rejected with a wrong-magic error before now produce output.
+
+- **`tools/diag-smoke` pins the IMA-ADPCM decode.** A synthetic IMA wave that
+  touches every step size, every index adjustment and both clamps is converted
+  as a loose file and its PCM compared with a literal taken from
+  `vgmstream-cli` (not from caesar); changing any step size or adjustment by
+  one, or the nibble order, fails it. Further loose-file fixtures cover the
+  routing of each child format and the bank refusal. Tooling only;
+  output-identical.
+
 - **Render goldens pin the portamento duration and pitch-LFO depth laws.**
   `tools/play-goldens` gains `porta-deamon` and `lfo-magic`; reverting either
   law now fails its golden and no other. Tooling only; output-identical.

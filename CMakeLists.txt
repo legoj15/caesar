@@ -112,6 +112,7 @@ add_library(caesar_core STATIC
     src/Csar.cpp
     src/Cseq.cpp
     src/SeqVm.cpp
+    src/Standalone.cpp
     src/Cwar.cpp
     src/Cwav.cpp)
 
