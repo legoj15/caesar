@@ -19,7 +19,12 @@ The cases:
   a  note-wait on: a zero-length note, then a timed note, then Fin;
   b  the same with note-wait off (nothing waits, the Fin releases the note);
   c  track 0 parks on a zero-length note while track 1, opened first, plays on;
-  d  track 0 parks on a looped wave for good while track 1 plays and ends.
+  d  track 0 parks on a looped wave for good while track 1 plays and ends;
+  e  tie on: a zero-length note on a one-shot, then Fin (the tie region has no
+     length until the player's wait gives it one; its length is the player's
+     own gate for the note);
+  f  tie on: a zero-length note on a looped wave in an endless loop (the shape
+     of Ibiza_Sound SEQ_SE_NINJA_KAGEBASHIRI, once a silent .mid, #61).
 
 Exit codes: 0 every case passed, 1 a case failed, 2 the check could not run.
 Standard library only.
@@ -66,6 +71,14 @@ def program(index):
 
 def note_wait(on):
     return bytes([0xC7, 1 if on else 0])
+
+
+def tie(on):
+    return bytes([0xC8, 1 if on else 0])
+
+
+LOOP_START = bytes([0xD4, 0])       # count 0: forever
+LOOP_END = bytes([0xFC])
 
 
 def open_track(track, offset):
@@ -148,14 +161,28 @@ def midi_note_spans(data):
 
 
 def trace_notes(play, archive):
+    """(notes, gates): the player's notes as (track, tick, key), and each note's
+    gate in ticks (the player's own note length, from the trace's gate_s column
+    at the default 120 BPM) keyed the same way."""
     run = subprocess.run([play, '--trace', str(archive)], capture_output=True)
     if run.returncode != 0:
         raise RuntimeError('caesar-play --trace exited %d: %s' % (
             run.returncode, run.stderr.decode('utf-8', 'replace').strip()))
-    seqs = mtc.read_trace(run.stdout.decode('utf-8', 'replace'))
+    text = run.stdout.decode('utf-8', 'replace')
+    seqs = mtc.read_trace(text)
     if len(seqs) != 1:
         raise RuntimeError('the trace lists %d sequences, not one' % len(seqs))
-    return seqs[0]['notes']
+    gates, header = {}, None
+    for line in text.splitlines():
+        if not line or line.startswith('#'):
+            continue
+        cells = line.split(chr(9))
+        if header is None:
+            header = {name: i for i, name in enumerate(cells)}
+            continue
+        key = (int(cells[header['track']]), int(cells[header['tick']]), int(cells[header['key']]))
+        gates[key] = round(float(cells[header['gate_s']]) * TIMEBASE * 2)
+    return seqs[0]['notes'], gates
 
 
 def tick_of(notes, track, key):
@@ -166,18 +193,24 @@ def tick_of(notes, track, key):
 CASES = [
     ('a', 'note-wait on: a zero-length note, then a timed note',
      lambda: assemble(lambda _: note(60, 0) + note(62, 24) + FIN),
-     lambda tr: (tick_of(tr, 0, 62) + 24) if tick_of(tr, 0, 62) is not None else None),
+     lambda tr, g: (tick_of(tr, 0, 62) + 24) if tick_of(tr, 0, 62) is not None else None),
     ('b', 'note-wait off: the same, released by the Fin 30 ticks on',
      lambda: assemble(lambda _: note_wait(False) + note(60, 0) + note(62, 24) + rest(30) + FIN),
-     lambda tr: 30),
+     lambda tr, g: 30),
     ('c', 'track 0 parks while track 1, opened first, plays on',
      lambda: assemble(lambda t1: open_track(1, t1) + note(60, 0) + note(62, 12) + FIN,
                       note(64, 6) + note(65, 6) + note(67, 6) + note(69, 6) + FIN),
-     lambda tr: (tick_of(tr, 0, 62) + 12) if tick_of(tr, 0, 62) is not None else None),
+     lambda tr, g: (tick_of(tr, 0, 62) + 12) if tick_of(tr, 0, 62) is not None else None),
     ('d', 'track 0 parks for good on a looped wave while track 1 plays and ends',
      lambda: assemble(lambda t1: open_track(1, t1) + program(1) + note(60, 0) + note(62, 12) + FIN,
                       note(64, 6) + note(65, 6) + note(67, 6) + note(69, 6) + FIN),
-     lambda tr: 4 * TIMEBASE),
+     lambda tr, g: 4 * TIMEBASE),
+    ('e', 'tie on: a zero-length note on a one-shot, then Fin',
+     lambda: assemble(lambda _: tie(True) + note(60, 0) + FIN),
+     lambda tr, g: g.get((0, 0, 60))),
+    ('f', 'tie on: a zero-length note on a looped wave, in an endless loop',
+     lambda: assemble(lambda _: tie(True) + program(1) + LOOP_START + note(60, 0) + LOOP_END + FIN),
+     lambda tr, g: 4 * TIMEBASE),
 ]
 
 
@@ -200,11 +233,11 @@ def run_case(case, caesar, play, work, verbose):
     if row['verdict'] != 'match':
         problems.append('verdict %s (%s)' % (row['verdict'], mtc.sequence_line(row).strip()))
 
-    traced = trace_notes(play, archive)
+    traced, gates = trace_notes(play, archive)
     mid = folder / 'out' / archive.stem / 'A' / 'A.mid'
     spans = midi_note_spans(mid.read_bytes())
     zero = [s for s in spans if s[0] == 0 and s[3] == 60]
-    want = expected_length(traced)
+    want = expected_length(traced, gates)
     if len(zero) != 1:
         problems.append('the .mid has %d notes of key 60 on track 0, not one' % len(zero))
     elif want is None:
@@ -218,7 +251,7 @@ def run_case(case, caesar, play, work, verbose):
         elif got != want:
             problems.append('zero-length note written %d ticks long; the player gives it %d' % (got, want))
     if verbose:
-        print('   trace: %s' % sorted(traced))
+        print('   trace: %s  gates: %s' % (sorted(traced), sorted(gates.items())))
         print('   .mid:  %s' % sorted(spans, key=lambda s: (s[0], s[1], s[3])))
     return problems
 

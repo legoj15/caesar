@@ -16,7 +16,7 @@ note the player predicts with what the console's DSP was told.
 
 The fourth, `mid_trace_compare.py`, turns the player on the converter's own
 output, which is how a conversion bug is told apart from a playback bug. The
-fifth, `zero_length_check.py`, is the same comparison on four small archives it
+fifth, `zero_length_check.py`, is the same comparison on six small archives it
 builds itself, so it needs no corpus.
 
 ## trace_compare.py: did notes move, or only end elsewhere?
@@ -133,18 +133,24 @@ and compare the verdict columns.
 
 With note-wait on, a note of length 0 holds its track until every sound the
 track started has ended; the converter measures that with the player's own
-voice model. This check builds four archives with the builders of
+voice model. This check builds six archives with the builders of
 `tools/diag-smoke` (a bank of one-shot and looped PCM8 waves of known length),
 converts and traces each through `mid_trace_compare.py`'s functions, and
 passes a case when the `.mid` puts every note on the track and tick the player
 schedules it on, and writes the zero-length note with the length the player
 gives it (to the release, here the Fin; to the end of the sequence and at
-least four beats for a looped wave nothing releases):
+least four beats for a looped wave nothing releases; for a tied note, the
+player's own gate):
 
 - **a**: note-wait on, a zero-length note on a one-shot, then a timed note;
 - **b**: the same with note-wait off;
 - **c**: track 0 parks on a zero-length note while track 1, opened first, plays on;
-- **d**: track 0 parks for good on a looped wave while track 1 plays and ends.
+- **d**: track 0 parks for good on a looped wave while track 1 plays and ends;
+- **e**: tie on, a zero-length note on a one-shot, then Fin;
+- **f**: tie on, a zero-length note on a looped wave in an endless loop. The
+  last two are the shape of the two sequences #61 found silent in the `.mid`
+  (a tie region closed at its own start was dropped before the voice model
+  gave it a length).
 
 Exit 0 when every case passes, 1 when one fails, 2 when it could not run.
 It needs no game data, so it is the check to hand to someone without the corpus.
