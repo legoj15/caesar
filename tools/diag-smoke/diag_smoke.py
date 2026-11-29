@@ -511,19 +511,25 @@ def build_cbnk_empty(info_offset=0x20, table_offsets=(16, 20)):
     return bytes(bank)
 
 
-def build_cbnk_instruments(wave_count, wave_indices=None):
+def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None):
     # Cbnk::Parse, for a bank the player can sound: instrument i is a single-zone
     # instrument (type 0x6000, one zone over keys 0..127) playing wave i of the
     # first wave archive (wave wave_indices[i] of it, when given) at its own rate
     # at key 60 (root key 60, tune 1.0), at
     # full volume, centred, with an instant attack and release and full sustain.
+    # kit_keys, a dict {instrument index: key count}, makes those instruments
+    # drum kits instead (type 0x6002, one zone a key over keys 0..count-1, every
+    # zone playing the instrument's wave).
     # The layout is the 0x20-byte header, the 24-byte INFO header at 0x20 (its
     # table offsets relative to INFO + 8), the wave table (a count, then one
     # (0x5000000 + wave-archive position, wave index) pair a wave), the
     # instrument table (a count, then one (0x5900, offset) entry an instrument,
     # the offset relative to the end of the INFO header), then each instrument:
-    # its type, the 0x8 word, its one (0x5901, 8) note-table entry and, eight
-    # bytes past the entry, the 64-byte note body Parse reads field by field.
+    # its type, the 0x8 word, its note-table entries (0x5901, offset) -- a kit
+    # first has the note count less one (a big-endian half-word) and a zero
+    # half-word -- and, past the entries, the 64-byte note bodies Parse reads
+    # field by field.
+    kit_keys = kit_keys or {}
     tables = bytearray()
     wave_table_off = len(tables) + 16          # relative to INFO + 8
     tables += u32(wave_count)
@@ -536,16 +542,28 @@ def build_cbnk_instruments(wave_count, wave_indices=None):
     body_rel = len(tables) + 8 * wave_count         # bodies follow the table; relative to INFO + 24
     bodies = bytearray()
 
+    def note_body(i):
+        body = u32(0x6000) + u32(0x8) + u32(0) + u32(0)            # note id, 0x8, words 0x08 and 0x0C
+        body += u32(i) + u32(0x21F)                                # the wave-table index, the flags
+        body += u32(60) + u32(127) + u32(64)                       # root key, volume, pan
+        body += struct.pack("<f", 1.0) + u16(0) + bytes([0, 0])    # tune, word 0x28, interpolation, 0
+        body += u32(0) + u32(0) + u32(0)                           # words 0x2C, 0x30, 0x34
+        body += bytes([127, 127, 127, 0, 127]) + bytes(3)          # attack, decay, sustain, hold, release
+        return body
+
     for i in range(wave_count):
         tables += u32(0x5900) + u32(body_rel + len(bodies))
 
-        bodies += u32(0x6000) + u32(0x8) + u32(0x5901) + u32(8)
-        bodies += u32(0x6000) + u32(0x8) + u32(0) + u32(0)        # note id, 0x8, words 0x08 and 0x0C
-        bodies += u32(i) + u32(0x21F)                              # the wave-table index, the flags
-        bodies += u32(60) + u32(127) + u32(64)                     # root key, volume, pan
-        bodies += struct.pack("<f", 1.0) + u16(0) + bytes([0, 0])  # tune, word 0x28, interpolation, 0
-        bodies += u32(0) + u32(0) + u32(0)                         # words 0x2C, 0x30, 0x34
-        bodies += bytes([127, 127, 127, 0, 127]) + bytes(3)        # attack, decay, sustain, hold, release
+        if i in kit_keys:
+            keys = kit_keys[i]
+            bodies += u32(0x6002) + u32(0x8) + (keys - 1).to_bytes(2, "big") + u16(0)
+            for j in range(keys):
+                bodies += u32(0x5901) + u32(4 + 8 * keys + 0x40 * j)
+            for j in range(keys):
+                bodies += note_body(i)
+        else:
+            bodies += u32(0x6000) + u32(0x8) + u32(0x5901) + u32(8)
+            bodies += note_body(i)
 
     info = bytearray(b"INFO")
     info += u32(0)                                  # chunk length, patched below
@@ -1441,6 +1459,21 @@ def build_group_seq_warning():
     return build_archive(group_wars=(1, 2), group_sequence=build_cseq(CSEQ_WITH_HOLD))[0]
 
 
+def build_kit_program_change():
+    # Not a failure fixture: a bank of two instruments, 0 a melodic sound and 1 a
+    # drum kit (type 0x6002, four keys), and a sequence whose track 0 -- MIDI
+    # channel 0, not the GM drum channel -- selects instrument 1 with a program
+    # change and plays one note. The .mid's program change must land on a preset
+    # of the .sf2 that plays the kit (see check_kit_reachable).
+    waves = [build_cwav_pcm8(bytes([0x40, 0xC0]) * 32, sample_rate=32728, looped=True),
+             build_cwav_pcm8(bytes([0x40, 0xC0]) * 8, sample_rate=32728, looped=True)]
+    program_1 = bytes([0x81, 0x01])
+    note = bytes([0x3C, 0x64, 0x18])
+    return build_playable_archive(build_cseq(program_1 + note + bytes([0xFF])),
+                                  build_cbnk_instruments(2, kit_keys={1: 4}),
+                                  build_bcwar(waves), track_mask=0x1)
+
+
 def build_direct_wsd_control():
     # Not a failure fixture: a wave sound file of the archive's own, one wave
     # sound that plays wave 0 of the archive's wave archive, named by one sound
@@ -1892,6 +1925,123 @@ def read_first_midi_note(path):
     return None
 
 
+def read_sf2_presets(path):
+    """{(bank, program): (preset name, name of the instrument its zone plays)} of a
+    SoundFont, from the pdta lists only (the sample data is seeked past).
+
+    A preset's instrument is the target of the first instrument generator (41) in
+    any of its zones; None when it has no such zone. Two presets at one (bank,
+    program) keep the later, as a player's lookup would keep one of them."""
+    with open(path, "rb") as handle:
+        head = handle.read(12)
+        if head[:4] != b"RIFF" or head[8:12] != b"sfbk":
+            raise ValueError("not a SoundFont")
+        lists = {}
+        while True:
+            chunk = handle.read(8)
+            if len(chunk) < 8:
+                break
+            tag, size = chunk[:4], struct.unpack("<I", chunk[4:])[0]
+            if tag == b"LIST":
+                kind = handle.read(4)
+                if kind == b"pdta":
+                    end = handle.tell() + size - 4
+                    while handle.tell() < end:
+                        sub = handle.read(8)
+                        name, length = sub[:4], struct.unpack("<I", sub[4:])[0]
+                        lists[name] = handle.read(length)
+                    break
+                handle.seek(size - 4 + (size & 1), os.SEEK_CUR)
+            else:
+                handle.seek(size + (size & 1), os.SEEK_CUR)
+
+    def records(name, width):
+        blob = lists[name]
+        return [blob[i:i + width] for i in range(0, len(blob) - width + 1, width)]
+
+    def text(raw):
+        return raw.split(b"\0", 1)[0].decode("latin-1")
+
+    headers = records(b"phdr", 38)
+    bags = [struct.unpack("<HH", raw) for raw in records(b"pbag", 4)]
+    gens = [struct.unpack("<HH", raw) for raw in records(b"pgen", 4)]
+    instruments = [text(raw[:20]) for raw in records(b"inst", 22)]
+    presets = {}
+    for k in range(len(headers) - 1):                       # the last record is EOP
+        program, bank, bag = struct.unpack("<HHH", headers[k][20:26])
+        next_bag = struct.unpack("<H", headers[k + 1][24:26])[0]
+        name = text(headers[k][:20])
+        played = None
+        for z in range(bag, next_bag):
+            first = bags[z][0]
+            last = bags[z + 1][0] if z + 1 < len(bags) else len(gens)
+            for oper, amount in gens[first:last]:
+                if oper == 41 and played is None and amount < len(instruments):
+                    played = instruments[amount]
+        presets[(bank, program)] = (name, played)
+    return presets
+
+
+def read_midi_program_changes(path):
+    """Every program change of a .mid, as (SMF track, tick, channel, bank MSB,
+    program): the bank is the channel's last control 0 on that track (0 when
+    none came before; the converter writes it right before the program change)."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+
+    def vlq(body, i):
+        value = 0
+        while True:
+            byte = body[i]
+            i += 1
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                return value, i
+
+    changes, pos, chunk = [], 14, -1
+    while pos + 8 <= len(data):
+        tag, length = data[pos:pos + 4], struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        body = data[pos + 8:pos + 8 + length]
+        pos += 8 + length
+        if tag != b"MTrk":
+            continue
+        chunk += 1
+        tick = i = 0
+        running = None
+        bank = {}
+        while i < len(body):
+            delta, i = vlq(body, i)
+            tick += delta
+            if body[i] & 0x80:
+                status = body[i]
+                i += 1
+                running = status if status < 0xF0 else None
+            else:
+                status = running
+            kind, channel = status & 0xF0, status & 0x0F
+            if status == 0xFF:
+                meta = body[i]
+                size, i = vlq(body, i + 1)
+                i += size
+                if meta == 0x2F:
+                    break
+            elif status in (0xF0, 0xF7):
+                size, i = vlq(body, i)
+                i += size
+            elif kind == 0xB0:
+                if body[i] == 0:
+                    bank[channel] = body[i + 1]
+                i += 2
+            elif kind == 0xC0:
+                changes.append((chunk, tick, channel, bank.get(channel, 0), body[i]))
+                i += 1
+            elif kind in (0x80, 0x90, 0xA0, 0xE0):
+                i += 2
+            else:
+                i += 1
+    return changes
+
+
 def check_ima_pcm(out_dir, stem):
     wav = os.path.join(out_dir, stem + ".wav")
     if not os.path.isfile(wav):
@@ -1951,6 +2101,37 @@ def check_unchanged(relative, expected):
                 return "%s was overwritten" % relative
         return None
     return check
+
+
+KIT_INSTRUMENT = "1"        # the kit's index in build_kit_program_change's bank, as the SF2 names it
+GM_DRUM_CHANNEL = 9
+GM_DRUM_BANK = 128
+
+
+def check_kit_reachable(out_dir, stem):
+    """build_kit_program_change's .mid selects the kit on a channel that is not the
+    drum channel; the program change's (bank, program) must be a preset of the .sf2
+    that plays the kit, and the kit must also be at the GM percussion bank (where
+    a player that forces the drum channel looks)."""
+    folder = os.path.join(out_dir, stem, "A")
+    mid, sf2 = os.path.join(folder, "A.mid"), os.path.join(folder, "A.sf2")
+    for path in (mid, sf2):
+        if not os.path.isfile(path):
+            return "%s was not written" % os.path.relpath(path, out_dir)
+    presets = read_sf2_presets(sf2)
+    changes = [c for c in read_midi_program_changes(mid) if c[2] != GM_DRUM_CHANNEL]
+    if not changes:
+        return "the .mid has no program change off the drum channel"
+    for _, _, channel, bank, program in changes:
+        played = presets.get((bank, program), (None, None))[1]
+        if played != KIT_INSTRUMENT:
+            return ("channel %d selects bank %d program %d, which plays %s, not the kit (instrument %s)"
+                    % (channel, bank, program, "nothing" if played is None else "instrument " + played,
+                       KIT_INSTRUMENT))
+    played = presets.get((GM_DRUM_BANK, int(KIT_INSTRUMENT)), (None, None))[1]
+    if played != KIT_INSTRUMENT:
+        return "the kit is not at the GM percussion bank (%d), where a drum channel looks" % GM_DRUM_BANK
+    return None
 
 
 def check_wave_pcm(relative, samples, then=None):
@@ -2220,6 +2401,9 @@ CASES = [
     Case("direct-wsd-war-in-later-group", "the archive's own wave sound file plays a wave archive only a later group holds",
          build_direct_wsd_war_in_later_group, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
          files=("WSD_0/A.wav",), contains=(("WSD_0/A.wav", SECOND_PCM),)),
+    Case("kit-program-change-off-the-drum-channel", "a program change to a drum kit from channel 0 reaches the kit's preset, not another instrument",
+         build_kit_program_change, 0, r"\S", r"ERROR IN",
+         check=check_kit_reachable),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",

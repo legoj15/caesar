@@ -37,7 +37,8 @@ they name, before the stub is parsed. Every fixture other than the
 controls (`control`, `group-control`, `group-warc-id-collision`,
 `direct-war-control`, `direct-adpcm-control`, `bank-control`,
 `direct-seq-control`, `group-seq-control`) and
-`group-seq-warning-names-sequence` (which passes `-w` and exits 0) must exit
+`group-seq-warning-names-sequence` (which passes `-w` and exits 0) and
+`kit-program-change-off-the-drum-channel` (exits 0, output checked) must exit
 exactly 1 (never a crash) and print its marker.
 
 `bank-control` swaps the stub for a whole bank with no samples and no
@@ -122,6 +123,16 @@ the second fixture's sequence holds a command the exporter cannot render, so
 (`SEQ_7.bcseq`), not the last wave archive pushed above it. `caesar-play --list`
 never parses a sequence's bytes (only playing or tracing one does, and that needs
 a real bank), so neither sequence fixture says anything about the player.
+
+`kit-program-change-off-the-drum-channel` is a playable archive (`build_playable_archive`)
+whose bank has a melodic instrument 0 and a drum kit as instrument 1
+(`build_cbnk_instruments(2, kit_keys={1: 4})`, type 0x6002), and whose one sequence selects
+instrument 1 from track 0, which is MIDI channel 0. Its output check
+(`check_kit_reachable`, with the SF2 and MIDI readers `read_sf2_presets` and
+`read_midi_program_changes`) holds the `.mid`'s program change to a preset of the `.sf2`
+that plays the kit, and the kit to the GM percussion bank as well. On a build that wrote the
+kit only to bank 128 the program change asked for a melodic preset that did not exist, and a
+player such as FluidSynth fell back to instrument 0.
 
 The `standalone-*` fixtures are not archives: each is one child file given
 to caesar alone (`ext` in the case row is its name suffix; main routes by the

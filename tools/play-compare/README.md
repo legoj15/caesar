@@ -1,8 +1,9 @@
 # play-compare
 
 Two scripts that compare an old and a new `caesar-play` build on real archives,
-one that compares the player with the console, and two that check the
-converter's MIDI against what the player schedules.
+one that compares the player with the console, two that check the converter's
+MIDI against what the player schedules, and one that counts whether a drum kit
+reaches its preset (`kit_census.py`, below).
 
 The first two are for the question the render goldens cannot answer: *what did
 this change do, and to how much of the corpus?* The goldens say ten renders
@@ -160,6 +161,22 @@ player's own gate):
 
 Exit 0 when every case passes, 1 when one fails, 2 when it could not run.
 It needs no game data, so it is the check to hand to someone without the corpus.
+
+## kit_census.py: does a drum kit reach its preset?
+
+    python tools/play-compare/kit_census.py --caesar CAESAR.exe [ARCHIVE ...] [--jobs N] [--work DIR] [--json FILE]
+
+A drum kit is selected by a sequence's program change like any instrument, by
+its flat index, and the `.sf2` beside the `.mid` has to carry a preset at the
+(bank, program) the `.mid` writes that plays it. The tool converts every
+archive (the corpus when none is named), reads each `.mid`'s program changes,
+the `.sf2` beside it and the `.bcbnk` that says which instruments are kits, and
+counts the program changes that select a kit: off channel 9 and on it, and how
+many of each land on a preset that plays the kit ("reached"; on channel 9 also
+through bank 128, where a player that forces the drum channel looks). Run it
+with the old and the new `caesar.exe` to judge a change to where kits are
+written. The synthetic form of the same check is
+`kit-program-change-off-the-drum-channel` in `tools/diag-smoke`.
 
 ## What they found (2026-11-26)
 

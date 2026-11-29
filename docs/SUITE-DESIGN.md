@@ -56,6 +56,14 @@ Hard-won conclusions — do not re-litigate without new evidence. Full stories i
   console-tolerance net from its first `.wav`.
 - **SF2 bank selects go in CC0 (MSB)** — FluidSynth-GS and GM players ignore
   the LSB; only XG/MMA read it.
+- **A drum kit is two presets** — at its melodic-space address (bank
+  index/128, program index%128, like every instrument), which a program change
+  from any channel reaches, and at the GM percussion bank (128 + index/128),
+  which only a channel the player treats as the drum channel looks in. caesar
+  writes CC0 only (seven bits; 128 needs MSB 1 / LSB 0, read only in XG/MMA
+  modes), so its bank select cannot reach 128, and FluidSynth ignores CC0 on
+  channel 9 (checked on 2.1.2 and 2.1.4: a kit at bank 128 alone is reached
+  from channel 9 only, a kit in melodic space alone from every channel but 9).
 
 ## The decision that determines everything else: internal pipeline rate
 

@@ -880,12 +880,32 @@ bool Cbnk::Export()
 			// Instruments are indexed 0..N-1, but a MIDI program change only
 			// addresses 0-127, so an instrument at index >= 128 is unreachable
 			// unless it is placed in a higher SF2 bank. Split the index the same
-			// way the sequence's bank-select does: bank = i / 128, preset = i % 128
-			// (drum kits keep the GM drum bank 128 as their base). A sequence
-			// selecting instrument i then emits bank i/128 + program i%128 and lands
-			// on the matching preset. Banks with < 128 instruments are unaffected
-			// (i/128 == 0, i%128 == i), so their SF2 output is unchanged.
-			sf2.NewPreset(instruments[i]->name(), i % 128, (!Insts[i].IsDrumKit ? 0 : 128) + i / 128, vector<SFPresetZone> { SFPresetZone(instruments[i]) });
+			// way the sequence's bank-select does: bank = i / 128, preset = i % 128.
+			// A sequence selecting instrument i then emits bank i/128 + program
+			// i%128 and lands on the matching preset, on whatever channel the track
+			// uses. Banks with < 128 instruments are unaffected (i/128 == 0,
+			// i%128 == i).
+			const uint32_t program = i % 128;
+			const uint32_t bank = i / 128;
+			const vector<SFPresetZone> zones { SFPresetZone(instruments[i]) };
+
+			sf2.NewPreset(instruments[i]->name(), program, bank, zones);
+
+			// A drum kit is also written to the GM percussion bank (128 + bank), in
+			// addition to the address above. The address above is the only one a
+			// program change can select from a channel that is not the drum channel:
+			// caesar emits control 0 only (seven bits; 128 needs MSB 1 / LSB 0, which
+			// only XG/MMA modes read), so its bank-select cannot reach 128, and a
+			// player that treats channel 9 as the drum channel (FluidSynth 2.1) looks
+			// up (128, program) there and ignores the bank-select altogether. A kit
+			// on channel 9 -- a track that kept it, see CseqMidiSink -- is found
+			// through the percussion bank (for a kit at index 128+ that lookup lands
+			// on (128, program), another kit's address); a kit anywhere else through
+			// the address above.
+			if (Insts[i].IsDrumKit)
+			{
+				sf2.NewPreset(instruments[i]->name(), program, 128 + bank, zones);
+			}
 		}
 	}
 

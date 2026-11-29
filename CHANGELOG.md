@@ -791,6 +791,24 @@ House rules:
 
 ### Fixed
 
+- **A drum kit is reachable from any channel of a converted `.mid` (#65).** A
+  kit (a bank instrument of type `0x6002`) was written to SoundFont bank 128
+  only, but a sequence's program change selects it like any instrument, through
+  bank `index / 128` and program `index % 128`, so a kit played from any
+  channel but 9 asked for a preset that did not exist and FluidSynth
+  substituted instrument 0 (caesar writes control 0 only, seven bits, so its
+  bank select cannot reach 128; only a channel the player treats as the drum
+  channel looks there). A kit at index 128 or above on channel 9 is still
+  looked up at bank 128 by such a player, which is another kit's address. The `.sf2` now carries each kit twice: at that melodic-space address
+  (same name, same instrument) and, as before, at the percussion bank for a
+  drum channel; FluidSynth 2.1 plays the kit from channel 3 and from channel 9
+  in every bank-select mode. Output impact: changes `.sf2` only, 228 of the
+  10,577 `.sf2` in the 93-archive corpus (exactly the ones that hold a kit; 287
+  presets added, nothing else in those files differs); no `.mid`, other file,
+  stdout or stderr changes. Of the 5,014 program changes that select a kit from
+  a channel other than 9, none found a preset before and all do now; the 26 on
+  channel 9 still do. `caesar-play` is unaffected. Evidence in
+  `docs/HISTORY.md`.
 - **A `0xB6` bank select picks one of the sound's own bank slots, not a bank of
   the archive (#4).** The argument is a slot of the bank list in the sound's
   INFO record, 0 being its primary bank (`docs/NW4C-disasm-handoff.md`,

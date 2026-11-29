@@ -1096,18 +1096,24 @@ namespace
 	{
 		// MIDI channel assignment. The CSEQ track index has been used directly as the
 		// MIDI channel on every emitted event, so a sequence's 10th track (index 9)
-		// lands on channel 9 -- the channel GM/GS players reserve for percussion --
-		// and its melodic notes render as a drum kit, or as silence since caesar SF2s
-		// carry no bank-128 drum preset. Decouple the channel from the SMF track
-		// number (which stays equal to the track index, so the file's track layout is
-		// unchanged and any sequence that never uses track 9 converts byte-identically):
-		// keep every channel equal to its index, but relocate track 9 to a free
-		// channel whenever this entry leaves one. Only when the entry uses all 16
-		// tracks -- no channel is free -- does track 9 stay on channel 9, and then a
-		// GS "rhythm part off" SysEx (emitted lazily, at track 9's first note; see
-		// command) keeps it melodic on GS-aware players (FluidSynth). trackUsed is
-		// scoped to this entry (from entryStart, the resolved start), not the shared
-		// bank.
+		// lands on channel 9 -- the channel GM/GS players reserve for percussion.
+		// A player that forces channel 9 to its percussion bank (FluidSynth does,
+		// and ignores the bank-select there) looks the track's program up in bank
+		// 128, where a caesar SF2 holds only its drum kits: the melodic notes
+		// render as a kit, or as silence when the program is not one. Decouple the
+		// channel from the SMF track number (which stays equal to the track index,
+		// so the file's track layout is unchanged and any sequence that never uses
+		// track 9 converts byte-identically): keep every channel equal to its index,
+		// but relocate track 9 to a free channel whenever this entry leaves one.
+		// Only when the entry uses all 16 tracks -- no channel is free -- does track
+		// 9 stay on channel 9, and then a GS "rhythm part off" SysEx (emitted lazily,
+		// at track 9's first note; see command) keeps it melodic on players that
+		// honour it (FluidSynth's changelog gives 2.2; 2.1.2 and 2.1.4 ignore it,
+		// tested). A kit on that channel is found through the percussion bank, which
+		// Cbnk::Export fills for that reason; a kit on any other channel through its
+		// melodic-space preset.
+		// trackUsed is scoped to this entry (from entryStart, the resolved start),
+		// not the shared bank.
 		bool trackUsed[16] = { false };
 		collectEntryTracks(commands, entryStart, allocMask, trackUsed);
 
@@ -1487,8 +1493,11 @@ namespace
 				// Args[0] is a flat instrument index that can exceed 127. A MIDI
 				// program change only addresses 0-127, so a banked voice must be
 				// reached with a bank select + a masked program: bank = Args[0] / 128,
-				// program = Args[0] % 128 -- the same split Cbnk now uses to place the
-				// instrument (bank i/128, preset i%128), so the two line up.
+				// program = Args[0] % 128 -- the same split Cbnk uses to place the
+				// instrument (bank i/128, preset i%128), so the two line up. That holds
+				// for a drum kit too: Cbnk writes a kit at that address as well as at
+				// the GM percussion bank, which caesar's control 0 alone (seven bits) cannot select,
+				// so a kit is reachable from any channel.
 				//
 				// The bank goes in the MSB control (CC0). Most SoundFont players
 				// (FluidSynth's default GS mode, GM) take the SF2 bank from CC0 and
