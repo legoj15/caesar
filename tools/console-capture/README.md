@@ -202,11 +202,13 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
     console read the system modules held pids 0..38 with nothing between them.
     A console whose pids jump by more than a page exactly at a page boundary
     would be refused (use the opt-out).
-  - *A list that changes mid-read:* a process that exits or starts during the
-    read re-paginates the list and can slide an unread row into a page already
-    read, with every page-to-page check still holding. The wrapped page is the
-    first page read again, so it is compared row for row; any difference
-    refuses as a list that changed while it was being read.
+  - *A list that changes mid-read:* a process that exits during the read
+    re-paginates the list and slides the row after its page boundary into a
+    page already read, with every page-to-page check still holding. So after
+    the wrap the read takes a second lap over every page and compares it pid
+    for pid with the first; any difference, or a lost press, refuses. An exit
+    during either lap shows, because the second lap reads the list as it stands
+    after the exit. The cost is twice the presses.
   - *Not run on the console:* only the first version of this look (commit
     `cfce184`: a lenient row parser, the first-pid wrap test alone, no
     torn/truncated checks, no `DUP`) has run on hardware, once, and it refused a

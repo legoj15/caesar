@@ -1056,9 +1056,14 @@ class RosalinaMenuDriver:
           while its GDB server runs) and the readout epoch counts glyphs, so it
           cannot count presses. A skipped page that is the last one wraps to the
           first page and refuses as "first page after a full page";
-        * a wrapped page that differs from the first page read: the list
-          changed mid-read (a process exited or started), which can move an
-          unread row into a page already read;
+        * a list that changed mid-read. A process that exits re-paginates the
+          list and slides the row after its page boundary into a page already
+          read, which no page-to-page check sees. So after the wrap the read
+          takes a second lap over every page and compares it pid for pid with
+          the first (a pid, not the whole row: an exited process's start time
+          becomes "Zombie"); any difference, or a lost press, refuses. An exit
+          during either lap differs, because the second lap reads the list as
+          it stands after the exit. It doubles the presses of the read;
         * a torn, truncated or row-overflowed readout, or a row that does not
           parse (see :meth:`_read_process_page`).
 
@@ -1086,15 +1091,7 @@ class RosalinaMenuDriver:
                                 "two cannot be told apart. If the console really holds "
                                 f"{len(processes)} processes, check that by hand and run "
                                 "with --no-home-check")
-                        # the wrapped page must be the first page again, row for
-                        # row: a process that exited (or started) mid-read
-                        # re-paginates the list and can slide an unread row into
-                        # a page already read, which no page-to-page check sees
-                        if [r.pid for r in page] != [r.pid for r in processes[:len(page)]]:
-                            raise RuntimeError(
-                                "the process list changed while it was being read "
-                                "(the first page reads differently after the wrap); "
-                                "the list read may be short")
+                        self._second_lap(page, scr, processes)
                         break
                     if not prev_full:
                         raise RuntimeError(
@@ -1127,6 +1124,28 @@ class RosalinaMenuDriver:
             raise
         self.close()
         return processes
+
+    def _second_lap(self, page: list[ProcessRow], scr: RosalinaScreen,
+                    processes: list[ProcessRow]) -> None:
+        """Re-read every page after the wrap and refuse unless each one is, pid
+        for pid, the page the first lap read there (see :meth:`list_processes`).
+        ``page`` is the wrapped page already on screen."""
+        n = PROCESS_LIST_PAGE_ROWS
+        laps = [processes[i:i + n] for i in range(0, len(processes), n)]
+        for k, want in enumerate(laps):
+            if k:
+                before = scr.epoch
+                scr = self.press_and_wait(("DRIGHT",), after_epoch=before)
+                if scr.epoch == before:
+                    raise RuntimeError(
+                        "the process list did not move on DRIGHT during the second "
+                        "lap (the press was lost); the list cannot be confirmed")
+                page, scr = self._read_process_page(scr)
+            if [r.pid for r in page] != [r.pid for r in want]:
+                raise RuntimeError(
+                    "the process list changed while it was being read (page "
+                    f"{k + 1} reads differently on the second lap); the list read "
+                    "may be short")
 
     # -- the volume-override walk ------------------------------------------- #
     @staticmethod

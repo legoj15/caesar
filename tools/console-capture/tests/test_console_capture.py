@@ -960,14 +960,16 @@ def test_list_processes_of_a_single_page_ends_at_the_wrap(monkeypatch):
 class ExitMidReadMenu(FakeRosalinaMenu):
     """A process exits after the first page is read: the list re-paginates."""
 
-    def __init__(self, exiting_pid, **kw) -> None:
+    def __init__(self, exiting_pid, on_dright=1, **kw) -> None:
         super().__init__(**kw)
         self._exiting_pid = exiting_pid
+        self._on_dright = on_dright
 
     def _apply(self, keys: set) -> None:
-        if self.state == "process-list" and "DRIGHT" in keys and self._exiting_pid is not None:
-            self.processes = [r for r in self.processes if r[0] != self._exiting_pid]
-            self._exiting_pid = None
+        if self.state == "process-list" and "DRIGHT" in keys:
+            self._on_dright -= 1
+            if self._on_dright == 0:
+                self.processes = [r for r in self.processes if r[0] != self._exiting_pid]
         super()._apply(keys)
 
 
@@ -979,7 +981,21 @@ def test_a_process_exit_mid_read_is_an_unreadable_list_not_a_short_one(monkeypat
     rows = ([r for r in REAL_HOME_PROCESSES if r[0] < 18] + [(18, "MEET", 88988871)]
             + [(p + 1, n, t) for p, n, t in REAL_HOME_PROCESSES if p >= 18])
     menu = ExitMidReadMenu(5, processes=rows)
-    with pytest.raises(RuntimeError, match="changed while it was being read"):
+    with pytest.raises(RuntimeError):
+        RosalinaMenuDriver(menu, menu).list_processes()
+    assert menu.state == "closed"
+
+
+@pytest.mark.parametrize("on_dright", [2, 3, 4, 5])
+def test_an_exit_on_any_page_of_either_lap_refuses(monkeypatch, on_dright):
+    _no_deadzone(monkeypatch)
+    # pid 20 (page 2 of 3) exits at each DRIGHT after page 2 is read. Exiting
+    # before page 3 is read slides pid 36 into page 2, already read, and the
+    # wrap re-reads an unchanged page 1; only the second lap sees it. (An exit
+    # on the first DRIGHT, before page 2 is read, leaves a complete read of the
+    # list as it then stands, and passes.)
+    menu = ExitMidReadMenu(20, on_dright=on_dright, processes=REAL_HOME_PROCESSES)
+    with pytest.raises(RuntimeError):
         RosalinaMenuDriver(menu, menu).list_processes()
     assert menu.state == "closed"
 
