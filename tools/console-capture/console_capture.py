@@ -1059,13 +1059,14 @@ class RosalinaMenuDriver:
         * a list that changed mid-read. A process that exits re-paginates the
           list and slides the row after its page boundary into a page already
           read, which no page-to-page check sees. So after the wrap the read
-          takes a second lap over every page and compares it pid for pid with
-          the first (pid and start time, except that a start time may turn into
-          "Zombie", which an exited process shows); any difference, or a lost press, refuses. The exit
-          of a process whose page was already read differs, because the second
-          lap reads the list as it stands after the exit (one that exits before
-          its page is read is simply not listed, which is a true read). A list
-          of p pages takes 2p-1 page presses instead of p;
+          takes a second lap over every page and compares it row by row with
+          the first, by pid and start time (a start time that turns into
+          "Zombie" still matches: an exited process may keep its row). Any
+          difference, or a lost press, refuses. An exit that removes a row
+          already read differs, because the second lap reads the list as it
+          stands after the exit; one that removes a row before its page is read
+          leaves it unlisted, which is a true read. A list of p pages takes
+          2p-1 page presses instead of p;
         * a torn, truncated or row-overflowed readout, or a row that does not
           parse (see :meth:`_read_process_page`).
 
@@ -1144,8 +1145,9 @@ class RosalinaMenuDriver:
                         "lap (the press was lost); the list cannot be confirmed")
                 page, scr = self._read_process_page(scr)
             # pid for pid, and the start time too unless either reads "Zombie": an
-            # exited process keeps its row as a zombie, but a recycled pid would
-            # carry a different start time
+            # exited process may keep its row as a zombie, while a recycled pid
+            # carries a different start time (seen only if its page is re-read
+            # after the recycle)
             if len(page) != len(want) or any(
                     r.pid != w.pid or (r.started_ms is not None and w.started_ms is not None
                                        and r.started_ms != w.started_ms)

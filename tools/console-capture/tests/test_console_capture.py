@@ -991,7 +991,7 @@ def test_an_exit_after_its_page_is_read_refuses_in_either_lap(monkeypatch, on_dr
     _no_deadzone(monkeypatch)
     # pid 20 (page 2 of 3) exits on DRIGHT 2 (page 2 -> 3: pid 36 slides into
     # page 2, already read), 3 (the wrap) or 4 and 5 (during the second lap);
-    # each time page 2 reads differently on the second lap. (An exit on DRIGHT
+    # each time a page reads differently on the second lap. (An exit on DRIGHT
     # 1, before page 2 is read, leaves a true read of the list as it then
     # stands, and passes.)
     menu = ExitMidReadMenu(20, on_dright=on_dright, processes=REAL_HOME_PROCESSES)
