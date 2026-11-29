@@ -74,7 +74,7 @@ lets through).
 |------|---------|
 | 0 | every DEEP format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCGRP/BCSAR) re-serialised byte-identically over a poisoned source; opaque (BCWSD) skips do not block it |
 | 1 | at least one child mismatched (see `mismatches.tsv`) |
-| 2 | a deep format failed to re-serialise, a compared unit escaped the poison, or nothing was verifiable - **never read as a pass** |
+| 2 | a deep format failed to re-serialise, a record is damaged (DAMAGED line), a compared unit escaped the poison, or nothing was verifiable - **never read as a pass** |
 
 ## What the exe does per archive
 
@@ -85,7 +85,8 @@ BCSAR container itself, recursing into embedded groups and de-duplicating by
 archive offset. For each it **copies the source span out**, re-serialises the
 child over a poisoned source, and compares against that copy. BCWSD reports
 SKIPPED. Its own exit is `0` (every deep format matched, opaque skips
-informational) / `1` mismatch / `2` a deep format failed or nothing verifiable.
+informational) / `1` mismatch / `2` a deep format failed, a record is damaged,
+or nothing verifiable.
 
 The exe also carries the two one-time stage-1 gate scans, run per archive:
 

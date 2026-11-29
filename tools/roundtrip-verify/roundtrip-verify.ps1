@@ -24,8 +24,9 @@
     Exit rule (the never-a-false-pass floor): an archive exits 0 when every DEEP
     format present re-serialised AND matched; the opaque children's skips are
     informational and never hold it short of a pass. A deep format that fails to
-    re-serialise, an archive with nothing verifiable, or a verdict with a unit that
-    escaped the poison, is exit 2; a single mismatch anywhere is exit 1.
+    re-serialise, a damaged record (any span past the archive, a record outside its
+    container, a child of unknown magic), an archive with nothing verifiable, or a
+    verdict with a unit that escaped the poison, is exit 2; a single mismatch anywhere is exit 1.
 
     Discipline mirrored from tools/ab-verify (see that script's notes): a single
     Stop-harness funnel, a trap so no unhandled error is mistaken for a clean run,

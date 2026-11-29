@@ -648,7 +648,8 @@ namespace
 		if (deepSkipped > 0 || damaged > 0)
 		{
 			cout << "HARNESS\t" << archivePath << "\tpartial: " << deepSkipped
-				<< " deep child(ren) SKIPPED (a deep format failed to re-serialise)\n";
+				<< " deep child(ren) SKIPPED, " << damaged
+				<< " damaged span(s) (a deep format failed to re-serialise, or a record is damaged)\n";
 			return ExitHarness;
 		}
 		if (matched > 0)
