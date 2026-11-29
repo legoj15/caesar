@@ -254,10 +254,9 @@ overwrite the one before, so only one folder, one `.sf2` or one `.bcgrp` was lef
 with a group holding an unnamed wave archive of file id 5: the group's numeric fallback
 name never took part in the collision pass, so it landed on the same folder and the
 group's later write replaced the archive's `.bcwar` (both must survive). Its counterpart
-`external-warc-symbol-collision` gives a wave-archive record with no file in the archive
-and an internal one the same symbol: nothing is written for the external one, so it must
-not claim the name -- the internal one keeps the bare `W` folder rather than being
-suffixed off it (`W_1` must not exist).
+`group-warc-symbol-collision` gives a group-held wave archive (no file of its own in the
+archive's FILE table) and a direct one the same symbol: the group still writes its wave
+archive, so both must take part in the collision pass and both sets of waves survive.
 `bank-symbol-empty` gives two banks an empty symbol, which used to make the bank's folder
 the archive's own, both banks writing one loose `.bcbnk` and `.sf2`.
 `bank-symbol-reserved-device` (CON, NUL, COM1, aux.x) and `bank-symbol-trailing-dot-space`

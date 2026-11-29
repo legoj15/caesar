@@ -800,13 +800,14 @@ House rules:
   `WARC_40/WARC_40.bcwar` and the group's later write destroyed the archive's.
   The fallback is now checked against the names the pass settled on for that
   kind (case-folded, as the pass compares) and suffixed apart (`WARC_40_2`,
-  ...) when it lands on one; a fallback nothing shares keeps its name. And an
-  external record -- a wave archive or group whose file is not in the archive --
-  no longer claims a name in the pass: nothing is written for it, so it could
-  only push a needless `_<file id>` suffix onto an internal record sharing its
-  symbol, which keeps its bare name again (banks still claim whatever their
-  file is: a bank's folder is made even for an absent file, and a bank that
-  lives in a group is written under the name its record got). Output impact:
+  ...) when it lands on one; a fallback nothing shares keeps its name, two groups
+  holding one such file agree on it, and a fallback handed out is taken for the
+  rest of the run. And an external group record -- one whose file is not in the
+  archive -- no longer claims a name in the pass: nothing is written for it, so
+  it could only push a needless `_<file id>` suffix onto an internal group
+  sharing its symbol (wave archives and banks still claim whatever their file
+  is: one that lives in a group has no file of its own yet is written under the
+  name its record got). Output impact:
   output-identical over the 93-archive corpus (no archive holds either case),
   so only a crafted or future archive changes.
 

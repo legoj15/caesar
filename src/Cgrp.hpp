@@ -80,6 +80,8 @@ struct Cgrp
 	// took part in the archive's collision pass, so Export checks it here and
 	// suffixes it apart when it lands on a name of its kind.
 	std::map<std::string, std::set<std::string>>* NamesTakenByKind = nullptr;
+	// Fallback names already handed out, by "<type>:<id>" (Csar::FallbackNames).
+	std::map<std::string, std::string>* FallbackNames = nullptr;
 	Options Opts;
 
 	// True when the group is a file converted on its own rather than a member of

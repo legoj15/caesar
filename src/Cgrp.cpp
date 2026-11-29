@@ -336,6 +336,21 @@ bool Cgrp::Export()
 		// apart the way UniqueNames suffixes a colliding record, against the
 		// kind's settled names (folded, as that pass compares); a fallback
 		// nothing shares keeps its name, so only a colliding archive changes.
+		// One file id held by two groups is one file and keeps one fallback; a
+		// fallback handed out joins the taken names, so another id's cannot land
+		// on it.
+		const string key = type + ":" + to_string(id);
+
+		if (FallbackNames != nullptr)
+		{
+			auto known = FallbackNames->find(key);
+
+			if (known != FallbackNames->end())
+			{
+				return known->second;
+			}
+		}
+
 		if (NamesTakenByKind != nullptr)
 		{
 			auto kind = NamesTakenByKind->find(type);
@@ -348,7 +363,14 @@ bool Cgrp::Export()
 				{
 					name = bare + "_" + to_string(attempt);
 				}
+
+				kind->second.insert(FoldedName(name));
 			}
+		}
+
+		if (FallbackNames != nullptr)
+		{
+			(*FallbackNames)[key] = name;
 		}
 
 		return name;

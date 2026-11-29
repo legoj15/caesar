@@ -1825,14 +1825,16 @@ def build_warc_fallback_collision():
     )
 
 
-def build_external_warc_symbol_collision():
-    # Csar::Parse's makeNamesUnique: a wave-archive record whose file is not in the
-    # archive (nothing is ever written for it -- no folder, no dump) and an internal
-    # one share the symbol "W". The external record used to claim the name in the
-    # UniqueNames pass, pushing the needless "_1" suffix onto the internal one's
-    # folder; only records the archive exports claim now, so the internal one keeps
-    # the bare name.
-    return build_named_archive(absent_wars=["W"], wars=[("W", FIRST_SAMPLES)])
+def build_group_warc_symbol_collision():
+    # Csar::Parse's makeNamesUnique: a wave archive that lives in a group has no
+    # file of its own in the archive's FILE table, yet the group writes it under the
+    # name its record got. Here it (file id 0, held by group G) and a direct wave
+    # archive share the symbol "W": both must take part in the collision pass, or the
+    # two write one W/W.bcwar and one wave archive is lost.
+    return build_named_archive(
+        absent_wars=["W"], wars=[("W", FIRST_SAMPLES)],
+        groups=[("G", [(0, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])],
+    )
 
 
 def build_bank_symbol_reserved_device():
@@ -2706,11 +2708,10 @@ CASES = [
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_count(".bcwar", 2), check_waves(FIRST_SAMPLES, SECOND_SAMPLES)),
          inputs=named_input("warc-fallback-collision", build_warc_fallback_collision)),
-    Case("external-warc-symbol-collision", "an external wave-archive record and an internal one share a symbol: the internal one keeps the bare name",
+    Case("group-warc-symbol-collision", "a group-held wave archive and a direct one share a symbol: both survive",
          None, 0, r"\S", r"ERROR IN",
-         check=check_both(check_count(".bcwar", 1), check_waves(FIRST_SAMPLES)),
-         files=("W/W.bcwar",), absent=("W_1/W_1.bcwar",),
-         inputs=named_input("external-warc-symbol-collision", build_external_warc_symbol_collision)),
+         check=check_waves(FIRST_SAMPLES, SECOND_SAMPLES),
+         inputs=named_input("group-warc-symbol-collision", build_group_warc_symbol_collision)),
     Case("bank-symbol-reserved-device", "banks named CON, NUL, COM1 and aux.x are written like any other",
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_contained, check_count(".bcbnk", 4), check_count(".sf2", 4)),

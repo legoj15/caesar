@@ -259,6 +259,10 @@ struct Csar
 	// pass settled on for a record of the same kind; Cgrp suffixes such a fallback
 	// apart against this table (see Cgrp::NamesTakenByKind).
 	std::map<std::string, std::set<std::string>> NamesTakenByKind;
+	// The fallback name each group-resident file without a record was given
+	// ("WARC:<id>" -> name), so two groups holding one such file agree on it and
+	// a later fallback of another id cannot take it.
+	std::map<std::string, std::string> FallbackNames;
 
 	// Which sequence ids Export converts directly at this (Csar) level; handed to
 	// each Cgrp so a group does not re-extract a sequence already written here.
