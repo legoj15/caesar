@@ -53,10 +53,11 @@ def _load(path: str) -> dict:
 
 
 def _mean(img, region) -> tuple[int, int, int]:
+    from PIL import ImageStat
+
     x, y, w, h = region
-    px = list(img.crop((x, y, x + w, y + h)).getdata())
-    n = len(px)
-    return tuple(round(sum(p[c] for p in px) / n) for c in range(3))  # type: ignore[return-value]
+    stat = ImageStat.Stat(img.crop((x, y, x + w, y + h)).convert("RGB"))
+    return tuple(round(m) for m in stat.mean[:3])  # type: ignore[return-value]
 
 
 def cmd_regions(_args) -> int:

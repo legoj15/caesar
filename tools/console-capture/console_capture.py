@@ -22,7 +22,15 @@ success/failure and a machine-readable ``data`` payload:
                     assert the stream produced a frame -- that gap is what
                     caused take 6. A step with ``repeat_until_max > 0`` is
                     closed-loop: it verifies first and repeats its taps until
-                    the expectation holds (see NavStep).
+                    the expectation holds (see NavStep); a frame that never
+                    arrives fails the checkpoint and presses nothing. A step
+                    with a ``state_check`` asks the session instead of a frame,
+                    BEFORE its taps: the plaza path starts with one that reads
+                    Rosalina's process list and refuses if software is (or may
+                    be) suspended under HOME (``--no-home-check`` opts out).
+                    Checkpoint frames come from the NTR stream, or from PNGs
+                    an outside agent saves (``--eye-dir``, see
+                    DirectoryScreenSource).
   4. record      -- ffmpeg/dshow capture of N passes' worth of seconds, then a
                     level/noise assertion (peak window, noise floor, both
                     channels present; fail loudly on clipping or silence).
@@ -57,7 +65,7 @@ import sys
 import time
 import wave
 from array import array
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable, Optional, Protocol, Sequence
 
@@ -197,6 +205,7 @@ POST_MENU_CLOSE_DEADZONE_S = 1.2
 # name instead of counting). The list shows "<pid>  <name>  <start>ms" rows,
 # 18 to a page; DRIGHT pages forward and wraps back to the first page.
 ROSALINA_PROCESS_LIST_ENTRY = "Process list"
+PROCESS_LIST_PAGE_ROWS = 18
 PROCESS_LIST_MAX_PAGES = 12
 
 # The processes present on the HOME menu with NOTHING suspended: the 3DS system
@@ -299,8 +308,9 @@ class NavStep:
     :class:`RegionMeanVerifier` regardless of the verifier the caller passed.
 
     ``state_check`` names a precondition the SESSION evaluates instead of a
-    frame (see :meth:`ConsoleCaptureSession._run_state_check`): after the step's taps and settle the
-    session runs it and the checkpoint passes iff it returns ok. It is for a
+    frame (see :meth:`ConsoleCaptureSession._run_state_check`). The session runs
+    it BEFORE the step's taps: if it fails the checkpoint fails and no tap is
+    sent; if it passes the taps (if any) run and the step is done. It is for a
     fact no screen shows reliably (software suspended under the HOME menu),
     so the step has no ``expect`` frame and, being a look, normally no taps.
     """
@@ -328,15 +338,21 @@ class ProcessRow:
 _PROCESS_ROW_RE = re.compile(r"^\s*>?\s*(\d+)\s+(\S.*?)\s+(\d+)ms\s*$")
 
 
-def parse_process_rows(rows: Sequence[str]) -> list[ProcessRow]:
-    """The process rows among a Rosalina screen's text lines (the title row,
-    blank rows and anything else that is not ``<pid> <name> <N>ms`` are
-    skipped; the cursor row's leading ``>`` is accepted)."""
+def parse_process_rows(rows: Sequence[str], *, strict: bool = False) -> list[ProcessRow]:
+    """The process rows among a Rosalina screen's text lines (the cursor row's
+    leading ``>`` is accepted).
+
+    Lenient by default: the title row, blank rows and anything else that is not
+    ``<pid> <name> <N>ms`` are skipped. With ``strict`` a non-blank row that does
+    not parse raises ValueError instead -- for a reader that must account for
+    every row, because skipping a row there is skipping a process."""
     out: list[ProcessRow] = []
     for text in rows:
         m = _PROCESS_ROW_RE.match(text)
         if m:
             out.append(ProcessRow(int(m.group(1)), m.group(2), int(m.group(3))))
+        elif strict and text.strip():
+            raise ValueError(f"unparsable process-list row {text!r}")
     return out
 
 
@@ -789,15 +805,10 @@ class RegionMeanVerifier:
             if not ok or "mean_rgb" not in exp.hints:
                 return ok, note
             notes.append(note)
-        px = list(img.getdata())
-        if not px:
+        if img.size[0] * img.size[1] == 0:
             return False, f"empty region at '{exp.label}'"
-        n = len(px)
-        means = (
-            sum(p[0] for p in px) / n,
-            sum(p[1] for p in px) / n,
-            sum(p[2] for p in px) / n,
-        )
+        from PIL import ImageStat
+        means = tuple(ImageStat.Stat(img).mean[:3])
         want = exp.hints["mean_rgb"]
         for i, ch in enumerate("RGB"):
             lo, hi = want[i]
@@ -952,32 +963,88 @@ class RosalinaMenuDriver:
         raise RuntimeError(f"cursor never reached {entry!r} within {max_steps} DDOWN steps")
 
     # -- the process list ---------------------------------------------------- #
+    def _read_process_page(self, scr: RosalinaScreen) -> list[ProcessRow]:
+        """One screen of the process list as rows, or RuntimeError.
+
+        A page that cannot be trusted whole is refused, never read short: a torn
+        snapshot is read again (a few times), a truncated or row-overflowed
+        readout is refused, and every row that is not the title must parse --
+        skipping a row would be skipping a process."""
+        for _ in range(3):
+            if not scr.torn:
+                break
+            scr = self.read()
+        if scr.torn:
+            raise RuntimeError("the readout stayed torn (mid-redraw) after three reads")
+        if scr.truncated or scr.rows_overflowed:
+            raise RuntimeError(
+                "the readout of the process list was cut short "
+                f"(truncated={scr.truncated}, rows_overflowed={scr.rows_overflowed})")
+        body = [r.text for r in scr.rows
+                if r.text.strip() and not r.text.strip().startswith("Process list")]
+        try:
+            page = parse_process_rows(body, strict=True)
+        except ValueError as exc:
+            raise RuntimeError(f"{exc}") from exc
+        if not page:
+            raise RuntimeError(f"did not land on the process list (rows: {scr.text!r})")
+        return page
+
     def list_processes(self) -> list[ProcessRow]:
         """Every running process, read off the overlay's "Process list" screen.
 
         Opens the overlay, seeks the entry by name, enters it, and pages with
-        DRIGHT until the list wraps back to its first page (the first pid of a
-        page is then no longer above the last one read), then closes the
+        DRIGHT until the list wraps back to its first page, then closes the
         overlay. The rows are text, so the result does not depend on the HOME
         theme or on what the screens show. Like the volume walk it leaves the
         overlay closed on every path, and the chord's DDOWN leaks into whatever
         is under the overlay (harmless on the HOME menu, where this runs).
-        Raises RuntimeError naming the failing step.
+
+        The caller treats the result as "these are ALL the processes", so
+        anything that could make it short raises RuntimeError instead:
+
+        * a page advance that does not move the screen (the readout epoch is
+          unchanged: a lost press -- the list would otherwise read as ended);
+        * the wrap, which must come back to the very first pid and only after a
+          short page (the last page of a list is the only short one), and pages
+          that go backwards or continue past a short page;
+        * a torn, truncated or row-overflowed readout, or a row that does not
+          parse (see :meth:`_read_process_page`).
+
+        The cost is a refused run where a retry might have worked (a list whose
+        last page happens to be exactly full cannot be told from a stuck screen).
         """
         processes: list[ProcessRow] = []
+        prev_full = False
         try:
             self.open()
             scr = self.seek_cursor(ROSALINA_PROCESS_LIST_ENTRY)
             scr = self.press_and_wait(("A",), after_epoch=scr.epoch)
             for _ in range(PROCESS_LIST_MAX_PAGES):
-                page = parse_process_rows([r.text for r in scr.rows])
-                if not page:
-                    raise RuntimeError(
-                        f"did not land on the process list (rows: {scr.text!r})")
-                if processes and page[0].pid <= processes[-1].pid:
-                    break  # wrapped to the first page: the whole list is read
+                page = self._read_process_page(scr)
+                if processes:
+                    if page[0].pid == processes[0].pid:     # back at the first page
+                        if prev_full:
+                            raise RuntimeError(
+                                "the process list returned to its first page after a "
+                                "full page; that cannot be told from a screen that "
+                                "never moved")
+                        break
+                    if not prev_full:
+                        raise RuntimeError(
+                            "the process list went on past a short page without wrapping")
+                    if page[0].pid <= processes[-1].pid:
+                        raise RuntimeError(
+                            f"process-list pages out of order (pid {page[0].pid} after "
+                            f"{processes[-1].pid})")
                 processes.extend(page)
-                scr = self.press_and_wait(("DRIGHT",), after_epoch=scr.epoch)
+                prev_full = len(page) >= PROCESS_LIST_PAGE_ROWS
+                before = scr.epoch
+                scr = self.press_and_wait(("DRIGHT",), after_epoch=before)
+                if scr.epoch == before:
+                    raise RuntimeError(
+                        "the process list did not move on DRIGHT (the press was lost); "
+                        "the list read so far may be short")
             else:
                 raise RuntimeError(
                     f"the process list did not wrap within {PROCESS_LIST_MAX_PAGES} pages")
@@ -1528,6 +1595,7 @@ def plaza_entry_steps(
     launch_taps: Sequence[Tap] = DEFAULT_HOME_TO_PLAZA_TAPS,
     modal_clear_a_presses: Optional[int] = None,
     music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY,
+    home_check: bool = True,
 ) -> list[NavStep]:
     """The plaza's steps from the HOME menu to the open track list.
 
@@ -1553,17 +1621,26 @@ def plaza_entry_steps(
     walkable one. Pass an integer to keep the old fixed-count steps instead,
     for a caller with no usable eye.
 
+    The first step looks at the start state (:data:`HOME_CLEAR_CHECK`): ON by
+    default and under the fixed-count override too, because it needs no eye.
+    ``home_check=False`` leaves it out -- the opt-out for a run where the owner
+    has decided the process-list read is not wanted (see the README's crash
+    note); the path then starts with the HOME press that resumes any suspended
+    title, so the caller owns that precondition.
+
     Every step is a checkpoint so a wrong count/layout fails loudly at its step
     rather than silently mis-navigating. Steps without a ``mean_rgb`` hint only
     prove the stream produced a frame; the plaza-main expectation carries the
     measured hint (see the region table above :data:`PLAZA_MAIN_EXPECT`).
     """
     steps: list[NavStep] = []
-    if modal_clear_a_presses is None:
+    if home_check:
         # Look before the first tap: that tap is HOME, which resumes suspended
-        # software instead of opening the menu. The look sends no navigation
-        # input (it opens Rosalina's overlay, which the HOME menu under it never
-        # sees), so a refusal here has not touched the plaza.
+        # software instead of opening the menu. The look sends Rosalina-only
+        # input: the open chord (L+DDOWN+SELECT, whose DDOWN reaches the HOME
+        # menu underneath, as always), then DDOWN, A and DRIGHT presses the
+        # overlay consumes, then the close pulse. It sends no HOME press and
+        # touches nothing, so a refusal leaves a suspended title suspended.
         steps.append(NavStep("home-ready", (), settle_ms=0,
                              state_check=HOME_CLEAR_CHECK))
     steps.append(NavStep(
@@ -1703,6 +1780,7 @@ def plaza_music_player_path(
     modal_clear_a_presses: Optional[int] = None,
     music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY,
     track_check: Optional[ExpectScreen] = None,
+    home_check: bool = True,
 ) -> list[NavStep]:
     """The whole plaza path to a music-player track: :func:`plaza_entry_steps`,
     then ``ddown_count`` presses to the track and the play (:func:`track_steps`)."""
@@ -1710,6 +1788,7 @@ def plaza_music_player_path(
         launch_taps=launch_taps,
         modal_clear_a_presses=modal_clear_a_presses,
         music_player_touch=music_player_touch,
+        home_check=home_check,
     ) + track_steps(ddown_count, track_check=track_check)
 
 
@@ -1741,6 +1820,7 @@ def plaza_profile_entry(profile: "SoundTestProfile", **overrides) -> list[NavSte
                                             profile.modal_clear_a_presses),
         music_player_touch=overrides.pop("music_player_touch",
                                          profile.music_player_touch),
+        home_check=overrides.pop("home_check", profile.home_check),
         **overrides,
     )
 
@@ -1793,6 +1873,10 @@ class SoundTestProfile:
     next_track_tap: Tap = field(default_factory=lambda: NEXT_TRACK_TAP)
     play_taps: tuple[Tap, ...] = PLAZA_PLAY_TAPS
     playing_expect: ExpectScreen = field(default_factory=lambda: PLAZA_PLAYING_EXPECT)
+    # Whether the plaza's entry steps begin with the process-list look at the
+    # HOME menu (default ON; see HOME_CLEAR_CHECK). Read by plaza_profile_entry;
+    # a fixed-entry profile carries its own steps and ignores it.
+    home_check: bool = True
 
     def path_for_track(self, track_name: str, **overrides) -> list[NavStep]:
         """Navigation path to ``track_name``: the entry steps, the track select
@@ -2326,7 +2410,12 @@ class ConsoleCaptureSession:
         evaluated through a :class:`RegionMeanVerifier` -- the loop needs the
         mean_rgb hint, not whatever verifier the caller passed -- and its
         checkpoint records how many repeats were pressed (``repeats``; 0 for the
-        open-loop steps). Every checkpoint carries that key.
+        open-loop steps). Every checkpoint carries that key. A frame that never
+        arrives (the eye returns None) is an eye error in a closed-loop step: it
+        fails the checkpoint and sends no press.
+
+        A step with a ``state_check`` asks the session instead of the eye (see
+        :class:`NavStep`); the check runs before the step's taps.
         """
         self._require_closed_loop_predicates(path)
         verifier = verifier or self._verifier
@@ -2337,10 +2426,10 @@ class ConsoleCaptureSession:
                 if failure is not None:
                     return failure
                 continue
-            self._run_taps(step.taps)
-            if step.settle_ms > 0:
-                time.sleep(step.settle_ms / 1000.0)
             if step.state_check is not None:
+                # A precondition: asked BEFORE the step's taps, so a refused
+                # step presses nothing. A passing one then runs its taps (and
+                # settle), and the step ends -- it has no frame to verify.
                 ok, note = self._run_state_check(step.state_check)
                 checkpoints.append({"step": step.name, "index": i, "ok": ok,
                                     "note": note, "repeats": 0})
@@ -2351,7 +2440,13 @@ class ConsoleCaptureSession:
                         {"checkpoints": checkpoints, "failed_step": step.name,
                          "failed_index": i},
                     )
+                self._run_taps(step.taps)
+                if step.settle_ms > 0:
+                    time.sleep(step.settle_ms / 1000.0)
                 continue
+            self._run_taps(step.taps)
+            if step.settle_ms > 0:
+                time.sleep(step.settle_ms / 1000.0)
             screen = step.expect.screen if step.expect else "top"
             try:
                 frame = self.screen_source(step.source).grab(step, screen)
@@ -2402,7 +2497,14 @@ class ConsoleCaptureSession:
                 source_error = True
                 ok, note = False, f"screen source {step.source!r} error: {exc}"
             else:
-                ok, note = predicate.verify(step, frame)
+                if frame is None:
+                    # No frame at all (the eye timed out) is no evidence that
+                    # the screen still needs a press: it is the eye failing.
+                    source_error = True
+                    ok, note = False, (f"no frame from screen source "
+                                       f"{step.source!r} at '{step.name}'")
+                else:
+                    ok, note = predicate.verify(step, frame)
             # A failed eye must not be answered with more presses.
             if ok or source_error or repeats >= step.repeat_until_max:
                 break
@@ -2583,6 +2685,11 @@ def _build_cli():
     n.add_argument("--track", default="Main Theme 1",
                    help="Track name in the profile's list, e.g. "
                         + ", ".join(repr(t) for t in sorted(PLAZA_PROFILE.tracks)) + ".")
+    n.add_argument("--no-home-check", action="store_true",
+                   help="Skip the start-state look (Rosalina's process list: is "
+                        "software suspended under the HOME menu?). On by default; "
+                        "without it the path's first HOME press resumes any "
+                        "suspended title, so you own that precondition.")
 
     r = sub.add_parser("record", help="Record N passes and level-check.")
     r.add_argument("out")
@@ -2608,6 +2715,8 @@ def main(argv: Optional[list[str]] = None) -> int:
 
     cfg = CaptureConfig()
     cfg.profile = PROFILES[args.profile]
+    if args.cmd == "navigate" and args.no_home_check:
+        cfg.profile = replace(cfg.profile, home_check=False)
     if args.ip:
         cfg.n3ds.ip = args.ip
     if args.captures_dir:

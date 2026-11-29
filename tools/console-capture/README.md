@@ -22,7 +22,7 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
 | --- | --- | --- |
 | 1. preflight | `preflight()` | File service reachable + NTR stream healthy; re-applies the Rosalina volume-override pin **closed-loop against the text readout** (every press verified from the cursor text, the value read back from the `Value: [NN%]` row). |
 | 2. deploy | `deploy(bcsar)` | **Verify-first**, straight over the file service (`/luma/titles/` content lane, port 4952 — **no ftpd**): `ftp_get` the remote back and sha256-compare — identical bytes = "already deployed, verified" with no write; differing bytes are pushed then re-verified. Refuses a >16 MiB cartridge **before** transferring, and names a missing LayeredFS directory (the lane has no MKD). |
-| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame (the path's first step: is software suspended under HOME?). |
+| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed; a frame that never arrives (the eye timed out) is an eye error there and sends no press. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame, BEFORE its own taps (the path's first step: is software suspended under HOME?). |
 | 4. record | `record(out, passes, ...)` | ffmpeg/dshow capture of N passes' seconds, then a **level/noise assertion** (peak window, noise floor, both channels present; loud fail on clipping/silence). |
 | 5. verdict | `verdict(capture, render)` | Runs `console_tolerance.py`; maps exit 0/1/2 → PASS / out-of-tolerance / harness-error. |
 | 6. perturbation A/B | `perturbation_ab(...)` | Records the same pass twice, NTR streaming **on** then **off**, and reports whether the audio moved beyond noise (proves the stream doesn't perturb the DAC). |
@@ -153,15 +153,28 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   every process is one of the 39 known system modules (`SYSTEM_PROCESS_NAMES`,
   read off a clean console). A suspended plaza adds `MEET` and an `nfc`
   helper (both gone again after the close). Any other name refuses, naming
-  it, as does a list that cannot be read (no 4951 readout): the next tap is the
-  HOME press that RESUMES a suspended title, so "could not tell" stops the path
-  too. The look opens Rosalina's overlay (chord, menu presses, MENU_CLOSE) and
-  sends nothing the HOME menu under it acts on; the chord's DDOWN leaks, as
-  always. Close suspended software with HOME → `X` → `A`. Resuming a suspended
-  plaza skips the splash/modals, which the encoded path does not model.
+  it, as does a list that cannot be read whole: the next tap is the HOME press
+  that RESUMES a suspended title, so "could not tell" stops the path too. The
+  read is paranoid about being short, because a short list is a false "clear":
+  a DRIGHT that does not move the screen (a lost press) refuses; the wrap must
+  return to the very first pid and only after a short page; a torn snapshot is
+  read again, and a truncated or row-overflowed readout, or any row that does
+  not parse, refuses. The cost is a refused run where a retry might have
+  worked. The look sends **Rosalina-only input**: the open chord (L+DDOWN+
+  SELECT — its DDOWN reaches the HOME menu underneath, as with every overlay
+  open), then DDOWN, A and DRIGHT presses the overlay consumes, then the close
+  pulse. It sends no HOME press and no touch, so a refusal leaves a suspended
+  title suspended. The step is a state check evaluated before any tap of its
+  own. The check is **on by default, also under the fixed-count
+  `modal_clear_a_presses` override** (it needs no eye); `--no-home-check` (or
+  `home_check=False` on the path builders, `SoundTestProfile.home_check`) skips
+  it, and the path then starts with the HOME press, so you own that
+  precondition. Close suspended software with HOME → `X` → `A`. Resuming a
+  suspended plaza skips the splash/modals, which the encoded path does not
+  model.
   **Live 2026-11-28:** with the plaza suspended the harness refused in 7 s
-  naming `MEET` and `nfc`, left the plaza suspended, and sent no HOME, D-pad or
-  touch.
+  naming `MEET` and `nfc`, left the plaza suspended, and sent no HOME press and
+  no touch (only the Rosalina input above).
 - **Running beside an n3ds MCP session**: the video port is a single bind
   (below), so a run with an agent's MCP attached has no NTR frames. `--eye-dir
   DIR` swaps the checkpoint eye for `DirectoryScreenSource`: each checkpoint
@@ -184,7 +197,11 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   by-hand launches that day had not: it read the process list twice in a
   minute (the screen polls every process at 20 Hz while it is open) and sent
   HOME at the HOME menu before the prefix. That is correlation, not a cause.
-  Before relying on `home-ready`, reproduce it deliberately.
+  **Decision for the owner:** the read is the suspected trigger, so the check
+  has an explicit opt-out (`--no-home-check`) and is on by default only until
+  it has been tried under supervision. After an owner-present repro (read,
+  close, launch by hand; then the harness's prefix alone), keep it default or
+  flip the default (`SoundTestProfile.home_check`, `plaza_entry_steps`).
 - **Deploy semantics** (hardware-verified 2026-07-19): the boot-time Rosalina
   file service (TCP 4952, on at boot in dev mode) now has a **STOR-only
   `/luma/titles/` content lane** (16 MiB ceiling), so `deploy` pushes the
@@ -304,6 +321,7 @@ python console_capture.py --ip 192.168.0.71 preflight
 python console_capture.py deploy path\to\MeetSound.bcsar
 python console_capture.py navigate --track "Main Theme 1"
 python console_capture.py navigate --track "Find Mii - Dark Room"        # battery B
+python console_capture.py navigate --track "Find Mii - Dark Room" --no-home-check   # skip the process-list look
 python console_capture.py --eye-dir <get_screen PNG folder> -v navigate --track "Find Mii - Dark Room"   # beside an MCP session
 python console_capture.py record BATTERY_A.wav --passes 2 --seconds-per-pass 36.1
 python console_capture.py verdict capture.wav render.wav
@@ -341,14 +359,16 @@ stop-tap send, no-stop-tap no-op), the volume walk (happy / arbitrary start /
 close-on-failure / step law / screen parse), the verdict exit-code mapping, and
 the NTR on/off perturbation A/B. Added with #23 and #47: the **Process-list
 start check** (page reading and wrap, real process rows of a clean and a
-suspended console, refusal naming the software, unreadable list refused,
-refusal before any navigation input), the **plaza predicates on real-frame
+suspended console, refusal of a suspended plaza, a lost page press / a torn,
+truncated or unparsable readout refused rather than read short, the check
+run before a step's own taps and kept under the fixed-count override, the
+`--no-home-check` opt-out, refusal before any navigation input), a **frame
+that never arrives presses nothing** in a closed-loop step, the **plaza predicates on real-frame
 crops** (`tests/fixtures/real/`), the **title checkpoint** on the Dark Room
 row (a neighbouring row stops the path before the play), the `template`
 predicate, `screens_from_image`, `DirectoryScreenSource`, and
 `SoundTestProfile` as data (a toy title with fixed entry steps, selected by
 `--profile`). `N3DS_MCP_ROOT` is no longer needed under a git worktree.
-**98 tests.**
 
 ## Open follow-ups
 
