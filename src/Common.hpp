@@ -30,6 +30,12 @@ struct Frame
 // or "..", does not end in a dot or space, and is not a Windows device name.
 std::string TypedName(const std::string& name, const std::string& type);
 
+// Lower-case a name's ASCII letters: the case-insensitive comparison Windows and
+// macOS apply to file names, and so the one UniqueNames (and, after it, the group
+// fallback check beside that pass) compares output names with, so a dump comes out
+// the same on every platform.
+std::string FoldedName(std::string name);
+
 // Give each record of one kind (wave archives, banks or groups) a name no other
 // record of the kind shares. `records` are the kind's records in record order, each
 // as the file id it names and its TypedName; the result is the name each is written

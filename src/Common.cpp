@@ -495,18 +495,18 @@ string TypedName(const string& name, const string& type)
 	return clean;
 }
 
+string FoldedName(string name)
+{
+	for (char& c : name)
+	{
+		c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+	}
+
+	return name;
+}
+
 vector<string> UniqueNames(const vector<pair<uint32_t, string>>& records)
 {
-	auto fold = [](string name)
-	{
-		for (char& c : name)
-		{
-			c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
-		}
-
-		return name;
-	};
-
 	// The first claimant of a name (folded) owns it; a later record naming another
 	// file is a collision, and one naming the same file is the same file again.
 	map<string, uint32_t> owner;
@@ -514,7 +514,7 @@ vector<string> UniqueNames(const vector<pair<uint32_t, string>>& records)
 
 	for (size_t i = 0; i < records.size(); ++i)
 	{
-		auto claim = owner.emplace(fold(records[i].second), records[i].first);
+		auto claim = owner.emplace(FoldedName(records[i].second), records[i].first);
 
 		collides[i] = !claim.second && claim.first->second != records[i].first;
 	}
@@ -543,7 +543,7 @@ vector<string> UniqueNames(const vector<pair<uint32_t, string>>& records)
 		}
 
 		// Records naming one file share the name the first of them was given.
-		auto known = renamed.find({ fold(name), records[i].first });
+		auto known = renamed.find({ FoldedName(name), records[i].first });
 
 		if (known != renamed.end())
 		{
@@ -555,12 +555,12 @@ vector<string> UniqueNames(const vector<pair<uint32_t, string>>& records)
 		string base = name + "_" + to_string(records[i].first);
 		string candidate = base;
 
-		for (unsigned attempt = 2; !taken.insert(fold(candidate)).second; ++attempt)
+		for (unsigned attempt = 2; !taken.insert(FoldedName(candidate)).second; ++attempt)
 		{
 			candidate = base + "_" + to_string(attempt);
 		}
 
-		renamed[{ fold(name), records[i].first }] = candidate;
+		renamed[{ FoldedName(name), records[i].first }] = candidate;
 		unique.push_back(candidate);
 	}
 

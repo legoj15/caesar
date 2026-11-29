@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <ios>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -70,6 +71,15 @@ struct Cgrp
 	// symbol-named directory). Looking the id up here lets the group extract into
 	// that name instead of a numeric duplicate.
 	std::map<int, std::string> NamesFromCsar;
+
+	// The archive's settled names of each kind a numeric fallback can collide
+	// with ("WARC", "BANK"), folded (Csar::NamesTakenByKind, the UniqueNames
+	// outputs); null for a group with no archive above it (Standalone.hpp),
+	// whose folder nothing else writes into. A group-resident file the INFO
+	// section does not enumerate falls back to TypedName(id), a name that never
+	// took part in the archive's collision pass, so Export checks it here and
+	// suffixes it apart when it lands on a name of its kind.
+	std::map<std::string, std::set<std::string>>* NamesTakenByKind = nullptr;
 	Options Opts;
 
 	// True when the group is a file converted on its own rather than a member of

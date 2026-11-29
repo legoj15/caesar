@@ -29,19 +29,30 @@ using namespace filesystem;
 // name share a folder, which loses nothing because the files each writes there have
 // different names (<name>.bcwar and numbered waves against <name>.bcbnk, .sf2 and
 // the sequences).
+//
+// `externalNamesClaim` says whether a record whose file is not in the archive takes
+// part. A wave archive or group whose file is external is never written (not even a
+// folder is made for it), so its name is free: leaving it out keeps an external
+// record from pushing a needless "_<file id>" suffix onto an internal one that
+// shares its symbol, and the external keeps its plain TypedName as it had before
+// the pass existed. A bank claims whatever its file is, because its folder is made
+// even when the file is not there and a bank that lives in a group is written under
+// the name its record got here.
 template <class Record>
-static void makeNamesUnique(vector<Record>& records)
+static void makeNamesUnique(vector<Record>& records, const vector<CsarFile>& files, bool externalNamesClaim)
 {
 	vector<size_t> at;
 	vector<pair<uint32_t, string>> named;
 
 	for (size_t i = 0; i < records.size(); ++i)
 	{
-		if (!records[i].FileName.empty())
+		if (records[i].FileName.empty() || (!externalNamesClaim && !files[records[i].Id].Internal))
 		{
-			at.push_back(i);
-			named.emplace_back(records[i].Id, records[i].FileName);
+			continue;
 		}
+
+		at.push_back(i);
+		named.emplace_back(records[i].Id, records[i].FileName);
 	}
 
 	vector<string> unique = UniqueNames(named);
@@ -453,11 +464,19 @@ bool Csar::Parse()
 	// Two records of one symbol would dump into one folder and overwrite each
 	// other's files; a name is final once the kind is complete, and the table a
 	// group names its files from is filled only then.
-	makeNamesUnique(CwarRecords);
+	makeNamesUnique(CwarRecords, Files, false);
 
 	for (const CsarCwar& cwar : CwarRecords)
 	{
 		NamesById[cwar.Id] = cwar.FileName;
+
+		// The kind's settled names, for the groups' numeric fallbacks (see
+		// NamesTakenByKind): a record that writes output is one a fallback must
+		// not land on, and an external wave archive writes nothing at all.
+		if (Files[cwar.Id].Internal)
+		{
+			NamesTakenByKind["WARC"].insert(FoldedName(cwar.FileName));
+		}
 	}
 
 	pos = Data + infoOffset + 8 + infoCbnkOffset;
@@ -502,12 +521,16 @@ bool Csar::Parse()
 		CbnkRecords.push_back(cbnk);
 	}
 
-	// As for the wave archives: a bank's folder is its own.
-	makeNamesUnique(CbnkRecords);
+	// As for the wave archives: a bank's folder is its own. Every bank record
+	// claims, even one whose file is not in the archive (see makeNamesUnique).
+	makeNamesUnique(CbnkRecords, Files, true);
 
 	for (const CsarCbnk& cbnk : CbnkRecords)
 	{
 		NamesById[cbnk.Id] = cbnk.FileName;
+
+		// The kind's settled names for the groups' numeric fallbacks, as above.
+		NamesTakenByKind["BANK"].insert(FoldedName(cbnk.FileName));
 	}
 
 	pos = Data + infoOffset + 8 + infoCseqOffset;
@@ -756,8 +779,9 @@ bool Csar::Parse()
 	}
 
 	// A group is dumped as <name>.bcgrp beside the archive's other output: two of
-	// one symbol would overwrite one file.
-	makeNamesUnique(CgrpRecords);
+	// one symbol would overwrite one file. A group whose file is external is only
+	// reported, never written, so as with the wave archives it does not claim.
+	makeNamesUnique(CgrpRecords, Files, false);
 
 	return true;
 }
@@ -1151,6 +1175,7 @@ bool Csar::Export(const string& archiveDir)
 			// its own Cbnk/Cseq children are windows into this same Csar::Data.
 			Cgrp group(grpFile, pos, cgrpLength, &Cwars, CseqsFromCsar, NamesById, Opts, Ctx);
 			group.WaveSounds = &WaveSounds;
+			group.NamesTakenByKind = &NamesTakenByKind;
 
 			// Parse the group's model, then run its child-dump/recurse walk, back to
 			// back (mirrors the other children): the two-loop deferral inside the

@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <ios>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -250,6 +251,14 @@ struct Csar
 	// numeric id -- so this map is handed to Cgrp to carry the name across that
 	// boundary and avoid a numeric-named duplicate.
 	std::map<int, std::string> NamesById;
+
+	// The names UniqueNames settled on for each kind a group can name a file of
+	// ("WARC", "BANK"), ASCII-case-folded as that pass compares. A group-resident
+	// file the INFO section does not enumerate is named by the numeric fallback
+	// TypedName(id), which never took part in the pass and so can be a name the
+	// pass settled on for a record of the same kind; Cgrp suffixes such a fallback
+	// apart against this table (see Cgrp::NamesTakenByKind).
+	std::map<std::string, std::set<std::string>> NamesTakenByKind;
 
 	// Which sequence ids Export converts directly at this (Csar) level; handed to
 	// each Cgrp so a group does not re-extract a sequence already written here.

@@ -791,6 +791,25 @@ House rules:
 
 ### Fixed
 
+- **A group's unnamed files no longer overwrite an output the archive named
+  (#71).** Two gaps the symbol-collision pass (#37) left. A group-resident wave
+  archive or bank the INFO section does not enumerate is named by the numeric
+  fallback `WARC_<id>` / `BANK_<id>`, which never took part in that pass: a
+  direct wave archive whose symbol is literally `WARC_40`, beside a group
+  holding an unnamed wave archive of file id 40, both wrote
+  `WARC_40/WARC_40.bcwar` and the group's later write destroyed the archive's.
+  The fallback is now checked against the names the pass settled on for that
+  kind (case-folded, as the pass compares) and suffixed apart (`WARC_40_2`,
+  ...) when it lands on one; a fallback nothing shares keeps its name. And an
+  external record -- a wave archive or group whose file is not in the archive --
+  no longer claims a name in the pass: nothing is written for it, so it could
+  only push a needless `_<file id>` suffix onto an internal record sharing its
+  symbol, which keeps its bare name again (banks still claim whatever their
+  file is: a bank's folder is made even for an absent file, and a bank that
+  lives in a group is written under the name its record got). Output impact:
+  output-identical over the 93-archive corpus (no archive holds either case),
+  so only a crafted or future archive changes.
+
 - **A drum kit is reachable from any channel of a converted `.mid` (#65).** A
   kit (a bank instrument of type `0x6002`) was written to SoundFont bank 128
   only, but a sequence's program change selects it like any instrument, through

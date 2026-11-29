@@ -237,7 +237,7 @@ an exit 0 still wrote the rest.
   the last group's copy. `direct-wsd-war-in-later-group` is its counterpart: the archive's own
   wave sound file plays a wave archive that only a later group holds, and still resolves.
 
-Ten fixtures (`*-symbol-*`) use a sixth base, built by `build_named_archive`: an archive
+Twelve fixtures (`*-symbol-*`) use a sixth base, built by `build_named_archive`: an archive
 whose INFO records carry symbols the fixture picks (wave archives of different waves, empty
 banks, a bank record whose file lives in an extra group, groups), each record with its own
 file id. They check the one thing the output names must do whatever the symbols are: every
@@ -250,6 +250,14 @@ table a group names its files from). `warc-symbol-collision`, `bank-symbol-colli
 `group-bank-symbol-collision` and `group-symbol-collision` give three or two different
 records one symbol (once in another case, which Windows folds onto it): each used to
 overwrite the one before, so only one folder, one `.sf2` or one `.bcgrp` was left.
+`warc-fallback-collision` pairs a direct wave archive whose symbol is literally `WARC_5`
+with a group holding an unnamed wave archive of file id 5: the group's numeric fallback
+name never took part in the collision pass, so it landed on the same folder and the
+group's later write replaced the archive's `.bcwar` (both must survive). Its counterpart
+`external-warc-symbol-collision` gives a wave-archive record with no file in the archive
+and an internal one the same symbol: nothing is written for the external one, so it must
+not claim the name -- the internal one keeps the bare `W` folder rather than being
+suffixed off it (`W_1` must not exist).
 `bank-symbol-empty` gives two banks an empty symbol, which used to make the bank's folder
 the archive's own, both banks writing one loose `.bcbnk` and `.sf2`.
 `bank-symbol-reserved-device` (CON, NUL, COM1, aux.x) and `bank-symbol-trailing-dot-space`

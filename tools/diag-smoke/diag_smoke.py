@@ -1144,18 +1144,22 @@ def build_wave_sound_archive(cwsd, in_group=False, group_repeats=(), extra_files
     return build_wsd_archive([war, bytes(cwsd)] + list(extra_files), [], [0], 1 if sound_file is None else sound_file)
 
 
-def build_named_archive(wars=(), banks=(), absent_banks=(), groups=()):
+def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wars=()):
     """An archive whose INFO records carry the given symbols, so a name the archive
     format lets a record choose can be chosen: Csar::Parse reads each record's symbol
     index into the STRG table, and every output directory and file is named from it.
 
     `wars` are (symbol, samples) pairs, each a wave archive of the archive's own (one
-    PCM8 wave of those samples); `banks` are symbols of banks of its own (an empty
-    bank, converted to a .sf2); `absent_banks` are symbols of bank records whose file is
-    not in the archive's FILE table, the bank itself living in an extra group (called
-    "G") under the record's file id, as a real archive's group-resident banks do;
-    `groups` are (symbol, [(file id, blob)]) pairs, each an embedded group. File ids
-    follow the file table: wave archives, banks, absent banks, then groups.
+    PCM8 wave of those samples); `absent_wars` are symbols of wave-archive records
+    whose file is not in the archive's FILE table, listed AHEAD of `wars` so the
+    external record is the first claimant of a symbol an internal one shares (the
+    internal record is the one whose folder the run writes); `banks` are symbols of
+    banks of its own (an empty bank, converted to a .sf2); `absent_banks` are symbols
+    of bank records whose file is not in the archive's FILE table, the bank itself
+    living in an extra group (called "G") under the record's file id, as a real
+    archive's group-resident banks do; `groups` are (symbol, [(file id, blob)]) pairs,
+    each an embedded group. File ids follow the file table: absent wave archives, wave
+    archives, banks, absent banks, then groups.
     """
     files = []          # blobs, None for an absent file
     war_records = []
@@ -1167,6 +1171,10 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=()):
         if symbol not in symbols:
             symbols.append(symbol)
         return symbols.index(symbol)
+
+    for symbol in absent_wars:
+        war_records.append(u32(len(files)) + u32(0) + u32(1) + u32(symbol_index(symbol)))
+        files.append(None)
 
     for symbol, samples in wars:
         war_records.append(u32(len(files)) + u32(0) + u32(1) + u32(symbol_index(symbol)))
@@ -1802,6 +1810,29 @@ def build_group_symbol_collision():
         ("G", [(100, build_bcwar([build_cwav_pcm8(samples=FIRST_SAMPLES)]))]),
         ("G", [(101, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))]),
     ])
+
+
+def build_warc_fallback_collision():
+    # Cgrp::Export's nameFor: a direct wave archive whose symbol is literally "WARC_5"
+    # and a group holding an UNNAMED wave archive of file id 5. The group's numeric
+    # fallback name (TypedName of the id) never took part in Csar::Parse's UniqueNames
+    # pass, so it came out "WARC_5" too: both wrote WARC_5/WARC_5.bcwar and the group's
+    # later write replaced the archive's. The fallback is checked against the names the
+    # pass settled on for the kind and suffixed apart, so both wave archives survive.
+    return build_named_archive(
+        wars=[("WARC_5", FIRST_SAMPLES)],
+        groups=[("G", [(5, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])],
+    )
+
+
+def build_external_warc_symbol_collision():
+    # Csar::Parse's makeNamesUnique: a wave-archive record whose file is not in the
+    # archive (nothing is ever written for it -- no folder, no dump) and an internal
+    # one share the symbol "W". The external record used to claim the name in the
+    # UniqueNames pass, pushing the needless "_1" suffix onto the internal one's
+    # folder; only records the archive exports claim now, so the internal one keeps
+    # the bare name.
+    return build_named_archive(absent_wars=["W"], wars=[("W", FIRST_SAMPLES)])
 
 
 def build_bank_symbol_reserved_device():
@@ -2671,6 +2702,15 @@ CASES = [
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_count(".bcgrp", 2), check_waves(FIRST_SAMPLES, SECOND_SAMPLES)),
          inputs=named_input("group-symbol-collision", build_group_symbol_collision)),
+    Case("warc-fallback-collision", "a group's unnamed wave archive falls back to the name a direct wave archive's symbol took: both survive, the fallback suffixed",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcwar", 2), check_waves(FIRST_SAMPLES, SECOND_SAMPLES)),
+         inputs=named_input("warc-fallback-collision", build_warc_fallback_collision)),
+    Case("external-warc-symbol-collision", "an external wave-archive record and an internal one share a symbol: the internal one keeps the bare name",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcwar", 1), check_waves(FIRST_SAMPLES)),
+         files=("W/W.bcwar",), absent=("W_1/W_1.bcwar",),
+         inputs=named_input("external-warc-symbol-collision", build_external_warc_symbol_collision)),
     Case("bank-symbol-reserved-device", "banks named CON, NUL, COM1 and aux.x are written like any other",
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_contained, check_count(".bcbnk", 4), check_count(".sf2", 4)),

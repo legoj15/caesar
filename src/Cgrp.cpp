@@ -326,7 +326,32 @@ bool Cgrp::Export()
 			return it->second;
 		}
 
-		return TypedName(to_string(id), type);
+		string name = TypedName(to_string(id), type);
+
+		// The fallback never took part in the archive's UniqueNames pass, so it
+		// can be a name that pass settled on for a record of the same kind: a
+		// direct wave archive whose symbol is literally "WARC_<n>" and a group's
+		// unnamed wave archive of file id n both composed WARC_n/WARC_n.bcwar,
+		// and the group's later write replaced the archive's. Suffix the fallback
+		// apart the way UniqueNames suffixes a colliding record, against the
+		// kind's settled names (folded, as that pass compares); a fallback
+		// nothing shares keeps its name, so only a colliding archive changes.
+		if (NamesTakenByKind != nullptr)
+		{
+			auto kind = NamesTakenByKind->find(type);
+
+			if (kind != NamesTakenByKind->end())
+			{
+				const string bare = name;
+
+				for (unsigned attempt = 2; kind->second.count(FoldedName(name)) != 0; ++attempt)
+				{
+					name = bare + "_" + to_string(attempt);
+				}
+			}
+		}
+
+		return name;
 	};
 
 	for (uint32_t i = 0; i < Files.size(); ++i)
