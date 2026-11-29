@@ -210,9 +210,11 @@ class FakeRosalinaMenu:
                  "Toggle Wireless", "Toggle Power Button",
                  "Toggle power to card slot", "Change screen brightness"]
 
+    PAGE = 18   # process-list rows per page (live-read 2026-11-28)
+
     def __init__(self, enabled: bool = False, value: int = 85,
-                 on_screenshot=None) -> None:
-        self.state = "closed"   # closed | root | sysconfig | volume
+                 on_screenshot=None, processes=None) -> None:
+        self.state = "closed"   # closed | root | sysconfig | volume | process-list
         self.cursor = 0
         self.enabled = enabled
         self.value = value
@@ -223,6 +225,9 @@ class FakeRosalinaMenu:
         # framebuffer BMPs (the real menu writes them to /luma/screenshots/).
         self._on_screenshot = on_screenshot
         self.screenshots_taken = 0
+        # (pid, name, started_ms) rows behind "Process list"; the screen lists
+        # PAGE of them, DRIGHT/DLEFT page and wrap, as the real one does.
+        self.processes = list(processes) if processes is not None else []
 
     # -- input-client surface ----------------------------------------------- #
     def press(self, buttons, hold_ms: int = 120) -> None:
@@ -255,10 +260,29 @@ class FakeRosalinaMenu:
             elif "A" in keys and self.ROOT[self.cursor] == "System configuration...":
                 self.state = "sysconfig"
                 self.cursor = 0
+            elif "A" in keys and self.ROOT[self.cursor] == "Process list":
+                self.state = "process-list"
+                self.cursor = 0
             elif "A" in keys and self.ROOT[self.cursor] == "Take screenshot":
                 self.screenshots_taken += 1
                 if self._on_screenshot is not None:
                     self._on_screenshot()
+        elif self.state == "process-list":
+            n = len(self.processes)
+            if "DDOWN" in keys:
+                self.cursor += 1
+            elif "DUP" in keys:
+                self.cursor -= 1
+            elif "DRIGHT" in keys:
+                self.cursor += self.PAGE
+            elif "DLEFT" in keys:
+                self.cursor -= self.PAGE
+            elif "B" in keys:
+                self.state = "root"
+                self.cursor = 5
+            if n:
+                self.cursor = (n - 1 if self.cursor < 0
+                               else 0 if self.cursor >= n else self.cursor)
         elif self.state == "sysconfig":
             if "DDOWN" in keys:
                 self.cursor = min(self.cursor + 1, len(self.SYSCONFIG) - 1)
@@ -287,6 +311,14 @@ class FakeRosalinaMenu:
             for i, e in enumerate(self.ROOT):
                 rows.append(RosalinaRow(30 + 11 * i,
                                         ("  >  " if i == self.cursor else "     ") + e))
+        elif self.state == "process-list":
+            rows.append(RosalinaRow(10, "   Process list"))
+            first = (self.cursor // self.PAGE) * self.PAGE
+            for k, (pid, name, started) in enumerate(
+                    self.processes[first:first + self.PAGE]):
+                mark = "  >  " if first + k == self.cursor else "     "
+                rows.append(RosalinaRow(
+                    30 + 11 * k, f"{mark}{pid:<7d} {name:<11s} {started}ms"))
         elif self.state == "sysconfig":
             rows.append(RosalinaRow(10, "   System configuration menu"))
             for i, e in enumerate(self.SYSCONFIG):
@@ -837,33 +869,165 @@ def test_clear_modals_presses_nothing_when_already_at_the_plaza(tmp_path, monkey
     assert res.data["checkpoints"][0]["repeats"] == 0
 
 
-def _home_bottom_frame(bar_left_rgb):
-    """A synthetic 320x240 HOME-menu bottom screen with the bar's left end
-    painted at a measured mean."""
-    from PIL import Image
+# =========================================================================== #
+# HOME start state: the Rosalina process list (theme-independent)
+# =========================================================================== #
+# The process rows below are REAL: read off a New 3DS's Rosalina "Process list"
+# on 2026-11-28 with the HOME menu showing nothing suspended (39 processes, three
+# pages of 18) and again with the StreetPass Mii Plaza suspended (the plaza is
+# "MEET", and an "nfc" helper starts with it; both were gone after the close).
+# Nothing in them depends on the HOME theme, which is the point: the colour
+# check they replace refused a clean console on the next theme.
+REAL_HOME_PROCESSES = [
+    (0, "fs", 329), (1, "loader", 330), (2, "pm", 331), (3, "sm", 331),
+    (4, "pxi", 332), (5, "rosalina", 336), (6, "ns", 4681), (7, "ptm", 4750),
+    (8, "cfg", 4875), (9, "gpio", 5064), (10, "i2c", 5135), (11, "mcu", 5205),
+    (12, "pdn", 5282), (13, "spi", 5346), (14, "ps", 5420), (15, "menu", 6085),
+    (16, "hid", 6265), (17, "codec", 6348), (18, "dsp", 6428), (19, "am", 6519),
+    (20, "gsp", 6631), (21, "qtm", 6801), (22, "camera", 6880), (23, "csnd", 6963),
+    (24, "mic", 9071), (25, "ir", 9206), (26, "nwm", 9398), (27, "socket", 9664),
+    (28, "http", 9867), (29, "ssl", 10085), (30, "cecd", 10241),
+    (31, "friends", 10451), (32, "ac", 10624), (33, "boss", 11320),
+    (34, "act", 11594), (35, "news", 11804), (36, "ndm", 11917),
+    (37, "nim", 12051), (38, "dlp", 12296),
+]
+REAL_PLAZA_SUSPENDED_PROCESSES = REAL_HOME_PROCESSES + [
+    (43, "MEET", 88988871), (44, "nfc", 88988992),
+]
 
-    img = Image.new("RGB", (320, 240), (12, 12, 12))
-    x, y, w, h = cc.HOME_BAR_LEFT_REGION
-    img.paste(bar_left_rgb, (x, y, x + w, y + h))
-    return img
+
+def _home_sess(tmp_path, processes):
+    """A session whose Rosalina driver reads a fake overlay with these processes,
+    plus a counting sink for navigation input and an eye that counts grabs: the
+    HOME check must use neither."""
+    menu = FakeRosalinaMenu(processes=processes)
+    eye = ScriptedEye([])
+    sink = CountingSink()
+    sess = ConsoleCaptureSession(_cfg(tmp_path), input_client=sink,
+                                 rosalina_driver=RosalinaMenuDriver(menu, menu),
+                                 screen_sources={"ntr": eye})
+    return sess, menu, eye, sink
 
 
-def test_path_refuses_before_any_tap_when_software_is_suspended(tmp_path, monkeypatch):
+def test_parse_process_rows_takes_rows_and_skips_the_rest():
+    rows = cc.parse_process_rows([
+        "   Process list",
+        "   >  0       fs          329ms",     # the cursor row keeps its marker
+        "      15      menu        6085ms",
+        "      43      MEET        88988871ms",
+        "",
+        "      not a process row",
+    ])
+    assert [(r.pid, r.name, r.started_ms) for r in rows] == [
+        (0, "fs", 329), (15, "menu", 6085), (43, "MEET", 88988871)]
+
+
+def test_known_system_modules_cover_a_real_clean_home_menu():
+    rows = [cc.ProcessRow(*r) for r in REAL_HOME_PROCESSES]
+    assert cc.unknown_processes(rows) == []
+    # every module in the known set was actually seen on the console
+    assert {r.name for r in rows} == set(cc.SYSTEM_PROCESS_NAMES)
+    suspended = [cc.ProcessRow(*r) for r in REAL_PLAZA_SUSPENDED_PROCESSES]
+    assert [p.name for p in cc.unknown_processes(suspended)] == ["MEET", "nfc"]
+
+
+def test_list_processes_reads_every_page_then_closes_the_overlay(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    menu = FakeRosalinaMenu(processes=REAL_HOME_PROCESSES)
+    rows = RosalinaMenuDriver(menu, menu).list_processes()
+    assert [(r.pid, r.name, r.started_ms) for r in rows] == REAL_HOME_PROCESSES
+    assert menu.state == "closed"
+    # 39 rows = pages of 18, 18, 3: two DRIGHT to reach the last page, one more
+    # that wraps to the first page and so ends the read
+    assert sum(1 for k in menu.press_log if k == frozenset({"DRIGHT"})) == 3
+
+
+def test_list_processes_of_a_single_page_ends_at_the_wrap(monkeypatch):
+    _no_deadzone(monkeypatch)
+    few = REAL_HOME_PROCESSES[:7]
+    menu = FakeRosalinaMenu(processes=few)
+    rows = RosalinaMenuDriver(menu, menu).list_processes()
+    assert [(r.pid, r.name, r.started_ms) for r in rows] == few
+
+
+def test_list_processes_closes_the_overlay_when_the_read_fails(monkeypatch):
+    _no_deadzone(monkeypatch)
+    menu = FakeRosalinaMenu(processes=[])   # "Process list" shows no rows at all
+    with pytest.raises(RuntimeError, match="process list"):
+        RosalinaMenuDriver(menu, menu).list_processes()
+    assert menu.state == "closed"           # never left the console frozen
+
+
+def test_home_check_passes_when_nothing_is_suspended(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
+    ok, note = sess.check_no_suspended_software()
+    assert ok, note
+    assert "39 system processes" in note
+
+
+def test_home_check_refuses_a_suspended_plaza_and_names_it(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    sess, menu, eye, sink = _home_sess(tmp_path, REAL_PLAZA_SUSPENDED_PROCESSES)
+    ok, note = sess.check_no_suspended_software()
+    assert not ok
+    assert "MEET (pid 43)" in note and "nfc (pid 44)" in note
+    assert "HOME, then X, then A" in note        # how to clear it
+
+
+def test_home_check_refuses_when_the_list_cannot_be_read(tmp_path):
+    # "Could not tell" must stop the path as firmly as "suspended": the next tap
+    # is the HOME press that resumes a suspended title.
+    class DeadDriver:
+        def list_processes(self):
+            raise RuntimeError("no reply on the command channel")
+
+    sess = ConsoleCaptureSession(_cfg(tmp_path), input_client=CountingSink(),
+                                 rosalina_driver=DeadDriver())
+    ok, note = sess.check_no_suspended_software()
+    assert not ok
+    assert "could not read the Rosalina process list" in note
+    assert "no reply on the command channel" in note
+    # and through navigate(): the same refusal at the home-ready checkpoint
+    res = sess.navigate(plaza_path_for_track("Entrance")[:1])
+    assert not res.ok and res.data["failed_step"] == "home-ready"
+
+
+def test_path_refuses_before_any_navigation_input_when_software_is_suspended(
+        tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
     _no_settle(monkeypatch)
     # With software suspended the path's first tap (HOME) would resume it, so
-    # the refusal has to come before anything is sent.
+    # the refusal has to come before any navigation input.
     path = plaza_path_for_track("Entrance")
-    sess, eye, sink = _eye_sess(tmp_path, [_home_bottom_frame((159, 7, 48))])
+    sess, menu, eye, sink = _home_sess(tmp_path, REAL_PLAZA_SUSPENDED_PROCESSES)
     res = sess.navigate(path)
     assert not res.ok
     assert res.data["failed_step"] == "home-ready"
-    assert sink.press_log == [] and sink.touch_log == []
+    assert "MEET" in res.message
+    assert sink.press_log == [] and sink.touch_log == []   # no HOME, no DLEFT, no touch
+    assert eye.grabs == 0                                   # and it never looked at a screen
+    # the only input was the overlay's own: the chord and the menu's presses
+    assert all("HOME" not in keys for keys in menu.press_log)
+    assert frozenset({"L", "DDOWN", "SELECT"}) in menu.press_log
+    assert menu.state == "closed"
 
-    # nothing suspended: the check passes and has itself sent nothing
-    sess, eye, sink = _eye_sess(tmp_path, [_home_bottom_frame((250, 65, 100))])
+
+def test_path_starts_when_nothing_is_suspended(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    _no_settle(monkeypatch)
+    path = plaza_path_for_track("Entrance")
+    sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
     res = sess.navigate(path[:1])
     assert res.ok, res.message
     assert sink.press_log == [] and sink.touch_log == []
+    assert res.data["checkpoints"][0]["step"] == "home-ready"
+
+
+def test_unknown_state_check_name_is_an_error(tmp_path):
+    sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
+    with pytest.raises(ValueError, match="unknown state check"):
+        sess.navigate([NavStep("look", (), settle_ms=0, state_check="no-such-check")])
 
 
 def _plaza_bottom_frame(view: str):
@@ -1004,6 +1168,14 @@ def _real_frame(screen: str, region, fixture: str):
     return img
 
 
+def _name_label(state: str):
+    return _real_frame("top", cc.PLAZA_NAME_LABEL_REGION, f"name_label__{state}.png")
+
+
+def _switch_tab(view: str):
+    return _real_frame("bottom", cc.PLAZA_SWITCH_ICONS_TAB_REGION, f"switch_tab__{view}.png")
+
+
 def _track_row(name: str):
     return _real_frame("top", cc.PLAZA_TRACK_ROW_REGION, f"track_row__{name}.png")
 
@@ -1016,6 +1188,80 @@ def _dark_room_row():
     img.paste(Image.open(cc.REFERENCE_DIR / "track_find_mii_dark_room.png").convert("RGB"),
               cc.PLAZA_TRACK_ROW_REGION[:2])
     return img
+
+
+@pytest.mark.parametrize("state, white", [
+    ("title_card", False),
+    ("title_card_walkable_entry", False),
+    ("announcement_card", False),
+    ("walkable_plaza", True),
+    ("walkable_plaza_2", True),
+    ("quick_plaza", True),
+])
+def test_plaza_main_predicate_on_real_frames(state, white):
+    # White only with no card or title card over the plaza -- in BOTH of its views.
+    ok, note = cc.RegionMeanVerifier().verify(
+        NavStep("look", (), cc.PLAZA_MAIN_EXPECT), _name_label(state))
+    assert ok is white, note
+
+
+@pytest.mark.parametrize("view, quick", [
+    ("walkable_plaza", False), ("walkable_plaza_2", False), ("quick_plaza", True),
+])
+def test_quick_plaza_predicate_on_real_frames(view, quick):
+    ok, note = cc.RegionMeanVerifier().verify(
+        NavStep("look", (), cc.QUICK_PLAZA_EXPECT), _switch_tab(view))
+    assert ok is quick, note
+
+
+def test_clear_modals_on_real_frames_title_card_then_card_then_plaza(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # The walkable view's entry as the console showed it: title card, an
+    # announcement card, then the plaza. Two A presses, then stop.
+    sess, eye, sink = _eye_sess(tmp_path, [_name_label("title_card"),
+                                           _name_label("announcement_card"),
+                                           _name_label("walkable_plaza")])
+    res = sess.navigate([_clear_modals_step()])
+    assert res.ok, res.message
+    assert sink.press_log == [("A",), ("A",)]
+
+
+def test_quick_plaza_start_presses_and_touches_nothing_before_the_music_player(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # A launch that opens straight into the quick plaza (the plaza remembers its
+    # view): the clear step sees a white name label and the toggle step sees the
+    # quick plaza's tab at once -- neither sends a thing.
+    sess, eye, sink = _eye_sess(tmp_path, [_name_label("quick_plaza"),
+                                           _switch_tab("quick_plaza")])
+    res = sess.navigate([_clear_modals_step(), _enter_quick_plaza_step()])
+    assert res.ok, res.message
+    assert sink.press_log == [] and sink.touch_log == []
+    assert [c["repeats"] for c in res.data["checkpoints"]] == [0, 0]
+
+
+def test_walkable_start_takes_one_touch_to_the_quick_plaza(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    sess, eye, sink = _eye_sess(tmp_path, [_name_label("walkable_plaza"),
+                                           _switch_tab("walkable_plaza"),
+                                           _switch_tab("quick_plaza")])
+    res = sess.navigate([_clear_modals_step(), _enter_quick_plaza_step()])
+    assert res.ok, res.message
+    assert sink.press_log == [] and sink.touch_log == [cc.PLAZA_VIEW_TOGGLE_TOUCH_XY]
+
+
+def test_a_modal_that_hides_the_label_is_never_passed_early(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # Whatever stands over the plaza and is not white at the label (every real
+    # overlay seen so far dims it) keeps the loop pressing -- and a plaza whose
+    # BOTTOM screen is not the quick plaza's is caught by the next step, which
+    # touches the toggle rather than letting the path go on to Y.
+    sess, eye, sink = _eye_sess(tmp_path, [_name_label("title_card")])
+    res = sess.navigate([_clear_modals_step()])
+    assert not res.ok and res.data["failed_step"] == "clear-modals"
+    sess, eye, sink = _eye_sess(tmp_path, [_switch_tab("walkable_plaza")])
+    res = sess.navigate([_enter_quick_plaza_step()])
+    assert not res.ok and res.data["failed_step"] == "enter-quick-plaza"
+    assert sink.touch_log == [cc.PLAZA_VIEW_TOGGLE_TOUCH_XY] * 2
 
 
 # --- the track list: a count is not proof, the highlighted title is ------------
@@ -1104,7 +1350,7 @@ def test_template_predicate_reports_a_size_mismatch_and_honours_the_limit(tmp_pa
         [NavStep("loop", (Tap(("A",),),), exp, repeat_until_max=2)])
 
 
-# --- a frame from the MCP's get_screen ---------------------------------------
+# --- frames from a directory (the harness beside an MCP session) --------------
 def test_screens_from_image_splits_the_composite_the_mcp_saves():
     from PIL import Image
     both = Image.new("RGB", (400, 480), (0, 0, 0))
@@ -1119,6 +1365,59 @@ def test_screens_from_image_splits_the_composite_the_mcp_saves():
     assert set(cc.screens_from_image(Image.new("RGB", (320, 240)))) == {"bottom"}
     with pytest.raises(ValueError, match="not a 3DS frame"):
         cc.screens_from_image(Image.new("RGB", (123, 45)))
+
+
+def test_directory_eye_uses_only_a_frame_saved_after_the_grab_began(tmp_path):
+    import threading
+    import time as real_time
+    from PIL import Image
+
+    import os
+
+    old = tmp_path / "before.png"
+    Image.new("RGB", (400, 480), (9, 9, 9)).save(old)     # a look of an earlier screen
+    # File times and this process's clock disagree on Windows (a frame saved a
+    # moment before the grab sometimes read as newer than it), so "after the
+    # grab began" must not be a clock comparison: even a frame stamped far in
+    # the future is stale if it was already there.
+    future = real_time.time() + 3600
+    os.utime(old, (future, future))
+    eye = cc.DirectoryScreenSource(tmp_path, timeout_s=0.3, poll_s=0.02)
+    assert eye.grab(NavStep("x", ()), "top") is None       # stale frames never pass
+
+    def drop():
+        real_time.sleep(0.15)
+        both = Image.new("RGB", (400, 480), (0, 0, 0))
+        both.paste((10, 200, 30), (0, 0, 400, 240))
+        both.save(tmp_path / "after.png")
+        past = real_time.time() - 86400                    # and a new frame is new
+        os.utime(tmp_path / "after.png", (past, past))     # whatever its file time says
+
+    eye = cc.DirectoryScreenSource(tmp_path, timeout_s=3.0, poll_s=0.02)
+    t = threading.Thread(target=drop)
+    t.start()
+    frame = eye.grab(NavStep("x", ()), "top")
+    t.join()
+    assert frame is not None and frame.size == (400, 240)
+    assert frame.getpixel((5, 5)) == (10, 200, 30)
+    assert eye.last_used.endswith("after.png")
+
+
+def test_directory_eye_skips_a_file_that_lacks_the_requested_screen(tmp_path):
+    import threading
+    import time as real_time
+    from PIL import Image
+
+    eye = cc.DirectoryScreenSource(tmp_path, timeout_s=0.3, poll_s=0.02)
+
+    def drop_top_only():
+        real_time.sleep(0.1)
+        Image.new("RGB", (400, 240), (1, 2, 3)).save(tmp_path / "top.png")
+
+    t = threading.Thread(target=drop_top_only)
+    t.start()
+    assert eye.grab(NavStep("x", ()), "bottom") is None    # only a top screen arrived
+    t.join()
 
 
 # =========================================================================== #

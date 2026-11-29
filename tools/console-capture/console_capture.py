@@ -192,6 +192,30 @@ ROSALINA_VOLUME_ENTRY = "Control volume"
 #     vanished without a trace); POST_MENU_CLOSE_DEADZONE_S waits it out.
 POST_MENU_CLOSE_DEADZONE_S = 1.2
 
+# The Rosalina root-menu entry that lists every running process (live-read
+# 2026-11-28: five DDOWN from the top on this Luma fork; the driver seeks it by
+# name instead of counting). The list shows "<pid>  <name>  <start>ms" rows,
+# 18 to a page; DRIGHT pages forward and wraps back to the first page.
+ROSALINA_PROCESS_LIST_ENTRY = "Process list"
+PROCESS_LIST_MAX_PAGES = 12
+
+# The processes present on the HOME menu with NOTHING suspended: the 3DS system
+# modules plus Luma's own "rosalina" and the HOME menu itself ("menu"). Read
+# from the Rosalina process list on a New 3DS (Luma3DS v13.5 fork, 2026-11-28,
+# 39 processes, pid 0..38, in creation order). Any other name is software: a
+# title running or SUSPENDED under the HOME menu (the plaza shows up as "MEET",
+# plus an "nfc" helper that exits with it -- both gone again after a close).
+# Unlike the bottom-bar colours this replaced, a process name does not depend on
+# the HOME theme. An unknown name is refused, which is the safe direction: a
+# module this firmware adds later costs a refused run and a one-line edit here,
+# never a HOME press that resumes a suspended title.
+SYSTEM_PROCESS_NAMES: frozenset[str] = frozenset({
+    "fs", "loader", "pm", "sm", "pxi", "rosalina", "ns", "ptm", "cfg", "gpio",
+    "i2c", "mcu", "pdn", "spi", "ps", "menu", "hid", "codec", "dsp", "am",
+    "gsp", "qtm", "camera", "csnd", "mic", "ir", "nwm", "socket", "http", "ssl",
+    "cecd", "friends", "ac", "boss", "act", "news", "ndm", "nim", "dlp",
+})
+
 
 # =========================================================================== #
 # Data model
@@ -273,6 +297,12 @@ class NavStep:
     a ``mean_rgb`` hint on ``expect``; navigate() refuses one without it before
     pressing anything, and always evaluates that predicate through a
     :class:`RegionMeanVerifier` regardless of the verifier the caller passed.
+
+    ``state_check`` names a precondition the SESSION evaluates instead of a
+    frame (see :meth:`ConsoleCaptureSession._run_state_check`): after the step's taps and settle the
+    session runs it and the checkpoint passes iff it returns ok. It is for a
+    fact no screen shows reliably (software suspended under the HOME menu),
+    so the step has no ``expect`` frame and, being a look, normally no taps.
     """
 
     name: str
@@ -282,6 +312,40 @@ class NavStep:
     source: str = "ntr"
     menu_leak_safe: bool = False
     repeat_until_max: int = 0
+    state_check: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class ProcessRow:
+    """One row of Rosalina's process list: kernel pid, the process's name, and
+    the start time in ms the list prints beside it."""
+
+    pid: int
+    name: str
+    started_ms: int
+
+
+_PROCESS_ROW_RE = re.compile(r"^\s*>?\s*(\d+)\s+(\S.*?)\s+(\d+)ms\s*$")
+
+
+def parse_process_rows(rows: Sequence[str]) -> list[ProcessRow]:
+    """The process rows among a Rosalina screen's text lines (the title row,
+    blank rows and anything else that is not ``<pid> <name> <N>ms`` are
+    skipped; the cursor row's leading ``>`` is accepted)."""
+    out: list[ProcessRow] = []
+    for text in rows:
+        m = _PROCESS_ROW_RE.match(text)
+        if m:
+            out.append(ProcessRow(int(m.group(1)), m.group(2), int(m.group(3))))
+    return out
+
+
+def unknown_processes(processes: Sequence[ProcessRow],
+                      system_names: frozenset[str] = SYSTEM_PROCESS_NAMES
+                      ) -> list[ProcessRow]:
+    """The processes that are not known system modules: running or suspended
+    software (an empty result means the HOME menu has nothing under it)."""
+    return [p for p in processes if p.name not in system_names]
 
 
 @dataclass
@@ -887,6 +951,45 @@ class RosalinaMenuDriver:
             scr = self.press_and_wait(("DDOWN",), after_epoch=scr.epoch)
         raise RuntimeError(f"cursor never reached {entry!r} within {max_steps} DDOWN steps")
 
+    # -- the process list ---------------------------------------------------- #
+    def list_processes(self) -> list[ProcessRow]:
+        """Every running process, read off the overlay's "Process list" screen.
+
+        Opens the overlay, seeks the entry by name, enters it, and pages with
+        DRIGHT until the list wraps back to its first page (the first pid of a
+        page is then no longer above the last one read), then closes the
+        overlay. The rows are text, so the result does not depend on the HOME
+        theme or on what the screens show. Like the volume walk it leaves the
+        overlay closed on every path, and the chord's DDOWN leaks into whatever
+        is under the overlay (harmless on the HOME menu, where this runs).
+        Raises RuntimeError naming the failing step.
+        """
+        processes: list[ProcessRow] = []
+        try:
+            self.open()
+            scr = self.seek_cursor(ROSALINA_PROCESS_LIST_ENTRY)
+            scr = self.press_and_wait(("A",), after_epoch=scr.epoch)
+            for _ in range(PROCESS_LIST_MAX_PAGES):
+                page = parse_process_rows([r.text for r in scr.rows])
+                if not page:
+                    raise RuntimeError(
+                        f"did not land on the process list (rows: {scr.text!r})")
+                if processes and page[0].pid <= processes[-1].pid:
+                    break  # wrapped to the first page: the whole list is read
+                processes.extend(page)
+                scr = self.press_and_wait(("DRIGHT",), after_epoch=scr.epoch)
+            else:
+                raise RuntimeError(
+                    f"the process list did not wrap within {PROCESS_LIST_MAX_PAGES} pages")
+        except BaseException:
+            try:
+                self.close()
+            except Exception:
+                pass
+            raise
+        self.close()
+        return processes
+
     # -- the volume-override walk ------------------------------------------- #
     @staticmethod
     def parse_volume_screen(scr: RosalinaScreen) -> tuple[Optional[bool], Optional[int]]:
@@ -1178,6 +1281,72 @@ class RosalinaScreenshotSource:
         return img
 
 
+class DirectoryScreenSource:
+    """An eye fed from outside: the first frame file that lands in a directory
+    AFTER the grab was asked for.
+
+    The console streams video to ONE host port (UDP 8001), and an n3ds MCP
+    session holds it, so a harness run alongside an agent's session has no NTR
+    frames of its own. The session can still see: every ``get_screen`` call
+    saves its frame as a PNG (``both`` as one 400x480 image, see
+    :func:`screens_from_image`). Point this eye at that folder
+    (``--eye-dir``) and ``navigate`` blocks at each checkpoint until the
+    session takes its next look, then verifies that frame with the normal
+    predicates -- the whole path runs as the harness's code, with the
+    session's screen as the only substitute. A frame saved before the grab
+    began is never used (a stale look of an earlier screen would pass a
+    checkpoint the console has not reached). ``timeout_s`` expiring returns
+    None, which the verifier reports as "no frame".
+    """
+
+    name = "directory"
+
+    def __init__(self, directory, *, pattern: str = "*.png",
+                 timeout_s: float = 120.0, poll_s: float = 0.25,
+                 decode: Optional[Callable[[Path], object]] = None) -> None:
+        self._dir = Path(directory)
+        self._pattern = pattern
+        self._timeout = timeout_s
+        self._poll = poll_s
+        self._decode = decode or RosalinaScreenshotSource._default_decode
+        self.last_used: Optional[str] = None
+
+    def _snapshot(self) -> dict:
+        """{path: (mtime_ns, size)} of every candidate file right now."""
+        seen = {}
+        for p in self._dir.glob(self._pattern):
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            seen[p] = (st.st_mtime_ns, st.st_size)
+        return seen
+
+    def grab(self, step: "NavStep", screen: str = "top"):
+        # "Saved after the grab began" is decided by SET DIFFERENCE against what
+        # the directory held when it began (a new name, or the same name with a
+        # new mtime/size), never by comparing file times with this process's
+        # clock: the two disagree by tens of milliseconds on Windows, and a
+        # frame saved just before the grab would sometimes read as newer.
+        before = self._snapshot()
+        deadline = time.monotonic() + self._timeout
+        while True:
+            now = self._snapshot()
+            fresh = sorted((key[0], p) for p, key in now.items()
+                           if before.get(p) != key)
+            for _, p in reversed(fresh):
+                try:
+                    screens = screens_from_image(self._decode(p))
+                except Exception:
+                    continue  # half-written, or not a 3DS frame: ask again
+                if screen in screens:
+                    self.last_used = str(p)
+                    return screens[screen]
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(self._poll)
+
+
 # =========================================================================== #
 # Plaza navigation path (live-verified on the console, 2026-07-18)
 # =========================================================================== #
@@ -1242,10 +1411,13 @@ PLAZA_TRACK_CHECKS: dict[str, ExpectScreen] = {
 # plausible row length; extra presses no-op at the edge) then 2x DRIGHT. (It was
 # the 4th tile / 3x DRIGHT on 07-18; the user removed/moved a tile since --
 # exactly why the count is not trusted and the banner checkpoint exists.)
-# Start-state contract (v0): HOME menu with NO suspended software -- a fresh
-# launch shows splash -> "Please wait" -> the "Careful!" modal ("Play"
-# preselected); resuming a suspended plaza skips all three, which this path
-# does not model.
+# Start-state contract: the HOME menu with NO suspended software -- the path's
+# first step looks (the Rosalina process list, below) and refuses before any
+# input otherwise, because the HOME press that opens this prefix RESUMES a
+# suspended title. A fresh launch shows splash -> "Please wait" and then
+# whichever of the "Careful!" modal, the title card and announcement cards are
+# due (none of them is always there); resuming a suspended plaza skips all of
+# it, which this path does not model.
 DEFAULT_HOME_TO_PLAZA_TAPS: tuple[Tap, ...] = (
     Tap(("HOME",), wait_ms=1500),
 ) + tuple(
@@ -1334,32 +1506,21 @@ QUICK_PLAZA_EXPECT = ExpectScreen(
 )
 
 
-# --- HOME-menu start state (measured 2026-11-26) -----------------------------
+# --- HOME-menu start state ---------------------------------------------------
 # The harness must start at the HOME menu with no software suspended. With
 # something suspended, the path's first tap (HOME) RESUMES it, and every tap
-# after that lands in that software. The HOME menu's bottom bar tells the two
-# apart: one plain bar with nothing suspended; Close / Manual / Resume, with a
-# darker left end, when software is suspended. Bottom screen (320x240):
+# after that lands in that software. The first step therefore LOOKS, through
+# the state check below, and refuses before any HOME press.
 #
-#   region (x, y, w, h)       | nothing suspended | plaza suspended
-#   bar left end (2, 224, ..) | (250, 65, 100)    | (159, 7, 48)
-#
-# The bar's colour comes from the console's HOME THEME, so the range below
-# belongs to the theme that was on the console when it was measured. After a
-# theme change, re-measure both states (get_screen saves each frame as a PNG).
-HOME_BAR_LEFT_REGION: tuple[int, int, int, int] = (2, 224, 6, 10)
-
-HOME_READY_EXPECT = ExpectScreen(
-    "home-nothing-suspended", "bottom",
-    region=HOME_BAR_LEFT_REGION,
-    hints={
-        "mean_rgb": ((225, 255), (40, 90), (75, 125)),
-        "note": "HOME menu with no software suspended (the bottom bar's left "
-                "end is the plain bar colour of this console's HOME theme; "
-                "measured 2026-11-26). If this fails: close the suspended "
-                "software, or return to the HOME menu, and start again.",
-    },
-)
+# The first version of this look was a colour on the HOME menu's bottom bar
+# (plain bar with nothing suspended, Close / Manual / Resume with a darker left
+# end when something is). It was tied to the HOME THEME: the console shuffles
+# themes per boot, and on the 2026-11-28 theme the nothing-suspended bar reads
+# (242, 242, 253) where the range wanted a red (250, 65, 100) -- a false refusal
+# on a clean console. The Rosalina process list is text, so it does not care:
+# nothing suspended = every process is a known system module
+# (:data:`SYSTEM_PROCESS_NAMES`); a suspended plaza adds "MEET" and "nfc".
+HOME_CLEAR_CHECK = "no-suspended-software"
 
 
 def plaza_entry_steps(
@@ -1371,7 +1532,9 @@ def plaza_entry_steps(
     """The plaza's steps from the HOME menu to the open track list.
 
     Flow (live-verified 2026-07-18 with fixed presses; the closed-loop steps
-    below have run only against measured frames): HOME -> select the
+    have run against real-frame crops and, step by step, by hand -- the one
+    whole-path run on the console, 2026-11-28, ended in a console crash at the
+    launch, see README): HOME -> select the
     plaza tile (banner checkpoint) -> A launches (splash + "Please wait",
     ~11 s) -> clear whatever stands before the plaza -> make sure the plaza is
     in its quick view -> Y switches the bottom grid to FEATURES -> touch selects
@@ -1398,9 +1561,11 @@ def plaza_entry_steps(
     steps: list[NavStep] = []
     if modal_clear_a_presses is None:
         # Look before the first tap: that tap is HOME, which resumes suspended
-        # software instead of opening the menu. No taps, so a refusal here has
-        # sent nothing to the console.
-        steps.append(NavStep("home-ready", (), HOME_READY_EXPECT, settle_ms=0))
+        # software instead of opening the menu. The look sends no navigation
+        # input (it opens Rosalina's overlay, which the HOME menu under it never
+        # sees), so a refusal here has not touched the plaza.
+        steps.append(NavStep("home-ready", (), settle_ms=0,
+                             state_check=HOME_CLEAR_CHECK))
     steps.append(NavStep(
         "select-plaza-tile",
         tuple(launch_taps),
@@ -1861,6 +2026,44 @@ class ConsoleCaptureSession:
             if tap.wait_ms > 0:
                 time.sleep(tap.wait_ms / 1000.0)
 
+    # -- state checks (NavStep.state_check) -------------------------------- #
+    def check_no_suspended_software(self) -> tuple[bool, str]:
+        """Is the HOME menu clear: no title running or suspended under it?
+
+        Reads Rosalina's process list (:meth:`RosalinaMenuDriver.list_processes`)
+        and refuses on any process that is not a known system module
+        (:data:`SYSTEM_PROCESS_NAMES`). It cannot be answered from a screen: the
+        HOME menu's cues (a "Suspended Software" panel, a Close / Manual /
+        Resume bar) are drawn in the console's HOME theme, which shuffles per
+        boot, and a colour range on them gave a false refusal on a clean
+        console. If the list cannot be read at all the answer is also no -- the
+        path's next tap is the HOME press that resumes suspended software, so
+        "could not tell" must stop it too.
+        """
+        try:
+            processes = self.rosalina_driver().list_processes()
+        except Exception as exc:
+            return False, (
+                f"could not read the Rosalina process list ({exc}); not starting, "
+                "because the HOME press that begins the path would RESUME a "
+                "suspended title. Needs the n3ds-mcp Luma fork's text readout "
+                "(port 4951).")
+        found = unknown_processes(processes)
+        if found:
+            names = ", ".join(f"{p.name} (pid {p.pid})" for p in found)
+            return False, (
+                f"software is running or suspended under the HOME menu: {names}. "
+                "Close it first (HOME, then X, then A on the suspended-software "
+                "bar), and start again. If this is a system module the list "
+                "does not know, add its name to SYSTEM_PROCESS_NAMES.")
+        return True, f"no software under the HOME menu ({len(processes)} system processes)"
+
+    def _run_state_check(self, name: str) -> tuple[bool, str]:
+        checks = {HOME_CLEAR_CHECK: self.check_no_suspended_software}
+        if name not in checks:
+            raise ValueError(f"unknown state check {name!r}; known: {sorted(checks)}")
+        return checks[name]()
+
     # -- stage 1: preflight ------------------------------------------------- #
     def preflight(self, *, reapply_volume: bool = True) -> StageResult:
         """File service reachable + NTR stream healthy, and (optionally)
@@ -2137,6 +2340,18 @@ class ConsoleCaptureSession:
             self._run_taps(step.taps)
             if step.settle_ms > 0:
                 time.sleep(step.settle_ms / 1000.0)
+            if step.state_check is not None:
+                ok, note = self._run_state_check(step.state_check)
+                checkpoints.append({"step": step.name, "index": i, "ok": ok,
+                                    "note": note, "repeats": 0})
+                if not ok:
+                    return StageResult(
+                        "navigate", False,
+                        f"checkpoint '{step.name}' (#{i}) failed: {note}",
+                        {"checkpoints": checkpoints, "failed_step": step.name,
+                         "failed_index": i},
+                    )
+                continue
             screen = step.expect.screen if step.expect else "top"
             try:
                 frame = self.screen_source(step.source).grab(step, screen)
@@ -2345,6 +2560,17 @@ def _build_cli():
     ap.add_argument("--captures-dir", help="Host directory for captured WAVs.")
     ap.add_argument("--profile", default=PLAZA_PROFILE.name, choices=sorted(PROFILES),
                     help="Sound-test profile (the title's navigation contract).")
+    ap.add_argument("--eye-dir", metavar="DIR",
+                    help="Take navigation checkpoint frames from PNGs that land "
+                         "in DIR (see DirectoryScreenSource) instead of the NTR "
+                         "stream -- for a run alongside an n3ds MCP session, "
+                         "which owns the video port.")
+    ap.add_argument("--eye-pattern", default="*.png", metavar="GLOB",
+                    help="Which files in --eye-dir are frames (default *.png).")
+    ap.add_argument("--eye-timeout", type=float, default=120.0, metavar="S",
+                    help="Seconds a checkpoint waits for the next frame.")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="Print every navigation checkpoint, not just the summary.")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("preflight", help="File-service + NTR health and volume re-apply.")
@@ -2394,13 +2620,22 @@ def main(argv: Optional[list[str]] = None) -> int:
         ap.error(f"unknown battery {args.battery!r} for profile {cfg.profile.name!r}; "
                  f"known: {sorted(cfg.profile.seconds_per_pass)}")
 
-    with ConsoleCaptureSession(cfg) as sess:
+    sources = None
+    if args.eye_dir:
+        sources = {"ntr": DirectoryScreenSource(
+            args.eye_dir, pattern=args.eye_pattern, timeout_s=args.eye_timeout)}
+
+    with ConsoleCaptureSession(cfg, screen_sources=sources) as sess:
         if args.cmd == "preflight":
             res = sess.preflight()
         elif args.cmd == "deploy":
             res = sess.deploy(args.bcsar)
         elif args.cmd == "navigate":
             res = sess.navigate(cfg.profile.path_for_track(args.track))
+            if args.verbose:
+                for c in res.data.get("checkpoints", []):
+                    print(f"  #{c['index']} {c['step']}: {'ok' if c['ok'] else 'FAIL'}"
+                          f" (repeats {c['repeats']}) {c['note']}")
         elif args.cmd == "record":
             spp = args.seconds_per_pass
             if spp is None and args.battery:

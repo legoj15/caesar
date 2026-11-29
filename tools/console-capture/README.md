@@ -22,7 +22,7 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
 | --- | --- | --- |
 | 1. preflight | `preflight()` | File service reachable + NTR stream healthy; re-applies the Rosalina volume-override pin **closed-loop against the text readout** (every press verified from the cursor text, the value read back from the `Value: [NN%]` row). |
 | 2. deploy | `deploy(bcsar)` | **Verify-first**, straight over the file service (`/luma/titles/` content lane, port 4952 — **no ftpd**): `ftp_get` the remote back and sha256-compare — identical bytes = "already deployed, verified" with no write; differing bytes are pushed then re-verified. Refuses a >16 MiB cartridge **before** transferring, and names a missing LayeredFS directory (the lane has no MKD). |
-| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed. |
+| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame (the path's first step: is software suspended under HOME?). |
 | 4. record | `record(out, passes, ...)` | ffmpeg/dshow capture of N passes' seconds, then a **level/noise assertion** (peak window, noise floor, both channels present; loud fail on clipping/silence). |
 | 5. verdict | `verdict(capture, render)` | Runs `console_tolerance.py`; maps exit 0/1/2 → PASS / out-of-tolerance / harness-error. |
 | 6. perturbation A/B | `perturbation_ab(...)` | Records the same pass twice, NTR streaming **on** then **off**, and reports whether the audio moved beyond noise (proves the stream doesn't perturb the DAC). |
@@ -64,10 +64,16 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   launching the wrong tile. The checkpoint fires *before* the launching A.
   (Today that checkpoint is prose-only — it proves a frame arrived, not that
   the banner is the plaza's; see the follow-ups.) Fresh
-  launch: splash + "Please wait" (~11 s) → "Careful!" modal ("Play"
-  preselected) → a **title card**, then the **announcement cards** (ONE `A`
-  each; the count varies per launch, so no fixed press list can know it — an
-  extra `A` past the last card opens your own Mii's menu, `B` backs out).
+  launch: splash + "Please wait" (~11 s), then whichever of a "Careful!"
+  modal ("Play" preselected; seen in July, **not in the three fresh launches
+  that finished on 2026-11-28** — quick plaza with a card, quick plaza bare,
+  walkable with the title card — so what shows it is unknown and no frame of
+  it exists), a
+  **title card** (it belongs to entering the walkable view) and the
+  **announcement cards** (ONE `A` each; the count varies per launch, so no
+  fixed press list can know it — an
+  extra `A` past the last card opens your own Mii's menu, `B` backs out) is
+  due — often none.
   `clear-modals` therefore runs **closed-loop** (`NavStep.repeat_until_max`,
   bound 9: the "Careful!" modal, the title card and seven cards): it grabs a
   frame and verifies FIRST — a plaza that is already there presses nothing —
@@ -86,6 +92,18 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   `RegionMeanVerifier` wrapping `AcceptingVerifier`, identity-checks any step
   carrying a `mean_rgb` hint). Passing an integer `modal_clear_a_presses`
   keeps the old fixed-count press list, for a caller with no usable eye.
+  **The "Careful!" modal is not in the predicate's evidence.** The loop passes
+  only when the name label reads white, and every overlay seen dims the whole
+  top screen (title card, announcement card and the "Please wait" box all read
+  dark there), so a modal of the same family keeps the loop pressing. A modal
+  that drew a white box exactly over `(126, 221, 24, 14)` would pass it early
+  (nobody can say, with no frame of it). The next step, `enter-quick-plaza`,
+  is a second gate: its tab region reads white only in the quick plaza, so a
+  path still behind a modal (whose input swallows the toggle touches) fails
+  there after two touches instead of reaching `Y`.
+  `tests/fixtures/real/` holds crops of REAL frames at the predicate regions
+  (cut with `frame_tool.py`) and the tests run the predicates and the clear
+  loop on them, for both views, the title card and the announcement card.
   **Two plaza views (measured 2026-11-26).** The plaza opens either in the
   walkable view (the crowd; top-right "Y Mii Filter") or in the quick plaza
   (your Mii alone; a "Y Switch Icons" tab on the bottom screen), and it
@@ -98,8 +116,9 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   in one touch (run by hand on the console; from the quick plaza the same
   button needs touch then `A`, and the walkable view it leads to opens with
   the title card). Only then is `Y` "Switch Icons"; in the walkable view it
-  opens the Mii filter. The closed-loop steps have run against the measured
-  frames and by hand, not yet as a whole navigation on the console.
+  opens the Mii filter. The closed-loop steps have run against real-frame
+  crops and by hand, step by step. The one run of the whole path on the
+  console (2026-11-28, below) ended in a console crash at the launch.
 - **Music Player**: press `Y` ("Switch Icons") to swap the bottom grid from
   StreetPass GAMES to plaza FEATURES — the games grid never contains it —
   then touch (52, 172) (row 3 col 1, the music note): touching a tile selects
@@ -123,9 +142,49 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   limit of 6. The first three rows sit in the first screen of the list, where
   the highlight is elsewhere; they keep the count only.
   `navigate --track "Find Mii - Dark Room"` takes it.
-- **Start-state contract (v0)**: HOME menu with **no suspended software**.
-  Close suspended software with HOME → `X` → `A`. Resuming a suspended plaza
-  skips the splash/modals, which the encoded path does not model.
+- **Start-state contract**: the HOME menu with **no suspended software**, and
+  the path's first step (`home-ready`) now checks it before any input that
+  navigates. It used to be a colour on the HOME menu's bottom bar, which
+  belongs to the console's **HOME theme**: the console shuffles themes per
+  boot, and on the 2026-11-28 theme the clean bar reads (242, 242, 253) where
+  the range wanted red, so it refused a clean console. The check is now
+  Rosalina's process list (`RosalinaMenuDriver.list_processes`, text, 18 rows
+  a page, DRIGHT pages and wraps; no screen is read): nothing suspended means
+  every process is one of the 39 known system modules (`SYSTEM_PROCESS_NAMES`,
+  read off a clean console). A suspended plaza adds `MEET` and an `nfc`
+  helper (both gone again after the close). Any other name refuses, naming
+  it, as does a list that cannot be read (no 4951 readout): the next tap is the
+  HOME press that RESUMES a suspended title, so "could not tell" stops the path
+  too. The look opens Rosalina's overlay (chord, menu presses, MENU_CLOSE) and
+  sends nothing the HOME menu under it acts on; the chord's DDOWN leaks, as
+  always. Close suspended software with HOME → `X` → `A`. Resuming a suspended
+  plaza skips the splash/modals, which the encoded path does not model.
+  **Live 2026-11-28:** with the plaza suspended the harness refused in 7 s
+  naming `MEET` and `nfc`, left the plaza suspended, and sent no HOME, D-pad or
+  touch.
+- **Running beside an n3ds MCP session**: the video port is a single bind
+  (below), so a run with an agent's MCP attached has no NTR frames. `--eye-dir
+  DIR` swaps the checkpoint eye for `DirectoryScreenSource`: each checkpoint
+  waits for the next PNG that lands in DIR (the MCP's `get_screen` saves one
+  per call — `both` as a 400x480 image, which `screens_from_image` splits) and
+  verifies it with the normal predicates. A frame saved before the checkpoint
+  began is never used. `-v` prints every checkpoint. The agent keeps calling
+  `get_screen` while the run waits; nothing else touches port 4951 meanwhile.
+- **Crash at the first whole-path run (2026-11-28, cause not established).**
+  The harness (home-ready, then the HOME→plaza prefix, then the launching A)
+  was driven with `--eye-dir`; the console lost the network about 12 s after
+  the launch (the splash was the last frame) and came back after a restart.
+  The newest Luma dump (`/luma/dumps/arm11/crash_dump_00000006.dmp`) is a
+  prefetch abort in process `pm`, core 1, in supervisor mode, with the program
+  counter (`0xff41de78`) on the kernel stack the thread was using (`sp`
+  `0xff41de60`) and `lr` in kernel space — a fault in the process manager's
+  kernel context, not in the plaza or the plugin. The two dumps before it
+  (`MEET`, prefetch aborts at `0x07001e30` / `0x07001f38`, the 3GX plugin's
+  mapping) are older incidents. What the run did first that the earlier
+  by-hand launches that day had not: it read the process list twice in a
+  minute (the screen polls every process at 20 Hz while it is open) and sent
+  HOME at the HOME menu before the prefix. That is correlation, not a cause.
+  Before relying on `home-ready`, reproduce it deliberately.
 - **Deploy semantics** (hardware-verified 2026-07-19): the boot-time Rosalina
   file service (TCP 4952, on at boot in dev mode) now has a **STOR-only
   `/luma/titles/` content lane** (16 MiB ceiling), so `deploy` pushes the
@@ -158,7 +217,8 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   own frames. Standalone runs own the stream; running *alongside* an MCP
   session means injecting a stub NTR eye (`ntr_client=`) and letting the
   session verify screens independently — the underlying `NTRClient` is the
-  identical class the MCP server runs. Related: **the 4951 command channel
+  identical class the MCP server runs (`--eye-dir` is that: see "Running beside
+  an n3ds MCP session"). Related: **the 4951 command channel
   serves one reader at a time** — a concurrent `console_status` /
   `read_rosalina_menu` from the MCP session can starve the harness's readout
   for >1 s (live-observed). The driver's outer read retries absorb it, but
@@ -244,6 +304,7 @@ python console_capture.py --ip 192.168.0.71 preflight
 python console_capture.py deploy path\to\MeetSound.bcsar
 python console_capture.py navigate --track "Main Theme 1"
 python console_capture.py navigate --track "Find Mii - Dark Room"        # battery B
+python console_capture.py --eye-dir <get_screen PNG folder> -v navigate --track "Find Mii - Dark Room"   # beside an MCP session
 python console_capture.py record BATTERY_A.wav --passes 2 --seconds-per-pass 36.1
 python console_capture.py verdict capture.wav render.wav
 python console_capture.py ab --passes 1
@@ -278,12 +339,16 @@ NTR default, per-step opt-in, unknown-source error), the **`SoundTestProfile`**
 (plaza path reproduced byte-for-byte, constant composition, config default,
 stop-tap send, no-stop-tap no-op), the volume walk (happy / arbitrary start /
 close-on-failure / step law / screen parse), the verdict exit-code mapping, and
-the NTR on/off perturbation A/B. Added with #23: the **title checkpoint** on the Dark Room row (a neighbouring
-row stops the path before the play), the `template` predicate,
-`screens_from_image`, and `SoundTestProfile` as data (a toy title with fixed
-entry steps, selected by `--profile`). `N3DS_MCP_ROOT` is no longer needed
-under a git worktree.
-**73 tests.**
+the NTR on/off perturbation A/B. Added with #23 and #47: the **Process-list
+start check** (page reading and wrap, real process rows of a clean and a
+suspended console, refusal naming the software, unreadable list refused,
+refusal before any navigation input), the **plaza predicates on real-frame
+crops** (`tests/fixtures/real/`), the **title checkpoint** on the Dark Room
+row (a neighbouring row stops the path before the play), the `template`
+predicate, `screens_from_image`, `DirectoryScreenSource`, and
+`SoundTestProfile` as data (a toy title with fixed entry steps, selected by
+`--profile`). `N3DS_MCP_ROOT` is no longer needed under a git worktree.
+**98 tests.**
 
 ## Open follow-ups
 
@@ -298,6 +363,14 @@ under a git worktree.
   playing state), cut with `frame_tool.py`.
   The `"rosalina-screenshot"` eye and the offline `ScreenSource` seam
   prerequisite are **done**.
+- **Whole-path runs from each start state on the console.** Only the refusal
+  with the plaza suspended has run (2026-11-28, correct). The full path from a
+  clean HOME menu crashed the console at its launch (see the crash note above),
+  and the quick-plaza start has not run. **Needs console**, and the crash
+  understood first.
+- **A frame of the "Careful!" modal.** Never seen in the three fresh launches
+  that finished on 2026-11-28 (it showed in July); see what shows it, capture
+  it, and add its label region to the real-frame fixtures. **Needs console.**
 - **The `select-plaza-tile` checkpoint is prose-only** (it proves a frame
   arrived, not that the top screen shows the plaza's banner), although the
   notes above call it the real guard against a wrong DRIGHT count. The banner
