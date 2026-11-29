@@ -175,6 +175,7 @@ $SourceArchives = @(
 #   Seq         --seq value (name or index)
 #   Rate        --rate
 #   MaxSeconds  --max-seconds (render mode only; caps a looping sequence)
+#   Loops       --loops (render mode only, optional; repeats of the song's loop)
 #   ExpectExit  required process exit code
 $Invocations = @(
     # C2 — the single-voice DSP proof (one hard-coded note at its root key).
@@ -245,6 +246,16 @@ $Invocations = @(
     # mask the law. Its rate bytes feed the LFO rate constant too, so it also moves
     # if that constant changes.
     @{ Name = 'lfo-magic';      Mode = '--render'; Source = 'meetsound'; Seq = 'SE_LEGEND_ENEMY_CLOSE_MAGIC'; Rate = 48000; MaxSeconds = 10;  ExpectExit = 0 }
+
+    # #17 — counted loops (0xD4 loop start / 0xFC loop end). SE_LEGEND_ENEMY_HEAL_MISS
+    # runs a finite counted loop: 30 note events with counted repeats, 6 with them off
+    # (--no-counted-repeats, the old schedule), so a change to the loop count, the
+    # frame stack or the per-repeat budget moves this render. SE_WAITING ends a loop
+    # whose count is 0 (its whole-song loop point): with --loops 1 its body plays
+    # twice, and the old player read on past the 0xFC instead. None of the ten
+    # renders above executes a counted loop.
+    @{ Name = 'loop-heal-miss'; Mode = '--render'; Source = 'meetsound'; Seq = 'SE_LEGEND_ENEMY_HEAL_MISS'; Rate = 48000; MaxSeconds = 10;  ExpectExit = 0 }
+    @{ Name = 'loop-waiting';   Mode = '--render'; Source = 'meetsound'; Seq = 'SE_WAITING';                Rate = 48000; MaxSeconds = 10;  Loops = 1; ExpectExit = 0 }
 )
 
 # ---------------------------------------------------------------------------
@@ -279,6 +290,9 @@ function Invoke-PgRenderOnce { param([object] $Inv, [hashtable] $SourcePaths, [s
     $argv = @($Inv.Mode, $src, '--seq', [string]$Inv.Seq, '--out', $wav, '--rate', [string]$Inv.Rate)
     if ($Inv.Mode -eq '--render' -and $Inv.ContainsKey('MaxSeconds')) {
         $argv += @('--max-seconds', [string]$Inv.MaxSeconds)
+    }
+    if ($Inv.Mode -eq '--render' -and $Inv.ContainsKey('Loops')) {
+        $argv += @('--loops', [string]$Inv.Loops)
     }
 
     $r = Invoke-PgProcess -Exe $Exe -Argv $argv

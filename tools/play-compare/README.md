@@ -6,7 +6,7 @@ MIDI against what the player schedules, and one that counts whether a drum kit
 reaches its preset (`kit_census.py`, below).
 
 The first two are for the question the render goldens cannot answer: *what did
-this change do, and to how much of the corpus?* The goldens say ten renders
+this change do, and to how much of the corpus?* The goldens say which pinned renders
 moved or did not; these say which notes and which sounds, and by how much. Both
 take two executables. Keep the "before" one by copying
 `build\Release\caesar-play.exe` aside before you rebuild.

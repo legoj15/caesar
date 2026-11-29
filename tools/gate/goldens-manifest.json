@@ -266,7 +266,7 @@
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 82D65BD2..), pinned 2026-11-28 (#30). Portamento duration witness (MeetSound SE_LEGEND_DEAMON_ARM_LOS, index 238): a -3 semitone 0xCF glide at time byte 15 lasts 0.1031 s under the console-validated byte^2 law (battery v2), 0.330 s under the superseded 1/byte law. Reverting the exponent moves this render and none of the other nine."
+      "provenance": "caesar-play 0.5.1 (exe 82D65BD2..), pinned 2026-11-28 (#30). Portamento duration witness (MeetSound SE_LEGEND_DEAMON_ARM_LOS, index 238): a -3 semitone 0xCF glide at time byte 15 lasts 0.1031 s under the console-validated byte^2 law (battery v2), 0.330 s under the superseded 1/byte law. Reverting the exponent moves this render and none of the other renders pinned at the time."
     },
     {
       "id": "play-lfo-magic",
@@ -279,7 +279,33 @@
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 82D65BD2..), pinned 2026-11-28 (#30). Pitch-LFO depth witness (MeetSound SE_LEGEND_ENEMY_CLOSE_MAGIC, index 209): two ~2.08 s notes under live pitch-target LFOs (depth 72 / rate 18 and depth 64 / rate 24, range 12, no delay); (depth / 128) x range semitones, console-measured through the DSP tap (battery v2 track B). Reverting to depth x range cents moves this render and none of the other nine."
+      "provenance": "caesar-play 0.5.1 (exe 82D65BD2..), pinned 2026-11-28 (#30). Pitch-LFO depth witness (MeetSound SE_LEGEND_ENEMY_CLOSE_MAGIC, index 209): two ~2.08 s notes under live pitch-target LFOs (depth 72 / rate 18 and depth 64 / rate 24, range 12, no delay); (depth / 128) x range semitones, console-measured through the DSP tap (battery v2 track B). Reverting to depth x range cents moves this render and none of the other renders pinned at the time."
+    },
+    {
+      "id": "play-loop-heal-miss",
+      "net": "play-goldens",
+      "kind": "play-render",
+      "root": "LocalAppData",
+      "rel": "caesar-play-goldens/goldens/renders/loop-heal-miss/sha.txt",
+      "sha256": null,
+      "pinnedRenderSha256": "02090208FC547CB2A291976158A5362D4A2AD1F1D5D13F4F826EDA16B47092FB",
+      "enforce": "none",
+      "gates": false,
+      "status": "local-regenerated",
+      "provenance": "caesar-play (exe EF067D9AEE89..), pinned 2026-11-29 (#79). Counted-loop witness (MeetSound SE_LEGEND_ENEMY_HEAL_MISS): a finite 0xD4/0xFC loop, 30 note events with counted repeats against 6 under --no-counted-repeats (the old schedule, which renders a different sha). Moves with the loop count, the loop frame stack or the per-repeat budget."
+    },
+    {
+      "id": "play-loop-waiting",
+      "net": "play-goldens",
+      "kind": "play-render",
+      "root": "LocalAppData",
+      "rel": "caesar-play-goldens/goldens/renders/loop-waiting/sha.txt",
+      "sha256": null,
+      "pinnedRenderSha256": "99DE10FAD28D1B387F6EAB829EB73D0F993C1798EAF0A22B61005282AE6576FC",
+      "enforce": "none",
+      "gates": false,
+      "status": "local-regenerated",
+      "provenance": "caesar-play (exe EF067D9AEE89..), pinned 2026-11-29 (#79). Whole-song loop witness (MeetSound SE_WAITING, --loops 1): ends a loop whose count is 0, so its 0xFC is the loop point and the body plays twice; the old player read on past the 0xFC (a different sha)."
     },
     {
       "id": "diag-goldens-set",

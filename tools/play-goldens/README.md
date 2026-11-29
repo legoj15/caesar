@@ -60,6 +60,8 @@ renders one WAV and pins its `sha256` + the process exit code. Current set:
 | `lpf-slide`      | `--render`      | meetsound  | SE_NEW_SLIDE_MAP            | C10 voice low-pass (`0xD8`): byte-to-corner mapping and the 1-pole topology |
 | `porta-deamon`   | `--render`      | meetsound  | SE_LEGEND_DEAMON_ARM_LOS    | portamento duration law (byte^2): a 3-semitone glide at time byte 15 lasts 0.1031 s; the superseded 1/byte law gives 0.330 s |
 | `lfo-magic`      | `--render`      | meetsound  | SE_LEGEND_ENEMY_CLOSE_MAGIC | pitch-LFO depth law, (depth / 128) x range semitones: two sustained notes with live pitch LFOs (depth 72 and 64, range 12); also moves with the LFO rate constant |
+| `loop-heal-miss` | `--render`      | meetsound  | SE_LEGEND_ENEMY_HEAL_MISS   | counted loops (#17): a finite 0xD4/0xFC loop plays its body `count` times (30 note events; 6 with the old schedule) |
+| `loop-waiting`   | `--render --loops 1` | meetsound | SE_WAITING           | whole-song loop point: a count-0 loop's 0xFC is taken once, so the body plays twice instead of the track reading on |
 
 ## What is NOT committed
 
