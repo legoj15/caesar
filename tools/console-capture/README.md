@@ -206,9 +206,10 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
     re-paginates the list and slides the row after its page boundary into a
     page already read, with every page-to-page check still holding. So after
     the wrap the read takes a second lap over every page and compares it pid
-    for pid with the first; any difference, or a lost press, refuses. An exit
-    during either lap shows, because the second lap reads the list as it stands
-    after the exit. The cost is twice the presses.
+    for pid with the first; any difference, or a lost press, refuses. The exit
+    of a process whose page was already read shows, because the second lap
+    reads the list as it stands after the exit. The cost is 2p-1 page presses
+    for a list of p pages, instead of p.
   - *Not run on the console:* only the first version of this look (commit
     `cfce184`: a lenient row parser, the first-pid wrap test alone, no
     torn/truncated checks, no `DUP`) has run on hardware, once, and it refused a

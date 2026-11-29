@@ -958,7 +958,7 @@ def test_list_processes_of_a_single_page_ends_at_the_wrap(monkeypatch):
 
 
 class ExitMidReadMenu(FakeRosalinaMenu):
-    """A process exits after the first page is read: the list re-paginates."""
+    """A process exits on the n-th DRIGHT (on_dright): the list re-paginates."""
 
     def __init__(self, exiting_pid, on_dright=1, **kw) -> None:
         super().__init__(**kw)
@@ -987,13 +987,13 @@ def test_a_process_exit_mid_read_is_an_unreadable_list_not_a_short_one(monkeypat
 
 
 @pytest.mark.parametrize("on_dright", [2, 3, 4, 5])
-def test_an_exit_on_any_page_of_either_lap_refuses(monkeypatch, on_dright):
+def test_an_exit_after_its_page_is_read_refuses_in_either_lap(monkeypatch, on_dright):
     _no_deadzone(monkeypatch)
-    # pid 20 (page 2 of 3) exits at each DRIGHT after page 2 is read. Exiting
-    # before page 3 is read slides pid 36 into page 2, already read, and the
-    # wrap re-reads an unchanged page 1; only the second lap sees it. (An exit
-    # on the first DRIGHT, before page 2 is read, leaves a complete read of the
-    # list as it then stands, and passes.)
+    # pid 20 (page 2 of 3) exits on DRIGHT 2 (page 2 -> 3: pid 36 slides into
+    # page 2, already read), 3 (the wrap) or 4 and 5 (during the second lap);
+    # each time page 2 reads differently on the second lap. (An exit on DRIGHT
+    # 1, before page 2 is read, leaves a true read of the list as it then
+    # stands, and passes.)
     menu = ExitMidReadMenu(20, on_dright=on_dright, processes=REAL_HOME_PROCESSES)
     with pytest.raises(RuntimeError):
         RosalinaMenuDriver(menu, menu).list_processes()

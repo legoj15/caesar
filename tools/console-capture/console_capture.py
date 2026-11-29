@@ -1060,10 +1060,12 @@ class RosalinaMenuDriver:
           list and slides the row after its page boundary into a page already
           read, which no page-to-page check sees. So after the wrap the read
           takes a second lap over every page and compares it pid for pid with
-          the first (a pid, not the whole row: an exited process's start time
-          becomes "Zombie"); any difference, or a lost press, refuses. An exit
-          during either lap differs, because the second lap reads the list as
-          it stands after the exit. It doubles the presses of the read;
+          the first (pid and start time, except that a start time may turn into
+          "Zombie", which an exited process shows); any difference, or a lost press, refuses. The exit
+          of a process whose page was already read differs, because the second
+          lap reads the list as it stands after the exit (one that exits before
+          its page is read is simply not listed, which is a true read). A list
+          of p pages takes 2p-1 page presses instead of p;
         * a torn, truncated or row-overflowed readout, or a row that does not
           parse (see :meth:`_read_process_page`).
 
@@ -1141,7 +1143,13 @@ class RosalinaMenuDriver:
                         "the process list did not move on DRIGHT during the second "
                         "lap (the press was lost); the list cannot be confirmed")
                 page, scr = self._read_process_page(scr)
-            if [r.pid for r in page] != [r.pid for r in want]:
+            # pid for pid, and the start time too unless either reads "Zombie": an
+            # exited process keeps its row as a zombie, but a recycled pid would
+            # carry a different start time
+            if len(page) != len(want) or any(
+                    r.pid != w.pid or (r.started_ms is not None and w.started_ms is not None
+                                       and r.started_ms != w.started_ms)
+                    for r, w in zip(page, want)):
                 raise RuntimeError(
                     "the process list changed while it was being read (page "
                     f"{k + 1} reads differently on the second lap); the list read "
