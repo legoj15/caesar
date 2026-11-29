@@ -97,7 +97,11 @@ void OutputClaims::AddInput(const string& fileName)
 	path file(fileName);
 	string key = KeyOf(file);
 
-	InputFiles.insert(key);
+	// An input named twice is one input: it is sized and its folders counted once.
+	if (!InputFiles.insert(key).second)
+	{
+		return;
+	}
 
 	// What IsInputByIdentity compares by, taken now, before any output is written.
 	// An input that cannot be sized (it does not exist) has no identity to match.
@@ -118,7 +122,7 @@ void OutputClaims::AddInput(const string& fileName)
 	// what lets a folder claim ask "does any input lie inside" in one lookup.
 	for (size_t cut = key.rfind('/'); cut != string::npos && cut > 0; cut = key.rfind('/', cut - 1))
 	{
-		InputFolders.insert(key.substr(0, cut));
+		++InputFolders[key.substr(0, cut)];
 	}
 }
 
@@ -180,7 +184,7 @@ void OutputClaims::ClaimFile(const path& output)
 	}
 }
 
-void OutputClaims::ClaimFolder(const path& folder)
+void OutputClaims::ClaimFolder(const path& folder, const path* owner)
 {
 	string key = KeyOf(folder);
 
@@ -191,7 +195,10 @@ void OutputClaims::ClaimFolder(const path& folder)
 		throw runtime_error("refusing to write into " + folder.string() + ": it is an input of this run, or the same file as one");
 	}
 
-	if (InputFolders.count(key) != 0)
+	auto inside = InputFolders.find(key);
+	size_t allowed = (owner != nullptr && KeyOf(owner->parent_path()) == key) ? 1 : 0;
+
+	if (inside != InputFolders.end() && inside->second > allowed)
 	{
 		throw runtime_error("refusing to write into " + folder.string() + ": an input of this run lies inside it");
 	}

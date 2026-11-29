@@ -41,22 +41,25 @@ House rules:
   `.log` is written for a loose file. Every output is checked against the other
   inputs of the run before it is written (archives included, since a loose file
   is often a child an archive would extract, so `caesar -o out game.bcsar
-  out/WARC_1/0.bcwav` is a collision). A loose output file is refused if it is an
+  out/game/WARC_1/0.bcwav` is a collision). A loose output file is refused if it is an
   input of the run or the same file as one under another name (a hard link), or
   if an earlier input already wrote it. A folder is refused if it is itself an
   input file, if an earlier input already wrote there, or if any input of the run
   lies anywhere inside it, even one no output name could collide with: the
   folder of a loose wave archive or group, and an archive's whole output folder,
-  which is claimed before it is extracted (an archive's files are not claimed one
-  by one, only its folder). A refused input fails with one `MESSAGE` line naming
+  which is claimed before it is extracted (the archive itself may lie directly in
+  that folder, since it writes only its `.log` and sub-folders beside itself;
+  an archive's files are not claimed one by one, only its folder and its `.log`,
+  so a hard link planted inside an archive's folder is not detected). A refused input fails with one `MESSAGE` line naming
   the path (`refusing to write ...`), the first input's output stays, later
   inputs still run, and the exit code is 1 at the end. So no loose file's output
   lands on an input, no archive is extracted into a folder that holds one, and no
   input's output replaces another's.
   Output impact for archives: every run of one archive is output-identical,
-  console included; two archives with one name given together with `-o` used to
-  be extracted into one shared folder, overwriting, and the second is now
-  refused. Only inputs that were rejected with a wrong-magic error before now
+  console included (also when it is re-extracted into the folder it lies in);
+  two archives with one name given together with `-o`, or one archive named
+  twice in a run, used to be extracted into one shared folder, overwriting, and
+  the second is now refused. Only inputs that were rejected with a wrong-magic error before now
   produce output.
 
 - **`tools/diag-smoke` pins the IMA-ADPCM decode.** A synthetic IMA wave that

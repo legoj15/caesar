@@ -61,7 +61,14 @@ public:
 	// an input whose name no output could take (`caesar a/x.bcwav a.bcwar` writes
 	// into a/, where a.bcwar's folder is a/a), because a folder that holds one of
 	// the run's inputs is not one the run should be writing into.
-	void ClaimFolder(const std::filesystem::path& folder);
+	//
+	// `owner` is the input whose folder this is, when that input may sit directly
+	// in it: an archive re-extracted where it lies (`caesar -o out out/game/game.bcsar`)
+	// writes only its .log and sub-folders beside itself, never a file of its own
+	// name, so it does not count against its own folder (the caller claims the .log
+	// with ClaimFile). A loose wave archive or group passes no owner: its waves and
+	// copies take names an input can carry.
+	void ClaimFolder(const std::filesystem::path& folder, const std::filesystem::path* owner = nullptr);
 
 private:
 	// True when `path` exists as a file that is the same file as an input of the
@@ -71,7 +78,8 @@ private:
 	bool IsInputByIdentity(const std::filesystem::path& path) const;
 
 	std::set<std::string> InputFiles;
-	std::set<std::string> InputFolders;
+	// How many distinct inputs lie (at any depth) inside each folder.
+	std::map<std::string, std::size_t> InputFolders;
 	std::set<std::string> Written;
 	std::map<std::pair<std::uintmax_t, std::filesystem::file_time_type>, std::vector<std::filesystem::path>> InputsByStamp;
 };

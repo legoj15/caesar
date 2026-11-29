@@ -1364,6 +1364,23 @@ def inputs_a_loose_input_in_an_archives_folder_then_the_archive():
     return list(reversed(inputs_archive_then_a_loose_input_in_its_folder()))
 
 
+def inputs_archive_in_its_own_folder():
+    # game.bcsar already lies in out/game/, the folder it extracts into: it writes
+    # only its .log and sub-folders beside itself, so the run must go ahead.
+    return [("out/game/game.bcsar", build_archive(direct_war=True)[0])]
+
+
+def check_both(*checks):
+    """A check that passes when every one of `checks` does."""
+    def check(out_dir, stem):
+        for one in checks:
+            problem = one(out_dir, stem)
+            if problem:
+                return problem
+        return None
+    return check
+
+
 def read_wav_pcm(path):
     """(channels, rate, sample width, PCM bytes) of a RIFF/WAVE file."""
     import wave
@@ -1601,6 +1618,11 @@ CASES = [
          None, 1, r"refusing to write", None,
          check=check_unchanged("game/WARC_0/0.bcwav", build_cwav_pcm8(PCM8_B)),
          inputs=inputs_a_loose_input_in_an_archives_folder_then_the_archive),
+    Case("standalone-archive-in-its-own-folder", "an archive extracted into the folder it already lies in: converts, archive intact",
+         None, 0, r"0\.bcwav", r"refusing to write",
+         check=check_both(check_unchanged("game/game.bcsar", build_archive(direct_war=True)[0]),
+                          check_has_types(".bcwar", ".bcwav", ".log")),
+         inputs=inputs_archive_in_its_own_folder),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
