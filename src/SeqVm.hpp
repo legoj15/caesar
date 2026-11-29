@@ -2,6 +2,7 @@
 
 #include "Cseq.hpp"
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <set>
@@ -11,11 +12,12 @@
 // The sequencing VM: what a parsed sequence (Cseq::Commands) executes, on which
 // track, at which tick. It steps all sixteen tracks one tick at a time in index
 // order, the way the engine's player loop does, and owns every rule that decides
-// the order of execution: track opens and ends, waits, jumps, calls, the [If]
-// gate, the variables and comparisons, and both budgets. What a command DOES to
-// the sound (notes, parameters, releases, tempo) is the consumer's: the VM hands
-// those to a SeqVmSink. The VM knows nothing of samples or seconds; a consumer
-// with a clock calls step() once per tick, one without calls run().
+// the order of execution: track opens and ends, waits, jumps, calls, counted
+// loops (for a consumer that asks for them), the [If] gate, the variables and
+// comparisons, and the budgets, a whole-song loop's included. What a command
+// DOES to the sound (notes, parameters, releases, tempo) is the consumer's: the
+// VM hands those to a SeqVmSink. The VM knows nothing of samples or seconds; a
+// consumer with a clock calls step() once per tick, one without calls run().
 //
 // Determinism. The VM holds no global or static state. Under a policy that never
 // parks (zeroLengthNoteParks false) it never calls SeqVmSink::trackSounding, and
@@ -33,7 +35,8 @@ using SeqVmCmdIt = std::map<uint32_t, CseqCmd>::const_iterator;
 enum class SeqVmStop
 {
 	Fin,           // 0xFF: the track is given back and cannot be opened again
-	LoopBack,      // an unconditional jump back to code the track already ran (the whole-song loop)
+	LoopBack,      // a whole-song loop point the track may not take again: an unconditional jump back to code
+	               // the track already ran, or the end of a counted loop whose count is 0 (it never ends)
 	StrayReturn,   // 0xFD with an empty call stack
 	ExecBudget,    // the track executed more commands than the budget allows
 	RanOffEnd,     // the track ran past the last command of the data
@@ -197,10 +200,10 @@ public:
 	// `track` stopped running.
 	virtual void trackStopped(int /*track*/, SeqVmStop /*why*/, uint64_t /*tick*/) {}
 
-	// `track` stopped running at `cmd`: the Fin, the stray Return, the jump of a
-	// whole-song loop, the command that tripped the execution budget (or
-	// commands.end() if the track was past its last command), commands.end()
-	// for running off the end.
+	// `track` stopped running at `cmd`: the Fin, the stray Return, the jump (or
+	// the 0xFC) of a whole-song loop, the command that tripped the execution
+	// budget (or commands.end() if the track was past its last command),
+	// commands.end() for running off the end.
 	virtual void stopped(int /*track*/, uint64_t /*tick*/, SeqVmStop /*why*/, SeqVmCmdIt /*cmd*/) {}
 
 	// Every command a track reaches, at the point the VM stamps it as reached:
@@ -220,7 +223,9 @@ public:
 	virtual void note(int /*track*/, const SeqVmNote& /*n*/) {}
 
 	// Any other executed command the VM does not consume, and such a command
-	// whose primary argument was dropped (dropped set).
+	// whose primary argument was dropped (dropped set). Under
+	// SeqVmPolicy::countedRepeats the VM consumes 0xD4 and 0xFC; otherwise they
+	// come here like any command that bears no time.
 	virtual void command(int /*track*/, const SeqVmCommand& /*c*/) {}
 
 	// Asked once per tick while a track is parked after a length-0 note under
@@ -269,6 +274,35 @@ struct SeqVmPolicy
 	LoopBack loopBack = LoopBack::EndTrack;
 	BadOpenOffset badOpenOffset = BadOpenOffset::KeepRoutine;
 
+	// Counted repeats, 0xD4 loop start and 0xFC loop end. With true (the player)
+	// the VM runs them: the body between the two plays `count` times in all (the
+	// engine's total-plays count), the count being 0xD4's argument, plain or read
+	// from a variable, and 0 meaning forever. A loop that never ends is a
+	// whole-song loop point, taken under wholeSongLoops below like the jump back;
+	// the VM consumes both commands (the sink hears neither). A 0xFC with no loop
+	// open at its own call level does nothing. Every command of every repeat counts
+	// against the track's execution limits: each repeat starts the per-track budget
+	// over, and a ceiling the loops cannot refill (SeqVm.cpp) ends a track that
+	// nests counts too deep to run out, with SeqVmStop::ExecBudget. With false (the
+	// converter) the flow ignores both and the sink gets them, which the converter
+	// writes as the EMIDI loop markers; it does not unroll a loop, so a consumer
+	// that compares against the converter's notes turns this off.
+	bool countedRepeats = true;
+
+	// How many times a track takes its whole-song loop point, the jump back or the
+	// end of a loop that never ends, before it stops there (SeqVmStop::LoopBack).
+	// The count is the track's own, one budget spent across all of its loop points
+	// (a track with two of them has n jumps between them, not n each): a track that
+	// loops over a different length takes as many jumps as any other. 0 = none: the
+	// first time a track reaches the point it ends, so the body has played once
+	// (the player's default and the converter's). With n, the body plays n + 1
+	// times in all, the first pass and n repeats. Every pass the track starts
+	// afresh for what it ran before:
+	// whatever the pass reached, inside the loop or past it, counts as not yet run
+	// (so a jump forward to code an earlier pass reached is not taken for a loop),
+	// its conditional-retake counts start over, and its execution budget does.
+	uint32_t wholeSongLoops = 0;
+
 	// How many OpenTrack commands take effect in one sequence; 0 = no limit (the
 	// player). The converter records at most 256 and ignores the opens after
 	// them. Every open that names an allocated track other than its opener
@@ -294,6 +328,7 @@ struct SeqVmPolicy
 		p.badOpenOffset = BadOpenOffset::StopRoutine;
 		p.maxOpens = 256;
 		p.zeroLengthNoteParks = false;
+		p.countedRepeats = false;
 		return p;
 	}
 };
@@ -339,6 +374,11 @@ public:
 	// The opens counted against SeqVmPolicy::maxOpens so far.
 	uint32_t opensRecorded() const { return recordedOpens; }
 
+	// Whole-song loop points taken so far (SeqVmPolicy::wholeSongLoops), over all
+	// tracks, and the repeats of counted loops that end (the bodies run again).
+	uint64_t wholeSongJumps() const { return loopJumps; }
+	uint64_t countedRepeatJumps() const { return repeatJumps; }
+
 private:
 	struct Track
 	{
@@ -367,15 +407,55 @@ private:
 
 		std::vector<uint32_t> callStack;
 
+		// A counted loop that is open: 0xD4 pushes one, the matching 0xFC repeats
+		// the body or pops it. `depth` is the call stack's size when it was
+		// pushed, so a loop belongs to its own call level: a Return drops the
+		// loops of the subroutine it leaves, and a 0xFC finds only the loops of
+		// its own level. Leaving a subroutine by a jump instead of a Return leaves
+		// its call level, and so its open loops, in place: a later 0xFC at that
+		// level closes the innermost of them. That is malformed code, and not
+		// modelled further; the corpus was not searched for it.
+		struct LoopFrame
+		{
+			size_t mark;         // reachLog.size() once the 0xD4 had run: what the body reaches comes after it
+			uint32_t start;      // the offset the body starts at (the command after the 0xD4)
+			uint32_t left;       // plays still to go, this one included; 0 = forever
+			size_t depth;
+		};
+
+		std::vector<LoopFrame> loopStack;
+
+		// Whole-song loop points this track has taken (SeqVmPolicy::wholeSongLoops).
+		// Cleared by an open: it belongs to the routine the track is running.
+		uint32_t wholeSongTaken = 0;
+
 		// Per-track control-flow bookkeeping. offsetVersion, condRetakes and the
 		// gated exits are cleared by an open: they belong to the routine the track
 		// is running, and a track can be opened on more than one. offsetVersion
 		// doubles as the "already reached" set for loop detection. execs is NOT
 		// cleared: the execution budget is per track across its re-opens, as the
 		// exporter's is per index.
-		std::map<uint32_t, uint64_t> offsetVersion;
+		//
+		// A reached offset keeps the vmVersion it was reached at and, when the policy
+		// can repeat code (countedRepeats or wholeSongLoops), its place in reachLog,
+		// which holds every command reached, in order. A loop that runs again rewinds
+		// to a place in that log (SeqVm::rewind): everything reached after it is
+		// forgotten, wherever in the data it lies, which an address range cannot do,
+		// since a body can jump to code outside its own span.
+		struct Reach
+		{
+			uint64_t version;
+			size_t logIndex;
+		};
+
+		std::map<uint32_t, Reach> offsetVersion;
+		std::vector<uint32_t> reachLog;
 		std::map<uint32_t, uint32_t> condRetakes;
+
+		// Commands executed since the budget was last refilled (a repeat of a counted
+		// loop, a whole-song pass) and in all (never refilled, the ceiling's count).
 		uint32_t execs = 0;
+		uint64_t execsTotal = 0;
 
 		// LoopBack::EscapeOnce only: every plain jump the [If] gate skipped in this
 		// routine (its offset -> its target and the gating comparison's tag), and
@@ -394,6 +474,8 @@ private:
 	void openTrack(int opener, SeqVmCmdIt openCmd);
 	void stopTrack(int track, SeqVmStop why, SeqVmCmdIt at);
 	void runTrack(int track);
+	void rewind(Track& t, size_t mark);
+	bool takeWholeSongLoop(Track& t, size_t mark);
 
 	const std::map<uint32_t, CseqCmd>& commands;
 	SeqVmPolicy policy;
@@ -411,6 +493,14 @@ private:
 
 	// The opens counted against SeqVmPolicy::maxOpens.
 	uint32_t recordedOpens = 0;
+
+	uint64_t loopJumps = 0;
+	uint64_t repeatJumps = 0;
+
+	// Whether the tracks keep Track::reachLog: only a policy that repeats code
+	// (countedRepeats or wholeSongLoops) ever rewinds, so the converter's walk,
+	// which does neither, keeps no log and runs as it did.
+	bool trackReach = false;
 
 	// A 48-slot variable file with the converter's scoping: 0-31 are shared
 	// across the (single) player (player-local 0-15 + global 16-31), 32-47 are

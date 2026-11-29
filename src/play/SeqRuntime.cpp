@@ -1318,6 +1318,11 @@ namespace play
 					rt.stats->loopDetected = true;
 				}
 
+				if (why == SeqVmStop::ExecBudget && rt.stats)
+				{
+					++rt.stats->execBudgetStops;
+				}
+
 				// The player's own stops (the loop point, the exec budget, a stray
 				// return, the end of the bank).
 				releaseChannels(rt, t, currentSample, Release::Untimed);
@@ -1662,7 +1667,7 @@ namespace play
 	}
 
 	bool renderSequence(LoadedArchive& arch, StereoBus& bus, uint32_t maxSeconds, RenderStats& stats,
-		SequenceTrace* trace)
+		SequenceTrace* trace, const RenderOptions& options)
 	{
 		if (!arch.seq)
 		{
@@ -1684,9 +1689,13 @@ namespace play
 		const uint32_t renderCap = rt.renderCap;
 
 		// The rules the converter's walk does differently stay the player's own:
-		// a whole-song loop ends the track, an open to no command leaves the target
-		// running, no open cap, and a length-0 note under note-wait parks its track.
-		const SeqVmPolicy policy = SeqVmPolicy::player();
+		// a whole-song loop point ends the track once its budget of jumps is spent
+		// (none unless RenderOptions asks for some), counted loops run their count,
+		// an open to no command leaves the target running, no open cap, and a
+		// length-0 note under note-wait parks its track.
+		SeqVmPolicy policy = SeqVmPolicy::player();
+		policy.wholeSongLoops = options.loops;
+		policy.countedRepeats = options.countedRepeats;
 
 		// The INFO allocateTrackFlags word. Track 0 is always kept: the sequence starts
 		// by opening track 0, and eShop SDK 11.2 forces bit 0 on (0x2DB76C orr r1, #1);
@@ -1834,6 +1843,8 @@ namespace play
 		}
 
 		stats.tickLength = vm.ticks();
+		stats.loopJumps = vm.wholeSongJumps();
+		stats.repeatJumps = vm.countedRepeatJumps();
 		stats.nativeSamples = bus.frames();
 		stats.tempoBpm = rt.tempoBpm;
 		stats.timebase = rt.timebase;

@@ -35,6 +35,12 @@ same. Two more verdicts are not comparisons: untraced (the player could not
 resolve the sequence, so there is nothing to compare with) and unpaired (no
 .mid, or several it could be: the tool never guesses).
 
+The player runs a counted loop (0xD4 loop start, 0xFC loop end) its count of
+times, and the converter does not: it writes the body once with EMIDI loop
+markers that carry the count. So the traces this tool compares against are made
+with `caesar-play --trace --no-counted-repeats` (the convert-and-trace form adds
+the flag itself; for an existing TRACE.tsv, make it with the flag).
+
 A sequence is paired through its name, its start offset and the bank it binds
 to, which is the folder the converter writes it into; the player prints all
 three in the trace's '# seq' summary lines. The file is <bank>/<name>.mid,
@@ -431,11 +437,16 @@ def compare_existing(mid_dir, trace_path):
 def convert_and_compare(caesar, play, archive, out_dir):
     """One archive through both executables, then compared. An archive the
     player exits on without a trace (it has no sequence to play) is skipped,
-    with the player's last line as the reason."""
+    with the player's last line as the reason.
+
+    The player is run with --no-counted-repeats: the converter writes a counted
+    loop (0xD4/0xFC) once, with EMIDI loop markers that carry the count, and does
+    not unroll it, so the notes it writes are the player's schedule with each
+    loop body played once."""
     label = archive_label(archive)
     shutil.rmtree(out_dir, ignore_errors=True)      # a kept --work may hold an earlier run's files
     try:
-        run = subprocess.run([play, '--trace', archive], capture_output=True)
+        run = subprocess.run([play, '--trace', archive, '--no-counted-repeats'], capture_output=True)
     except OSError as exc:
         fail('cannot run %s: %s' % (play, exc))
     if run.returncode != 0 or not run.stdout:

@@ -18,7 +18,8 @@ note the player predicts with what the console's DSP was told.
 The fourth, `mid_trace_compare.py`, turns the player on the converter's own
 output, which is how a conversion bug is told apart from a playback bug. The
 fifth, `zero_length_check.py`, is the same comparison on six small archives it
-builds itself, so it needs no corpus.
+builds itself, so it needs no corpus. The sixth, `loop_check.py`, checks how the
+player runs loops (counted repeats and `--loops`), again on archives it builds.
 
 ## trace_compare.py: did notes move, or only end elsewhere?
 
@@ -94,6 +95,18 @@ runs both executables itself, on the archives named and on those listed one
 per line in `--list`, `--jobs` of them at a time (a `--work` directory given is
 kept; the default temporary one is removed). The second compares an existing
 converter output directory with an existing trace.
+
+The player runs a counted loop (`0xD4` loop start, `0xFC` loop end) its count
+of times, and the converter does not unroll it: it writes the body once, with
+EMIDI loop markers that carry the count. So the player is run with
+`--trace --no-counted-repeats` (the first form adds the flag itself; for the
+second, make `TRACE.tsv` with it), which schedules each loop body once, as the
+converter's `.mid` has it. Without the flag 1,115 of the 38,507 sequences of the
+65 archives whose schedule changes would move verdict (2026-11-29): 529 `match`
+to `fewer`, 211 `more` to `fewer`, 166 `match` to `more`, 109 `more` to `differs`,
+99 `match` to `differs`, 1 `match` to `extra`. The moves to `more` come from
+loops that never end (count 0): the player now ends the track at their `0xFC`,
+and the converter still writes the code after it.
 
 A sequence is paired with its `.mid` through its name, its start offset and
 the bank it binds to, which is the folder the converter writes it into; the
@@ -177,6 +190,34 @@ through bank 128, where a player that forces the drum channel looks). Run it
 with the old and the new `caesar.exe` to judge a change to where kits are
 written. The synthetic form of the same check is
 `kit-program-change-off-the-drum-channel` in `tools/diag-smoke`.
+
+## loop_check.py: does the player run loops the way it should?
+
+    python tools/play-compare/loop_check.py --play PLAY [--keep DIR] [-v]
+
+The player runs a counted loop (`0xD4` loop start with a count, `0xFC` loop end)
+its count of times, a count of 0 meaning forever, and `--loops <n>` makes each
+track take its whole-song loop point n times before it ends there. A track's
+whole-song loop point is an unconditional jump back into code it has already
+run, or the `0xFC` of a loop whose count is 0. The count is the track's own, so
+two tracks that loop over different lengths each repeat their own length, and
+with n a looping track plays its body n + 1 times (the first pass and n
+repeats). This check builds small archives (the builders of `tools/diag-smoke`,
+the bank of `zero_length_check.py`), traces each with `caesar-play --trace` and
+asserts the track, tick and key of every note, so it needs no corpus: a counted
+loop of 3, nested loops, a count-0 loop with and without `--loops`, a jump back
+with `--loops 2` (it must end, not run to the cap), `--loops 0` as the default,
+two tracks of different lengths, a counted loop inside a whole-song loop, a jump
+forward and an `[If]` jump forward over code an earlier iteration or pass ran
+(each must be taken again, not read as a jump back), the same for code past the
+loop's own end that an iteration or pass jumped to (a pass forgets everything it
+reached, not only what lies between the loop's two ends), a loop in a subroutine, a
+return out of a loop, a loop whose count is a variable (a negative one is 0, forever;
+past 255 is 255), a track opened again (it starts its routine with its own budget),
+a nest of 255 x 255 loops bigger than the per-track execution budget (it must
+finish), a thousand passes of a body that takes no time (the per-track ceiling must end
+it; this is the longest case, about 30 s), and `--no-counted-repeats`. Exit 0 when
+every case passes, 1 when one fails, 2 when it could not run.
 
 ## What they found (2026-11-26)
 

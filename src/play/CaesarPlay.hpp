@@ -570,8 +570,19 @@ namespace play
 		uint64_t nativeSamples = 0;   // rendered length on the 32,728 Hz bus
 		double tempoBpm = 120.0;      // last tempo in force
 		uint32_t timebase = 48;       // last timebase in force
-		bool loopDetected = false;    // a whole-song loop-back ended a track (rendered once)
+		bool loopDetected = false;    // a whole-song loop point ended a track (after its budget of jumps, none by default)
 		bool cappedByMaxSeconds = false;
+
+		// Loops the sequence VM ran (SeqVmPolicy): whole-song loop points taken
+		// (RenderOptions::loops; always 0 without it) and the repeats of counted
+		// loops (0xD4/0xFC) that ran the body again.
+		uint64_t loopJumps = 0;
+		uint64_t repeatJumps = 0;
+
+		// Tracks the VM stopped because they used up their execution budget or
+		// ceiling (SeqVmStop::ExecBudget): a command cycle that never yields, or a
+		// nest of counted loops too big. The track's notes end where it stopped.
+		uint32_t execBudgetStops = 0;
 
 		// The 24-voice priority pool (C5). notesRefused: allocation refused because
 		// the pool was full of higher-priority voices (the note silently did not
@@ -653,6 +664,27 @@ namespace play
 	// recomputed release tail. Deterministic.
 	void allocateVoicePool(std::vector<PoolVoice>& voices, uint32_t capSample, RenderStats& stats);
 
+	// How a render runs the sequence's loops (SeqVmPolicy: wholeSongLoops and
+	// countedRepeats). The defaults are the plain render: every counted loop plays
+	// its count, and each track's whole-song loop point (an unconditional jump back
+	// into code it has run, or the 0xFC of a loop that never ends) ends the track
+	// the first time it is reached, so the body plays once.
+	struct RenderOptions
+	{
+		// Repeats of the song's loop after its first pass: the whole-song loop points
+		// each track takes before it ends there. The count is per track: a track that
+		// loops over a different length takes as many jumps as any other. With n, a
+		// looping track plays its body n + 1 times in all, then its voices ring out;
+		// 0 plays it once. Mind `maxSeconds`: a long song's passes do not
+		// fit in the default cap.
+		uint32_t loops = 0;
+
+		// false: the loop commands 0xD4/0xFC do nothing, as in the converter, which
+		// writes them as EMIDI loop markers and does not unroll a loop. The notes
+		// scheduled are then the ones the converter's .mid carries.
+		bool countedRepeats = true;
+	};
+
 	// Render a resolved sequence (arch.seq bound to arch.bank) to the native-rate
 	// bus. Runs the concurrent per-tick VM (notes/rests/program/tempo/timebase/
 	// control-flow, noteWait default on) against the 160-sample frame clock,
@@ -666,7 +698,7 @@ namespace play
 	// the mixer never run, `bus` stays empty, and the pool counters in `stats` stay 0.
 	// Passing none changes nothing about the render.
 	bool renderSequence(LoadedArchive& arch, StereoBus& bus, uint32_t maxSeconds, RenderStats& stats,
-		SequenceTrace* trace = nullptr);
+		SequenceTrace* trace = nullptr, const RenderOptions& options = RenderOptions());
 
 	// --- The converter's voice models -----------------------------------------
 

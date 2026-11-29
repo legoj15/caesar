@@ -1,5 +1,7 @@
 #include "SeqVm.hpp"
 
+#include <algorithm>
+
 using namespace std;
 
 namespace
@@ -7,14 +9,35 @@ namespace
 	// Per-track execution backstop (mirrors Cseq::Export's kTrackExecBudget
 	// intent): a Call cycle or an all-zero-length spin would otherwise never
 	// yield. Counted per track across its re-opens, not per tick. When exceeded
-	// the track ends.
+	// the track ends. A repeat of a counted loop and a whole-song pass each start
+	// it over, since a loop that runs its count is no spin (a 255 x 255 nest of a
+	// 16-command body is 1.04M commands and is legitimate); what a spin could do
+	// there is bounded by the ceiling below.
 	constexpr uint32_t kTrackExecBudget = 1u << 20;
+
+	// What a track may execute in all, whatever the loops refill: they refill the
+	// budget above, and without a ceiling nested counts (255 to the power of the
+	// depth) or a thousand whole-song passes of a body that takes no time could run
+	// a billion commands inside one tick, which --max-seconds cannot cut. 16 times
+	// the budget: no corpus track comes near it, and a track that does ends with
+	// SeqVmStop::ExecBudget like one that spins. Not refilled by anything, so a
+	// track opened again keeps what it has spent, as with the budget.
+	constexpr uint64_t kTrackExecCeiling = uint64_t(1) << 24;
 	constexpr uint32_t kCondRetakeBudget = 1024;
+
+	// Counted loops open at once on one track: a bound for a 0xD4 that runs again
+	// and again with its 0xFC never reached (a jump back over it), which would grow
+	// the stack without limit. A 0xD4 past it is not pushed, so the 0xFC that
+	// matches it closes the innermost loop that is open, an outer one's, a turn
+	// early: only a sequence nested 33 deep or broken that way gets there. The
+	// corpus nests two deep at most.
+	constexpr size_t kLoopDepthMax = 32;
 }
 
 SeqVm::SeqVm(const map<uint32_t, CseqCmd>& cmds, uint32_t mask, const SeqVmPolicy& rules, SeqVmSink& out)
 	: commands(cmds), policy(rules), sink(out), allocMask(mask)
 {
+	trackReach = rules.countedRepeats || rules.wholeSongLoops > 0;
 }
 
 bool SeqVm::start(uint32_t startOffset)
@@ -444,7 +467,10 @@ void SeqVm::openTrack(int opener, SeqVmCmdIt openCmd)
 	t.waitTicks = 0;
 	t.finishWait = false;
 	t.callStack.clear();
+	t.loopStack.clear();
+	t.wholeSongTaken = 0;
 	t.offsetVersion.clear();   // a new routine: nothing of it has been reached yet
+	t.reachLog.clear();
 	t.condRetakes.clear();
 	t.gatedExits.clear();
 	t.gatedExitUsed.clear();
@@ -458,6 +484,59 @@ void SeqVm::stopTrack(int track, SeqVmStop why, SeqVmCmdIt at)
 	sink.trackStopped(track, why, tick);
 	sink.stopped(track, tick, why, at);
 	tracks[track].active = false;
+}
+
+// Code is about to run again (a loop body repeating, or the whole song starting
+// over): the track has not run it yet this time. `mark` is a place in the track's
+// reach log; every command reached since is forgotten, wherever in the data it
+// lies, so a jump in the new play is judged as it was in the first (a jump to code
+// an earlier play reached is not a jump back), and the retake counts of the
+// conditional jumps are started over. The body may have jumped outside its own
+// span, which is why this follows the order the commands were reached in and not
+// an address range. An offset reached again after the mark loses its earlier
+// stamp too: the rewind forgets it altogether. Each logged command is undone once.
+void SeqVm::rewind(Track& t, size_t mark)
+{
+	while (t.reachLog.size() > mark)
+	{
+		const uint32_t offset = t.reachLog.back();
+		t.reachLog.pop_back();
+
+		t.offsetVersion.erase(offset);
+		t.condRetakes.erase(offset);
+		t.gatedExits.erase(offset);
+		t.gatedExitUsed.erase(offset);
+	}
+}
+
+// A whole-song loop point, passed with the reach-log place its pass began at (the
+// target of the jump back was last reached there; a loop that never ends began
+// where its 0xD4 had run). Takes it and returns true while the track's budget
+// lasts (SeqVmPolicy::wholeSongLoops); false means the track ends there. A taken
+// point starts a new pass: what the pass reached is rewound, the loops opened in
+// it are dropped (running it again opens them anew), and the track's execution
+// budget starts over, so a long song's later passes are not cut short by the
+// earlier ones.
+bool SeqVm::takeWholeSongLoop(Track& t, size_t mark)
+{
+	if (t.wholeSongTaken >= policy.wholeSongLoops)
+	{
+		return false;
+	}
+
+	++t.wholeSongTaken;
+	++loopJumps;
+
+	rewind(t, mark);
+
+	while (!t.loopStack.empty() && t.loopStack.back().mark > mark)
+	{
+		t.loopStack.pop_back();
+	}
+
+	t.execs = 0;
+
+	return true;
 }
 
 // Run one track until it blocks (sets waitTicks > 0) or ends.
@@ -481,7 +560,9 @@ void SeqVm::runTrack(int track)
 
 	while (t.active)
 	{
-		if (++t.execs > kTrackExecBudget)
+		++t.execsTotal;
+
+		if (++t.execs > kTrackExecBudget || t.execsTotal > kTrackExecCeiling)
 		{
 			stopTrack(track, SeqVmStop::ExecBudget, t.cursor);
 			return;
@@ -498,7 +579,15 @@ void SeqVm::runTrack(int track)
 		const CseqCmd& cmd = it->second;
 
 		t.ranAtAll = true;
-		t.offsetVersion[here] = vmVersion;
+
+		Track::Reach& reach = t.offsetVersion[here];
+		reach.version = vmVersion;
+
+		if (trackReach)
+		{
+			reach.logIndex = t.reachLog.size();
+			t.reachLog.push_back(here);
+		}
 
 		sink.reached(track, tick, it);
 
@@ -673,7 +762,7 @@ void SeqVm::runTrack(int track)
 				// a shared variable or its compare flip counts as movement too;
 				// the stamps and the retake counts are this track's and start
 				// over at every open.
-				bool stateChanged = (vmVersion != t.offsetVersion[target]);
+				bool stateChanged = (vmVersion != t.offsetVersion[target].version);
 				bool budgetOk = (t.condRetakes[here] < kCondRetakeBudget) && (t.execs < kTrackExecBudget);
 
 				if (stateChanged && budgetOk)
@@ -723,9 +812,17 @@ void SeqVm::runTrack(int track)
 				}
 
 				// Backward to already-played code: the format's whole-song loop.
-				// Render the body once and end the track (Cseq::Export marks the
-				// loop and advances; the player has no MIDI loop marker, so it
-				// simply stops -- the max-seconds cap catches anything else).
+				// The track takes it while its budget lasts (SeqVmPolicy::
+				// wholeSongLoops, none by default: the body renders once) and then
+				// ends here (Cseq::Export marks the loop and advances; the player
+				// has no MIDI loop marker, so it simply stops -- the max-seconds
+				// cap catches anything else).
+				if (takeWholeSongLoop(t, t.offsetVersion[target].logIndex))
+				{
+					t.cursor = n;
+					continue;
+				}
+
 				stopTrack(track, SeqVmStop::LoopBack, it);
 				return;
 			}
@@ -762,6 +859,12 @@ void SeqVm::runTrack(int track)
 		// Return.
 		if (c == 0xFD)
 		{
+			// The loops of the subroutine being left end with it.
+			while (!t.loopStack.empty() && t.loopStack.back().depth >= t.callStack.size())
+			{
+				t.loopStack.pop_back();
+			}
+
 			if (!t.callStack.empty())
 			{
 				uint32_t retOff = t.callStack.back();
@@ -791,6 +894,65 @@ void SeqVm::runTrack(int track)
 			stopTrack(track, SeqVmStop::Fin, it);
 			finishedMask |= (1u << track);
 			return;
+		}
+
+		// Counted repeats. 0xD4 opens a loop of the resolved count (the engine
+		// holds a byte: a negative value, which only a variable can give, is 0 as
+		// in the converter's clamp, and one past a byte is 255); 0xFC closes the
+		// innermost loop of this call level, which plays `count` times in all, and
+		// a count of 0 never ends (a whole-song loop point).
+		if (policy.countedRepeats && c == 0xD4)
+		{
+			auto after = it;
+			++after;
+
+			if (after != commands.end() && t.loopStack.size() < kLoopDepthMax)
+			{
+				const uint32_t count = static_cast<uint32_t>(std::clamp<int32_t>(primary, 0, 255));
+				t.loopStack.push_back({ t.reachLog.size(), after->first, count, t.callStack.size() });
+			}
+
+			++t.cursor;
+			continue;
+		}
+
+		if (policy.countedRepeats && c == 0xFC)
+		{
+			if (t.loopStack.empty() || t.loopStack.back().depth != t.callStack.size())
+			{
+				++t.cursor;   // no loop of this call level is open: nothing to repeat
+				continue;
+			}
+
+			Track::LoopFrame& frame = t.loopStack.back();
+			const auto body = commands.find(frame.start);
+
+			if (frame.left == 0)
+			{
+				// Forever: a whole-song loop point, taken under the track's budget.
+				if (takeWholeSongLoop(t, frame.mark))
+				{
+					t.cursor = body;
+					continue;
+				}
+
+				stopTrack(track, SeqVmStop::LoopBack, it);
+				return;
+			}
+
+			if (frame.left > 1)
+			{
+				--frame.left;
+				++repeatJumps;
+				rewind(t, frame.mark);
+				t.execs = 0;   // a loop that runs its count is no spin; the ceiling bounds the nest
+				t.cursor = body;
+				continue;
+			}
+
+			t.loopStack.pop_back();   // the last play is done
+			++t.cursor;
+			continue;
 		}
 
 		// Note-wait toggle.

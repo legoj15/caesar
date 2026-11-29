@@ -193,8 +193,9 @@ def midi_note_spans(data):
 def trace_notes(play, archive):
     """(notes, gates): the player's notes as (track, tick, key), and each note's
     gate in ticks (the player's own note length, from the trace's gate_s column
-    at the default 120 BPM) keyed the same way."""
-    run = subprocess.run([play, '--trace', str(archive)], capture_output=True)
+    at the default 120 BPM) keyed the same way. Like mid_trace_compare's, the
+    trace runs without counted repeats: the .mid holds a loop body once."""
+    run = subprocess.run([play, '--trace', str(archive), '--no-counted-repeats'], capture_output=True)
     if run.returncode != 0:
         raise RuntimeError('caesar-play --trace exited %d: %s' % (
             run.returncode, run.stderr.decode('utf-8', 'replace').strip()))
@@ -222,7 +223,7 @@ def tick_of(notes, track, key):
 
 def trace_rows(play, archive):
     """The player's trace of a one-sequence archive as one dict per note row."""
-    run = subprocess.run([play, '--trace', str(archive)], capture_output=True)
+    run = subprocess.run([play, '--trace', str(archive), '--no-counted-repeats'], capture_output=True)
     if run.returncode != 0:
         raise RuntimeError('caesar-play --trace exited %d: %s' % (
             run.returncode, run.stderr.decode('utf-8', 'replace').strip()))

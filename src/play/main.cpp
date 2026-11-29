@@ -77,6 +77,11 @@ namespace
 	constexpr uint32_t kDefaultRate = 48000;
 	constexpr uint32_t kDefaultMaxSeconds = 300;
 
+	// A sanity bound on --loops: a song that takes any time is cut by --max-seconds
+	// long before this, and a body that takes none is cut by the VM's per-track
+	// execution ceiling, however many passes are asked for.
+	constexpr unsigned long kMaxLoops = 1000;
+
 	void printUsage()
 	{
 		cerr <<
@@ -85,12 +90,13 @@ namespace
 			"usage:\n"
 			"  caesar-play --list        <archive.bcsar>\n"
 			"  caesar-play --render      <archive.bcsar> --seq <name-or-index> --out <file.wav>\n"
-			"              [--rate <hz>] [--max-seconds <n>]\n"
+			"              [--rate <hz>] [--max-seconds <n>] [--loops <n>] [--no-counted-repeats]\n"
 			"  caesar-play --render-note <archive.bcsar> --seq <name-or-index> --out <file.wav>\n"
 			"              [--rate <hz>]\n"
 			"  caesar-play --zones       <archive.bcsar> [--wave <warFileId>:<waveIndex>]\n"
 			"  caesar-play --trace       <archive.bcsar> [--seq <name-or-index>]\n"
-			"              [--wave <warFileId>:<waveIndex>] [--max-seconds <n>]\n"
+			"              [--wave <warFileId>:<waveIndex>] [--max-seconds <n>] [--loops <n>]\n"
+			"              [--no-counted-repeats]\n"
 			"\n"
 			"options:\n"
 			"  --render-note       DSP proof: render the resolved bank's first note (C2)\n"
@@ -101,7 +107,19 @@ namespace
 			"  --wave <war>:<idx>  with --zones/--trace, keep only rows resolving to that wave\n"
 			"                      (wave-archive FILE id : wave index inside it)\n"
 			"  --rate <hz>         output sample rate (default 48000)\n"
-			"  --max-seconds <n>   safety cap on render length (default 300)\n"
+			"  --max-seconds <n>   safety cap on render length (default 300); raise it with --loops\n"
+			"  --loops <n>         with --render/--trace: n repeats of the song's loop after its first\n"
+			"                      pass. Each looping track (one that jumps back into code it has\n"
+			"                      played, or ends a loop whose count is 0) takes that jump n times,\n"
+			"                      so its body plays n + 1 times in all, then the voices ring out.\n"
+			"                      0, the default, plays the body once. The n jumps are one budget\n"
+			"                      per track, spent across all of its loop points, and tracks that\n"
+			"                      loop over different lengths each repeat their own length. At\n"
+			"                      most 1000.\n"
+			"  --no-counted-repeats  with --render/--trace: run counted loops (0xD4 loop start, 0xFC\n"
+			"                      loop end) as the old player did, the body once and on. The\n"
+			"                      converter writes them as EMIDI loop markers and does not unroll\n"
+			"                      them, so this is the schedule its .mid files carry\n"
 			"  --version           print version and exit\n";
 	}
 
@@ -177,7 +195,7 @@ namespace
 	}
 
 	int doRender(const string& archivePath, const string& choice, const string& outPath,
-		uint32_t rate, uint32_t maxSeconds)
+		uint32_t rate, uint32_t maxSeconds, const play::RenderOptions& options)
 	{
 		auto arch = play::loadArchive(archivePath);
 
@@ -210,7 +228,7 @@ namespace
 		play::StereoBus bus;
 		play::RenderStats stats;
 
-		if (!play::renderSequence(*arch, bus, maxSeconds, stats))
+		if (!play::renderSequence(*arch, bus, maxSeconds, stats, nullptr, options))
 		{
 			cerr << "caesar-play: failed to render '" << chosen->name << "'\n";
 			return 1;
@@ -255,9 +273,25 @@ namespace
 			cout << "  bank: " << stats.bankSwitches << " mid-sequence switch(es) (0xB6)\n";
 		}
 
-		if (stats.loopDetected)
+		if (stats.repeatJumps > 0)
 		{
-			cout << "  whole-song loop detected: body rendered once (a track's backward jump ended it)\n";
+			cout << "  counted loops: " << stats.repeatJumps << " repeat(s) of a loop body run\n";
+		}
+
+		if (stats.loopDetected && options.loops == 0)
+		{
+			cout << "  whole-song loop detected: body rendered once (a track's loop point ended it)\n";
+		}
+		else if (stats.loopDetected)
+		{
+			cout << "  whole-song loop: " << stats.loopJumps << " loop point(s) taken (--loops " << options.loops
+				<< " per track), then each looping track ended at its loop point\n";
+		}
+
+		if (stats.execBudgetStops > 0)
+		{
+			cout << "  " << stats.execBudgetStops << " track(s) ended at the VM's execution limit (a command cycle"
+				" that never yields, or counted loops nested too deep to run out): their notes stop there\n";
 		}
 
 		if (stats.cappedByMaxSeconds)
@@ -592,7 +626,8 @@ namespace
 		return 0;
 	}
 
-	int doTrace(const string& archivePath, const string& choice, const WaveFilter& wave, uint32_t maxSeconds)
+	int doTrace(const string& archivePath, const string& choice, const WaveFilter& wave, uint32_t maxSeconds,
+		const play::RenderOptions& options)
 	{
 		auto arch = play::loadArchive(archivePath);
 
@@ -700,7 +735,7 @@ namespace
 			play::RenderStats stats;
 			play::SequenceTrace trace;
 
-			if (!play::renderSequence(*arch, bus, maxSeconds, stats, &trace))
+			if (!play::renderSequence(*arch, bus, maxSeconds, stats, &trace, options))
 			{
 				cerr << "caesar-play: failed to trace '" << s->name << "'\n";
 				++failed;
@@ -920,6 +955,9 @@ int main(int argc, char** argv)
 	string outPath;
 	uint32_t rate = kDefaultRate;
 	uint32_t maxSeconds = kDefaultMaxSeconds;
+	play::RenderOptions options;
+	bool loopsGiven = false;
+	bool repeatsGiven = false;
 	bool list = false;
 	bool render = false;
 	bool renderNote = false;
@@ -1015,6 +1053,28 @@ int main(int argc, char** argv)
 			if (a + 1 >= argc) { cerr << "caesar-play: --max-seconds needs a value\n"; return 1; }
 			maxSeconds = static_cast<uint32_t>(strtoul(argv[++a], nullptr, 10));
 		}
+		else if (arg == "--loops")
+		{
+			if (a + 1 >= argc) { cerr << "caesar-play: --loops needs a value\n"; return 1; }
+
+			const string value = argv[++a];
+			char* end = nullptr;
+			const unsigned long loops = strtoul(value.c_str(), &end, 10);
+
+			if (value.empty() || value.find_first_not_of("0123456789") != string::npos || *end != '\0' || loops > kMaxLoops)
+			{
+				cerr << "caesar-play: --loops wants a whole number from 0 to " << kMaxLoops << ", got '" << value << "'\n";
+				return 1;
+			}
+
+			options.loops = static_cast<uint32_t>(loops);
+			loopsGiven = true;
+		}
+		else if (arg == "--no-counted-repeats")
+		{
+			options.countedRepeats = false;
+			repeatsGiven = true;
+		}
 		else if (arg == "--help" || arg == "-h")
 		{
 			printUsage();
@@ -1043,6 +1103,12 @@ int main(int argc, char** argv)
 		return 1;
 	}
 
+	if ((loopsGiven || repeatsGiven) && !render && !trace)
+	{
+		cerr << "caesar-play: --loops and --no-counted-repeats only apply to --render and --trace\n";
+		return 1;
+	}
+
 	if (list)
 	{
 		if (archivePath.empty()) { cerr << "caesar-play: --list needs an archive\n"; return 1; }
@@ -1058,7 +1124,7 @@ int main(int argc, char** argv)
 	if (trace)
 	{
 		if (archivePath.empty()) { cerr << "caesar-play: --trace needs an archive\n"; return 1; }
-		return doTrace(archivePath, choice, wave, maxSeconds);
+		return doTrace(archivePath, choice, wave, maxSeconds, options);
 	}
 
 	if (render)
@@ -1066,7 +1132,7 @@ int main(int argc, char** argv)
 		if (archivePath.empty()) { cerr << "caesar-play: --render needs an archive\n"; return 1; }
 		if (choice.empty()) { cerr << "caesar-play: --render needs --seq <name-or-index>\n"; return 1; }
 		if (outPath.empty()) { cerr << "caesar-play: --render needs --out <file.wav>\n"; return 1; }
-		return doRender(archivePath, choice, outPath, rate, maxSeconds);
+		return doRender(archivePath, choice, outPath, rate, maxSeconds, options);
 	}
 
 	if (renderNote)

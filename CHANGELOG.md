@@ -26,6 +26,38 @@ House rules:
 
 ### Added
 
+- **`caesar-play --loops <n>` renders a song's loop more than once (#17).**
+  A track's whole-song loop point is an unconditional jump back into code it has
+  already played, or the end of a counted loop whose count is 0 (it never ends).
+  By default the first time a track reaches it the track ends there, so the body
+  plays once. `--loops n` is n repeats after that first pass: each track takes its
+  own loop point n times, so a looping track plays its body n + 1 times and then
+  its voices ring out (`--loops 0` is the default, the body once). The count is
+  per track, not per song: tracks that loop over different lengths each repeat
+  their own length (189 of the 1,628 corpus sequences with two or more looping
+  tracks have unequal lengths, and their shorter loops end before the longest one
+  does). Each pass starts afresh for everything the one before it reached, inside
+  the loop or past it, so a jump forward to code an earlier pass ran is not taken
+  for a jump back and an `[If]` spin loop gets its retake budget again.
+  `--render` and `--trace` take it, up to 1000; `--max-seconds` still caps the
+  render, so raise it for a long song. Output impact: `caesar-play` renders only,
+  and only with the flag; the converter and every `.mid`/`.sf2` it writes are
+  output-identical.
+- **`caesar-play --no-counted-repeats`** runs counted loops as the player did
+  before, the body once and on (see Changed). It exists for
+  `tools/play-compare/mid_trace_compare.py`, which compares the converter's
+  `.mid` files with the player's schedule and now passes it, because the
+  converter writes a counted loop once with EMIDI loop markers and does not
+  unroll it. With the flag the player's `--trace` is identical to the previous
+  build's over every sequence of the corpus (45,150 sequences, 93 archives).
+- `tools/play-compare/loop_check.py`: twenty-one synthetic cases that hold the
+  player's loops to the track, tick and key of every note (counted loops, nested,
+  forever, `--loops`, the per-track rule, a loop in a subroutine, a return out of
+  a loop, a variable count and its clamps, a track opened again, jumps to code an
+  earlier iteration or pass reached, inside the loop's span or past it, a nest
+  larger than the execution budget, and a thousand passes of an instant body);
+  it needs no corpus.
+
 - **caesar converts a loose `.bcwav`, `.bcwar`, `.bcseq`, `.bcgrp` or `.bcbnk`
   given as input (#59).** The file's first four bytes pick the reader, never
   its name, so the wave files and extracted trees of a game work without an
@@ -552,6 +584,26 @@ House rules:
   as a failed `.wav` write already does. Output impact: only loose `.bcseq`
   inputs change; every successful archive conversion is identical.
 
+- **`caesar-play` runs counted loops (#17).** A loop start `0xD4` with a loop end
+  `0xFC` plays its body `count` times, the count being 0xD4's argument (a
+  variable's value or a random range's midpoint included); a count of 0 never
+  ends, so its `0xFC` is the track's whole-song loop point (see `--loops`) and the
+  track ends there. The player used to skip both commands, so a loop body played
+  once and the track read on past the `0xFC`, which for a loop that never ends was
+  into whatever code follows it, the next sound's among it. Every command of every
+  repeat counts toward the track's execution limit: each repeat, and each
+  whole-song pass, starts the 1M-command budget over (a 255 x 255 nest of a
+  16-command body, 1.04M commands, finishes), and a ceiling of 16M commands per
+  track that nothing refills ends a track that nests counts too deep, or takes a
+  thousand passes of a body that takes no time; the render summary then counts the
+  tracks that ended there (no corpus sequence reaches either limit). The converter is
+  unchanged: it still writes a counted loop once, with EMIDI loop markers (CC116
+  holds the count). Output impact: `caesar-play` renders and `--trace` change for
+  the sequences that execute a counted loop; 2,915 of the corpus's 34,661 traced
+  sequences execute one and 1,721 of the 45,150 listed ones schedule differently
+  (1,264 only finite counts, 295 only count-0 loops, 162 both); the ten
+  play-goldens renders are byte-identical. `caesar` and every file it writes are
+  output-identical.
 - **A wave whose sample rate would wrap the WAV byte rate is refused.** The shared
   RIFF writer (`WriteWav`, used for a wave's own `.wav` and for wave sounds) now
   throws when the sample rate times the channel count times 2 does not fit 32
