@@ -1259,6 +1259,12 @@ def build_standalone_cbnk_samples():
     return build_cbnk_instruments(2)
 
 
+# The file ids of the two banks in the loose group below, and so the names they are
+# extracted under (BANK_<id>).
+GROUP_SAMPLE_BANK_ID = 2
+GROUP_EMPTY_BANK_ID = 3
+
+
 def build_standalone_cgrp():
     # ExtractChild -> Cgrp::Parse/Export in standalone mode: a wave archive, a bank
     # that names a sample, a bank that names none, and a sequence. The wave archive,
@@ -1266,8 +1272,8 @@ def build_standalone_cgrp():
     # written out and parsed but not converted (no wave-archive table to resolve it).
     return build_bcgrp([
         (1, build_bcwar([build_cwav_pcm8()])),
-        (2, build_cbnk_instruments(1)),
-        (3, build_cbnk_empty()),
+        (GROUP_SAMPLE_BANK_ID, build_cbnk_instruments(1)),
+        (GROUP_EMPTY_BANK_ID, build_cbnk_empty()),
         (GROUP_SEQUENCE_FILE_ID, build_cseq()),
     ])[0]
 
@@ -1320,6 +1326,42 @@ def inputs_output_is_another_input():
     # happens to be named .wav.
     return [("in/0.bcwav", build_cwav_pcm8(PCM8_A)),
             ("out/0.wav", build_cwav_pcm8(PCM8_B))]
+
+
+class SkipCase(Exception):
+    """A fixture that cannot be made on this machine: not a failure of caesar."""
+
+
+# An entry of a case's `inputs` that is not written but linked: a hard link to a
+# file listed before it (relative to the case directory). It is created, not given
+# to caesar. A file system that cannot link skips the case.
+HardLink = collections.namedtuple("HardLink", "target")
+
+
+def inputs_output_is_a_hard_link_of_the_input():
+    # out/0.wav is a second name for the input in/0.bcwav (one file, two paths), so
+    # converting the input would rewrite the input. The paths differ in every
+    # component, so only the file's identity gives it away.
+    return [("in/0.bcwav", build_cwav_pcm8(PCM8_A)),
+            ("out/0.wav", HardLink("in/0.bcwav"))]
+
+
+def inputs_folder_is_an_input():
+    # A wave archive with no extension, named G, in the output folder: the folder
+    # its waves go to is out/G, which is the input file itself.
+    return [("out/G", build_bcwar([build_cwav_pcm8()]))]
+
+
+def inputs_archive_then_a_loose_input_in_its_folder():
+    # game.bcsar extracts into out/game/, where it dumps its wave archive's wave 0
+    # as WARC_0/0.bcwav; the second input is a wave sitting at exactly that path.
+    return [("in/game.bcsar", build_archive(direct_war=True)[0]),
+            ("out/game/WARC_0/0.bcwav", build_cwav_pcm8(PCM8_B))]
+
+
+def inputs_a_loose_input_in_an_archives_folder_then_the_archive():
+    # The same two inputs, the other way round.
+    return list(reversed(inputs_archive_then_a_loose_input_in_its_folder()))
 
 
 def read_wav_pcm(path):
@@ -1517,28 +1559,48 @@ CASES = [
          ext=".bcbnk", check=check_not_written("{stem}.sf2")),
     Case("standalone-cgrp", "a loose .bcgrp extracts its waves, sequence and sample-free bank; a bank that names a sample is written but reported, not converted",
          build_standalone_cgrp, 0, r"content skipped or approximated", r"ERROR IN",
-         ext=".bcgrp", check=check_has_types(".wav", ".bcwav", ".mid", ".bcbnk", ".sf2")),
+         ext=".bcgrp",
+         check=lambda out_dir, stem: (
+             check_has_types(".wav", ".bcwav", ".mid", ".bcbnk", ".sf2")(out_dir, stem)
+             # the bank that names a sample is the one that must NOT have been converted
+             or check_not_written("{stem}/BANK_%d/BANK_%d.sf2" % (GROUP_SAMPLE_BANK_ID, GROUP_SAMPLE_BANK_ID))(out_dir, stem))),
     Case("standalone-cwar-over-its-own-wave", "a loose .bcwar inside its own output folder would overwrite itself: refused, input intact",
-         None, 1, r"MESSAGE", None,
+         None, 1, r"refusing to write", None,
          check=check_unchanged("0/0.bcwav", build_bcwar([build_cwav_pcm8()])),
          inputs=inputs_cwar_over_its_own_wave),
     Case("standalone-cgrp-over-its-own-sequence", "a loose .bcgrp inside its own output folder would overwrite itself: refused, input intact",
-         None, 1, r"MESSAGE", None,
+         None, 1, r"refusing to write", None,
          check=check_unchanged("SEQ_%d/SEQ_%d.bcseq" % (GROUP_SEQUENCE_FILE_ID, GROUP_SEQUENCE_FILE_ID),
                                build_standalone_cgrp()),
          inputs=inputs_cgrp_over_its_own_sequence),
     Case("standalone-wave-name-collision", "two loose waves with one name: the second is refused, the first's .wav stays",
-         None, 1, r"MESSAGE", None,
+         None, 1, r"refusing to write", None,
          check=check_wave_pcm("0.wav", PCM8_A, then=("other.wav",)),
          inputs=inputs_wave_name_collision),
     Case("standalone-war-name-collision", "two loose wave archives with one name: the second is refused, the first's folder stays",
-         None, 1, r"MESSAGE", None,
+         None, 1, r"refusing to write", None,
          check=check_wave_pcm("W/0.wav", PCM8_A),
          inputs=inputs_war_name_collision),
     Case("standalone-output-is-another-input", "a loose wave whose .wav would land on another input of the run: refused, that input intact",
-         None, 1, r"MESSAGE", None,
+         None, 1, r"refusing to write", None,
          check=check_unchanged("0.wav", build_cwav_pcm8(PCM8_B)),
          inputs=inputs_output_is_another_input),
+    Case("standalone-output-is-a-hard-link-of-the-input", "a loose wave whose .wav is a hard link to the input itself: refused, input intact",
+         None, 1, r"refusing to write", None,
+         check=check_unchanged("../in/0.bcwav", build_cwav_pcm8(PCM8_A)),
+         inputs=inputs_output_is_a_hard_link_of_the_input),
+    Case("standalone-folder-is-an-input", "a loose .bcwar with no extension whose output folder would be the input file: refused, input intact",
+         None, 1, r"refusing to write", None,
+         check=check_unchanged("G", build_bcwar([build_cwav_pcm8()])),
+         inputs=inputs_folder_is_an_input),
+    Case("standalone-archive-over-a-loose-input", "an archive, then a loose wave at a path the archive would extract to: refused, input intact",
+         None, 1, r"refusing to write", None,
+         check=check_unchanged("game/WARC_0/0.bcwav", build_cwav_pcm8(PCM8_B)),
+         inputs=inputs_archive_then_a_loose_input_in_its_folder),
+    Case("standalone-loose-input-then-the-archive-over-it", "a loose wave, then an archive that would extract over it: refused, input intact",
+         None, 1, r"refusing to write", None,
+         check=check_unchanged("game/WARC_0/0.bcwav", build_cwav_pcm8(PCM8_B)),
+         inputs=inputs_a_loose_input_in_an_archives_folder_then_the_archive),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -1564,12 +1626,21 @@ def run_case(case, caesar, work, out_dir):
         out_dir = os.path.join(case_dir, "out")
         os.makedirs(out_dir)
         fixtures = []
-        for relative, data in case.inputs():
-            target = os.path.join(case_dir, relative)
-            os.makedirs(os.path.dirname(target), exist_ok=True)
-            with open(target, "wb") as handle:
-                handle.write(bytes(data))
-            fixtures.append(target)
+        try:
+            for relative, data in case.inputs():
+                target = os.path.join(case_dir, relative)
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                if isinstance(data, HardLink):
+                    try:
+                        os.link(os.path.join(case_dir, data.target), target)
+                    except (OSError, NotImplementedError, AttributeError) as exc:
+                        raise SkipCase("cannot make a hard link here (%s)" % exc)
+                    continue
+                with open(target, "wb") as handle:
+                    handle.write(bytes(data))
+                fixtures.append(target)
+        except SkipCase as exc:
+            return None, "SKIP %-26s %s" % (case.name, exc), "", None
         fixture = fixtures[0]
         path = fixture
     else:
@@ -1763,6 +1834,7 @@ def main(argv):
         return 2
 
     passed_count = 0
+    skipped_count = 0
     written = []
     crash_total = 0
     crash_passed = 0
@@ -1770,6 +1842,9 @@ def main(argv):
         for case in CASES:
             passed, line, combined, path = run_case(case, caesar, work, out_dir)
             print(ascii_safe(line))
+            if passed is None:
+                skipped_count += 1
+                continue
             if args.verbose or not passed:
                 # A failing fixture always shows its output: that is the evidence.
                 for text in combined.strip().splitlines():
@@ -1798,12 +1873,13 @@ def main(argv):
         if created_temp is not None:
             shutil.rmtree(created_temp, ignore_errors=True)
 
-    print("diag-smoke: %d/%d passed" % (passed_count, len(CASES)))
+    print("diag-smoke: %d/%d passed%s" % (passed_count, len(CASES) - skipped_count,
+          " (%d skipped: not a failure, but not checked here)" % skipped_count if skipped_count else ""))
     if tools:
         print("diag-smoke: %d/%d tool runs ended on their own" % (crash_passed, crash_total))
     if args.keep:
         print("diag-smoke: fixtures and output kept in %s" % ascii_safe(work))
-    all_passed = passed_count == len(CASES) and crash_passed == crash_total
+    all_passed = passed_count == len(CASES) - skipped_count and crash_passed == crash_total
     return 0 if all_passed else 1
 
 

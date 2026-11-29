@@ -4,6 +4,7 @@
 #include "Options.hpp"
 
 #include <cstdint>
+#include <filesystem>
 #include <ios>
 #include <map>
 #include <string>
@@ -245,6 +246,12 @@ struct Csar
 
 	Csar(const char* fileName, const Options& opts, ParseContext& ctx);
 	~Csar();
+
+	// The folder Extract composes for an archive and writes all of its output
+	// under: beside the input, named after it, or "<outputDir>/<name>". Defined
+	// once, here, so the caller that claims the folder (OutputClaims, Standalone.hpp)
+	// names exactly the one that is written.
+	static std::filesystem::path OutputFolder(const std::string& fileName, const std::string& outputDir);
 
 	// outputDir is the base directory to extract into. When empty (the default),
 	// each archive is extracted beside its own input file, into a folder named

@@ -170,6 +170,12 @@ int main(int argc, char* argv[])
 				{
 					Csar csar(argv[i], opts, ctx);
 
+					// The archive writes everything under one folder, which is claimed
+					// whole: refused when an input of the run lies in it (it would be
+					// written over), or an earlier input already wrote there; and a later
+					// loose input that would write into it is refused in turn.
+					claims.ClaimFolder(Csar::OutputFolder(argv[i], outputDir));
+
 					if (!csar.Extract(outputDir))
 					{
 						exitCode = 1;

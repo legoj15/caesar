@@ -50,6 +50,23 @@ Csar::~Csar()
 	delete[] Data;
 }
 
+path Csar::OutputFolder(const string& fileName, const string& outputDir)
+{
+	path archiveDir;
+
+	if (outputDir.empty())
+	{
+		archiveDir = fileName;
+		archiveDir.replace_extension();
+	}
+	else
+	{
+		archiveDir = path(outputDir) / path(fileName).stem();
+	}
+
+	return archiveDir;
+}
+
 bool Csar::Extract(const string& outputDir)
 {
 	// Compose the archive's output directory rather than changing into it: every
@@ -58,18 +75,7 @@ bool Csar::Extract(const string& outputDir)
 	// parallel/multi-file use). Default layout is unchanged -- beside the input,
 	// in a folder named after the archive -- while an explicit outputDir puts
 	// every archive under "<outputDir>/<name>/".
-	path stem = path(FileName).stem();
-	path archiveDir;
-
-	if (outputDir.empty())
-	{
-		archiveDir = FileName;
-		archiveDir.replace_extension();
-	}
-	else
-	{
-		archiveDir = path(outputDir) / stem;
-	}
+	path archiveDir = OutputFolder(FileName, outputDir);
 
 	// Create the archive directory up front (before parsing), matching the
 	// historical layout: even a header-invalid archive left its (empty) directory

@@ -68,7 +68,10 @@ namespace
 
 	// The key two spellings of one path share: its canonical form (the part that
 	// exists is resolved on disk, so the case and any links are the file system's),
-	// in lower case where the file system ignores case.
+	// in lower case where the file system ignores case by default (Windows, macOS;
+	// on a case-sensitive volume that refuses two names that differ only in case,
+	// which is loud and safe). The same file under any other name -- a hard link, a
+	// link, a spelling the key misses -- is OutputClaims::IsInputByIdentity's.
 	string KeyOf(const path& p)
 	{
 		error_code ec;
@@ -81,7 +84,7 @@ namespace
 
 		string key = (full.empty() ? p : full).generic_u8string();
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 		transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
 #endif
 
@@ -91,9 +94,25 @@ namespace
 
 void OutputClaims::AddInput(const string& fileName)
 {
-	string key = KeyOf(path(fileName));
+	path file(fileName);
+	string key = KeyOf(file);
 
 	InputFiles.insert(key);
+
+	// What IsInputByIdentity compares by, taken now, before any output is written.
+	// An input that cannot be sized (it does not exist) has no identity to match.
+	error_code ec;
+	uintmax_t size = file_size(file, ec);
+
+	if (!ec)
+	{
+		file_time_type time = last_write_time(file, ec);
+
+		if (!ec)
+		{
+			InputsByStamp[make_pair(size, time)].push_back(file);
+		}
+	}
 
 	// Every folder above the file, found from the key itself: the folder list is
 	// what lets a folder claim ask "does any input lie inside" in one lookup.
@@ -103,13 +122,56 @@ void OutputClaims::AddInput(const string& fileName)
 	}
 }
 
+bool OutputClaims::IsInputByIdentity(const path& candidate) const
+{
+	error_code ec;
+
+	if (!is_regular_file(candidate, ec))
+	{
+		return false;
+	}
+
+	uintmax_t size = file_size(candidate, ec);
+
+	if (ec)
+	{
+		return false;
+	}
+
+	file_time_type time = last_write_time(candidate, ec);
+
+	if (ec)
+	{
+		return false;
+	}
+
+	auto found = InputsByStamp.find(make_pair(size, time));
+
+	if (found == InputsByStamp.end())
+	{
+		return false;
+	}
+
+	for (const path& input : found->second)
+	{
+		ec.clear();
+
+		if (equivalent(candidate, input, ec) && !ec)
+		{
+			return true;
+		}
+	}
+
+	return false;
+}
+
 void OutputClaims::ClaimFile(const path& output)
 {
 	string key = KeyOf(output);
 
-	if (InputFiles.count(key) != 0)
+	if (InputFiles.count(key) != 0 || IsInputByIdentity(output))
 	{
-		throw runtime_error("refusing to write " + output.string() + ": it is an input of this run");
+		throw runtime_error("refusing to write " + output.string() + ": it is an input of this run, or the same file as one");
 	}
 
 	if (!Written.insert(key).second)
@@ -121,6 +183,13 @@ void OutputClaims::ClaimFile(const path& output)
 void OutputClaims::ClaimFolder(const path& folder)
 {
 	string key = KeyOf(folder);
+
+	// The folder's own path can be an input file (a wave archive with no
+	// extension, named for what it would be extracted into).
+	if (InputFiles.count(key) != 0 || IsInputByIdentity(folder))
+	{
+		throw runtime_error("refusing to write into " + folder.string() + ": it is an input of this run, or the same file as one");
+	}
 
 	if (InputFolders.count(key) != 0)
 	{

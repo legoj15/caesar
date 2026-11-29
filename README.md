@@ -88,9 +88,14 @@ Single files taken out of an archive work too, whatever they are called: a
 `.bcbnk` bank needs the wave archives of the archive it came from, so on its own
 it is only converted if it uses no samples, and is otherwise refused with a
 message saying so; likewise, a bank inside a loose `.bcgrp` that uses samples is
-written out as it is and reported, not converted. caesar never writes over a file
-you gave it, and if two of the files you give it would write the same output, the
-second is skipped with a message.
+written out as it is and reported, not converted.
+
+caesar checks the files you give it against each other. It will not write a
+loose file's output over one of them (or over a second name for one), and will
+not extract an archive into a folder that holds one of them. If two of them
+would write to the same place, such as two files of one name with `-o`, the
+second is skipped with a message and the exit code is 1; the first one's output
+stays.
 
 ## Listening to the output
 

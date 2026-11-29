@@ -38,14 +38,26 @@ House rules:
   samples are named by index into its archive's wave-archive table), and in a
   loose group a bank that names samples is written out as `.bcbnk` and reported
   in the default notice instead of converted (one that names none converts). No
-  `.log` is written for a loose file. Loose outputs of different inputs share the
-  `-o` folder, so a write that would replace a file or folder an earlier input of
-  the same run already wrote is refused (that input fails, with one `MESSAGE`
-  line naming the path, and the exit code is 1 at the end; the first input's
-  output stays), and so is a write onto another input of the run or into a
-  folder that holds one, so no input is ever overwritten. Every archive input is
-  output-identical, console included; only inputs that were rejected with a
-  wrong-magic error before now produce output.
+  `.log` is written for a loose file. Every output is checked against the other
+  inputs of the run before it is written (archives included, since a loose file
+  is often a child an archive would extract, so `caesar -o out game.bcsar
+  out/WARC_1/0.bcwav` is a collision). A loose output file is refused if it is an
+  input of the run or the same file as one under another name (a hard link), or
+  if an earlier input already wrote it. A folder is refused if it is itself an
+  input file, if an earlier input already wrote there, or if any input of the run
+  lies anywhere inside it, even one no output name could collide with: the
+  folder of a loose wave archive or group, and an archive's whole output folder,
+  which is claimed before it is extracted (an archive's files are not claimed one
+  by one, only its folder). A refused input fails with one `MESSAGE` line naming
+  the path (`refusing to write ...`), the first input's output stays, later
+  inputs still run, and the exit code is 1 at the end. So no loose file's output
+  lands on an input, no archive is extracted into a folder that holds one, and no
+  input's output replaces another's.
+  Output impact for archives: every run of one archive is output-identical,
+  console included; two archives with one name given together with `-o` used to
+  be extracted into one shared folder, overwriting, and the second is now
+  refused. Only inputs that were rejected with a wrong-magic error before now
+  produce output.
 
 - **`tools/diag-smoke` pins the IMA-ADPCM decode.** A synthetic IMA wave that
   touches every step size, every index adjustment and both clamps is converted

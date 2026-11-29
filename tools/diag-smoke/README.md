@@ -146,18 +146,24 @@ names no sample, and writes a bank that names one out unconverted and says so in
 the default notice; `-cwav-adpcm-offset-outside` that a damaged loose wave stops at
 the bounds check. All of them fail on a build without the loose-file route.
 
-More (`standalone-*-over-its-own-*`, `-name-collision`,
-`-output-is-another-input`) give caesar several inputs in one run, or an input
-inside the output folder (a case's `inputs` instead of `build`; the run's `-o` is
-the case directory's `out/`, which starts empty every time). Each is a refusal
+More (`standalone-*-over-its-own-*`, `-name-collision`, `-is-another-input`,
+`-is-a-hard-link-of-the-input`, `-folder-is-an-input`, `-archive-over-a-loose-input`,
+`-loose-input-then-the-archive-over-it`) give caesar several inputs in one run, or an
+input inside the output folder (a case's `inputs` instead of `build`; the run's `-o`
+is the case directory's `out/`, which starts empty every time). Each is a refusal
 that must leave the file already on disk as it was: a wave archive named `0.bcwav`
 or a group named `SEQ_7.bcseq` inside its own output folder would have its first
 wave or its sequence written over it; two waves or wave archives of one name from
 different folders both want the same output; a wave's `.wav` would land on another
-input of the run. Each must exit 1 with a `MESSAGE` line, and the check then reads
-the file back (the first input's output, or the input itself, unchanged). Without
-the refusals every one of them reports success, or fails some other way, with the
-file destroyed.
+input of the run, or is a hard link to the input itself; a wave archive with no
+extension would be extracted into a folder that is its own file; an archive's wave
+0 would be dumped over a loose input at that path, whichever of the two comes first.
+Each must exit 1 with a `refusing to write` line (the refusal's own text, not the
+generic `MESSAGE`), and the check then reads the file back (the first input's
+output, or the input itself, unchanged). Without the refusals every one of them
+reports success, or fails some other way, with the file destroyed. The hard-link
+case needs the file system to link; where `os.link` fails the case prints `SKIP`
+and the run's totals say so, which means that case was not checked there.
 
 ## The crash check
 

@@ -2,9 +2,13 @@
 
 #include "Options.hpp"
 
+#include <cstdint>
 #include <filesystem>
+#include <map>
 #include <set>
 #include <string>
+#include <utility>
+#include <vector>
 
 struct ParseContext;
 
@@ -32,27 +36,44 @@ enum class ChildKind
 //
 // Name every input of the run first (AddInput), then claim each output just
 // before writing it. A refused claim throws a one-line reason naming the path.
-// Archives are inputs here (so nothing is written over one) but their own
-// output folders are not claimed: an archive path is unchanged by this.
+//
+// An archive claims its output folder as a whole, from main, before it is
+// extracted (ClaimFolder); its files are not claimed one by one. So an archive
+// is refused when an input of the run lies anywhere in its folder, and a loose
+// input is refused when it would write into a folder an archive (or another
+// loose input) already claimed; what an archive writes inside its own folder is
+// otherwise unchecked.
 class OutputClaims
 {
 public:
 	// Names an input of the run: its file, and every folder it lies in.
 	void AddInput(const std::string& fileName);
 
-	// An output file: refused if it is an input of the run, or an earlier input
-	// of the run already wrote it.
+	// An output file: refused if it is an input of the run, or the same file as
+	// one under another name (a hard link, a link, the same path spelled with a
+	// different case), or an earlier input of the run already wrote it.
 	void ClaimFile(const std::filesystem::path& output);
 
-	// An output folder (everything an input writes under it): refused if any
-	// input of the run lies inside it, or an earlier input of the run already
-	// wrote it.
+	// An output folder (everything an input writes under it): refused if the
+	// folder's path is itself an input file, or if ANY input of the run lies
+	// anywhere inside it, or an earlier input of the run already wrote there.
+	// The inside rule is deliberately loud rather than precise: it refuses even
+	// an input whose name no output could take (`caesar a/x.bcwav a.bcwar` writes
+	// into a/, where a.bcwar's folder is a/a), because a folder that holds one of
+	// the run's inputs is not one the run should be writing into.
 	void ClaimFolder(const std::filesystem::path& folder);
 
 private:
+	// True when `path` exists as a file that is the same file as an input of the
+	// run. Only inputs with the same size and modification time are compared
+	// (std::filesystem::equivalent), which every alias of one file shares, so no
+	// alias is missed and the run does not compare against every input.
+	bool IsInputByIdentity(const std::filesystem::path& path) const;
+
 	std::set<std::string> InputFiles;
 	std::set<std::string> InputFolders;
 	std::set<std::string> Written;
+	std::map<std::pair<std::uintmax_t, std::filesystem::file_time_type>, std::vector<std::filesystem::path>> InputsByStamp;
 };
 
 // What the first four bytes of the file say it is. The file's name is never
