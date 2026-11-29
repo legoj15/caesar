@@ -66,9 +66,11 @@ public:
 	// `owner` is the archive whose folder this is: an archive re-extracted where it
 	// lies (`caesar -o out out/game/game.bcsar`) does not count against its own
 	// folder, provided its canonical path lies directly in the folder and ends in
-	// .bcsar. Nothing an archive writes directly in its folder is a .bcsar: its
-	// .log (the caller claims it with ClaimFile), its groups' .bcgrp dumps and
-	// their .bcseq/.mid, and a nameless child's .bcwar/.bcbnk dump. A loose
+	// .bcsar (both read from its canonical path). No file an archive writes
+	// directly in its folder is a .bcsar: its .log (the caller claims it with
+	// ClaimFile), its groups' .bcgrp dumps and their .bcseq/.mid, and a nameless
+	// child's .bcwar/.bcbnk dump. (A child folder named from a symbol can be;
+	// creating it on top of the input fails loudly and overwrites nothing.) A loose
 	// wave archive or group passes no owner: its waves and copies take names an
 	// input can carry.
 	void ClaimFolder(const std::filesystem::path& folder, const std::filesystem::path* owner = nullptr);

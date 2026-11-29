@@ -1378,8 +1378,9 @@ def inputs_archive_in_its_own_folder_with_another_input():
 
 
 def inputs_non_bcsar_archive_in_its_own_folder():
-    # An archive named game.bcgrp in out/game/: its group dumps land directly in
-    # that folder under .bcgrp names, so only a .bcsar is exempt and this refuses.
+    # An archive named game.bcgrp in out/game/: an archive's group dumps land
+    # directly in its folder under .bcgrp names, so only a .bcsar is exempt and
+    # this refuses (a policy pin: this archive has no group of that name).
     return [("out/game/game.bcgrp", build_archive(direct_war=True)[0])]
 
 

@@ -210,16 +210,20 @@ void OutputClaims::ClaimFolder(const path& folder, const path* owner)
 	auto inside = InputFolders.find(key);
 	// The owner is exempt only when its own (canonical) key lies directly in the
 	// folder, so the input counted there is the owner itself and not another one
-	// reached through a link, and only when it is a .bcsar: nothing an archive
+	// reached through a link, and only when it is a .bcsar: no FILE an archive
 	// writes directly into its folder carries that extension (its .log, its
-	// groups' .bcgrp dumps and their sequences, a nameless child's dump).
+	// groups' .bcgrp dumps and their sequences, a nameless child's dump). A child
+	// folder can (a symbol "game.bcsar"), but creating a folder on top of the
+	// input fails loudly and writes nothing over it.
 	size_t allowed = 0;
 
 	if (owner != nullptr)
 	{
 		string ownerKey = KeyOf(*owner);
 		size_t cut = ownerKey.rfind('/');
-		string extension = owner->extension().string();
+		// Both tests on the canonical key: a link spelled game.bcsar to a file of
+		// another name must not borrow the exemption.
+		string extension = path(ownerKey).extension().string();
 
 		for (char& c : extension)
 		{

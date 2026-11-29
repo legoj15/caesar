@@ -48,8 +48,9 @@ House rules:
   lies anywhere inside it, even one no output name could collide with: the
   folder of a loose wave archive or group, and an archive's whole output folder,
   which is claimed before it is extracted (a `.bcsar` may itself lie directly in
-  that folder: nothing it writes directly there is a `.bcsar` (its `.log`, its
-  groups' `.bcgrp` dumps and their sequences, a nameless child's dump); an archive's files are not claimed one by one, only its folder and its `.log`,
+  that folder: no file it writes directly there is a `.bcsar` (its `.log`, its
+  groups' `.bcgrp` dumps and their sequences, a nameless child's dump); an
+  archive named otherwise is refused there; an archive's files are not claimed one by one, only its folder and its `.log`,
   so a hard link planted inside an archive's folder is not detected). A refused input fails with one `MESSAGE` line naming
   the path (`refusing to write ...`), the first input's output stays, later
   inputs still run, and the exit code is 1 at the end. So no loose file's output
@@ -57,7 +58,9 @@ House rules:
   input, and no
   input's output replaces another's.
   Output impact for archives: every run of one archive is output-identical,
-  console included (also when it is re-extracted into the folder it lies in);
+  console included (also a `.bcsar` re-extracted into the folder it lies in;
+  an archive of another extension lying in its own output folder is now
+  refused);
   two archives with one name given together with `-o`, or one archive named
   twice in a run, used to be extracted into one shared folder, overwriting, and
   the second is now refused. Only inputs that were rejected with a wrong-magic error before now
