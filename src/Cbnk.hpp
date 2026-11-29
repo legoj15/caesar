@@ -18,8 +18,9 @@ struct ParseContext;
 // rate, channel count and loop points are NOT stored here -- they are resolved
 // live from the owning Cwav at SF2-emit time, so the parser never reaches into
 // live Cwav objects (see Cbnk::Export's sample-creation loop). Cwar is the war
-// index resolved as (raw first table word - 0x5000000); Serialize re-adds the
-// 0x5000000 to reproduce the stored word.
+// index resolved as (raw first table word - 0x5000000): a position in the
+// archive's INFO wave-archive record table, resolved through WarTable::Find.
+// Serialize re-adds the 0x5000000 to reproduce the stored word.
 struct CbnkCwav
 {
 	uint32_t Cwar = 0;
@@ -134,7 +135,11 @@ struct Cbnk
 	// its neighbours still leaves their frames alone.
 	uint32_t Frame = 0;
 
-	std::map<int, Cwar*>* Cwars;
+	// The archive's wave archives, which the CWAV table's wave-archive indices
+	// resolve through. Null when no archive stands behind the bank (the
+	// round-trip tool parses a lone bank): the indices are then neither checked
+	// nor resolved. Export requires a table.
+	const WarTable* Cwars;
 	Options Opts;
 
 	// CBNK/INFO framing words retained for Serialize's exact reconstruction. The
@@ -169,7 +174,7 @@ struct Cbnk
 	// borrowed, never owned: every construction site's parent (Csar's own buffer
 	// for a direct bank, the stack-local Cgrp's buffer for a group-resident one)
 	// provably outlives this Cbnk, so the destructor never frees it.
-	Cbnk(const std::string& fileName, uint8_t* data, std::streamoff length, std::map<int, Cwar*>* cwars, const Options& opts, ParseContext& ctx);
+	Cbnk(const std::string& fileName, uint8_t* data, std::streamoff length, const WarTable* cwars, const Options& opts, ParseContext& ctx);
 	~Cbnk();
 
 	// Parse the CBNK/INFO headers and build the model (cwav table, instrument and

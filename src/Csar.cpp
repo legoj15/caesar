@@ -40,7 +40,7 @@ Csar::Csar(const char* fileName, const Options& opts, ParseContext& ctx) : Ctx(c
 
 Csar::~Csar()
 {
-	for (auto& cwar : Cwars)
+	for (auto& cwar : Cwars.ByFileId)
 	{
 		delete cwar.second;
 	}
@@ -406,6 +406,10 @@ bool Csar::Parse()
 		NamesById[cwar.Id] = cwar.FileName;
 
 		CwarRecords.push_back(cwar);
+
+		// A bank's wave-archive index is a position in this record order, so the
+		// table banks resolve through carries each record's file id by position.
+		Cwars.RecordIds.push_back(cwar.Id);
 	}
 
 	pos = Data + infoOffset + 8 + infoCbnkOffset;
@@ -702,16 +706,16 @@ bool Csar::Export(const string& archiveDir)
 			// storing over the earlier record's Cwar would displace it without
 			// freeing it. Nothing keeps a pointer into this map past the
 			// statement that looks it up (a bank resolves each sample fresh,
-			// positionally, at emit time), so free the displaced object once the
-			// replacement has taken its place.
-			Cwar* displaced = Cwars[cwar.Id];
-			Cwars[cwar.Id] = new Cwar(warcFile, pos, cwarLength, false, Ctx);
+			// through its wave-archive index, at emit time), so free the displaced
+			// object once the replacement has taken its place.
+			Cwar* displaced = Cwars.ByFileId[cwar.Id];
+			Cwars.ByFileId[cwar.Id] = new Cwar(warcFile, pos, cwarLength, false, Ctx);
 			delete displaced;
 
 			// Parse the model, then write the sub-files and recurse into the child
 			// Cwavs, invoked back to back per file so the .bcwav dumps, the stdout
 			// echoes, and every parse-phase diagnostic stay byte-identical.
-			if (!Cwars[cwar.Id]->Parse() || !Cwars[cwar.Id]->Export())
+			if (!Cwars.ByFileId[cwar.Id]->Parse() || !Cwars.ByFileId[cwar.Id]->Export())
 			{
 				return false;
 			}
@@ -721,7 +725,7 @@ bool Csar::Export(const string& archiveDir)
 			// Whether a file is internal is a property of the file the id names,
 			// so every record with this id comes this way and the slot never held
 			// an object: there is nothing to free here.
-			Cwars[cwar.Id] = nullptr;
+			Cwars.ByFileId[cwar.Id] = nullptr;
 		}
 	}
 

@@ -861,6 +861,17 @@ def build_bank_info_placement_past_end():
     return build_archive(bank=True, file_with_embedded=True, bank_file=bank)[0]
 
 
+def build_bank_war_index_past_table():
+    # Cbnk::Parse, the wave table: the one wave names wave-archive position
+    # 0xFFFF (item id 0x500FFFF) in an archive with no wave-archive records, so
+    # the index check fires at parse (ParseContext::Error, "A wave archive index
+    # below the wave-archive count"). Before #42 item B the index was only
+    # resolved at export, which failed there with a missing-file error instead.
+    bank = bytearray(build_cbnk_instruments(1))
+    put32(bank, 0x3C, 0x500FFFF)      # header 0x20 + INFO header 8 + table offset 16 + count 4
+    return build_archive(bank=True, file_with_embedded=True, bank_file=bytes(bank))[0]
+
+
 def build_embedded_file_overrun():
     # Csar::Export, the bank-file slice: the embedded file's own length word
     # (read at +12 of the file) is 1 MiB in a file of a few hundred bytes, so
@@ -1110,6 +1121,8 @@ CASES = [
          build_bank_control, 0, r"\S", r"ERROR IN"),
     Case("bank-info-placement-past-end", "the bank's INFO placement leaves no room for the INFO header",
          build_bank_info_placement_past_end, 1, r"archive damaged", None),
+    Case("bank-war-index-past-table", "a bank's sample names a wave archive past the archive's records",
+         build_bank_war_index_past_table, 1, r"INSTEAD GOT\s+0x0000FFFF", None),
     Case("embedded-file-overrun", "embedded bank file declares a length past the end",
          build_embedded_file_overrun, 1, r"archive damaged", None),
     Case("unknown-info-chunk-id", "INFO reference id no case handles",

@@ -265,7 +265,7 @@ namespace
 			try
 			{
 				CoutSilencer hush;
-				map<int, Cwar*> noCwars;
+				WarTable noCwars;
 				map<int, bool> noSeqs;
 				map<int, string> noNames;
 				Cgrp group("<scan-group>", blob, len, &noCwars, noSeqs, noNames, csar.Opts, csar.Ctx);
@@ -376,8 +376,9 @@ namespace
 	// The ctor/Parse read the span and never mutate it; the cast hands the buffer to
 	// the reader, which types Data as mutable. Parse's name echo is hushed. A parse
 	// failure is a genuine SKIP: caesar itself could not read the file, so there is
-	// nothing faithful to re-serialise. Cbnk::Parse touches neither its Cwars map nor
-	// Opts (those are Export-only), so a scratch empty map + default Options suffice.
+	// nothing faithful to re-serialise. A lone bank has no wave-archive table (null:
+	// Parse then skips the index check) and Opts are Export-only, so default Options
+	// suffice; a group gets an empty table.
 	optional<vector<uint8_t>> trySerialize(const string& format, uint8_t* data, uint32_t length, ParseContext& ctx, Csar* container, bool poison, bool& poisoned)
 	{
 		poisoned = false;
@@ -407,9 +408,8 @@ namespace
 		if (format == "BCBNK")
 		{
 			CoutSilencer hush;
-			map<int, Cwar*> noCwars;
 			Options opts;
-			Cbnk bank("<roundtrip-bnk>", data, length, &noCwars, opts, ctx);
+			Cbnk bank("<roundtrip-bnk>", data, length, nullptr, opts, ctx);
 			if (!bank.Parse())
 			{
 				return nullopt;
@@ -445,7 +445,7 @@ namespace
 		if (format == "BCGRP")
 		{
 			CoutSilencer hush;
-			map<int, Cwar*> noCwars;
+			WarTable noCwars;
 			map<int, bool> noSeqs;
 			map<int, string> noNames;
 			Options opts;
@@ -1168,7 +1168,7 @@ namespace
 						continue; // the group's own length runs past the archive: its files stay unscanned
 					}
 					CoutSilencer hush;
-					map<int, Cwar*> noCwars;
+					WarTable noCwars;
 					map<int, bool> noSeqs;
 					map<int, string> noNames;
 					Cgrp group("<scan-group>", blob, grpLen, &noCwars, noSeqs, noNames, csar.Opts, csar.Ctx);

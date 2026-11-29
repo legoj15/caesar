@@ -146,7 +146,7 @@ struct Csar
 	// parsing -- are untouched when it dies.
 	uint32_t Frame = 0;
 
-	std::map<int, Cwar*> Cwars;
+	WarTable Cwars;
 	Options Opts;
 
 	// An owned copy of the archive's bytes, taken by RetainSpans (never by Parse:

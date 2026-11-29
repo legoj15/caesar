@@ -419,24 +419,6 @@ namespace play
 		return "unknown";
 	}
 
-	map<int, Cwar*>::const_iterator findWarByPosition(const map<int, Cwar*>& cwars, size_t pos)
-	{
-		// Cbnk::Export's rule: advance Cwars.begin() by the stored Cwar index, counting
-		// null slots. The map is ordered by file id, so a position is a rank, not an id.
-		size_t k = 0;
-		auto it = cwars.begin();
-
-		for (; it != cwars.end(); ++it, ++k)
-		{
-			if (k == pos)
-			{
-				break;
-			}
-		}
-
-		return it;
-	}
-
 	const Cwav* resolveZoneWave(const Cbnk& bank, const CbnkNote& zone, VoiceTrace* trace, DropReason& reason)
 	{
 		reason = DropReason::None;
@@ -468,9 +450,9 @@ namespace play
 			return nullptr;
 		}
 
-		// Resolve the live wave archive by the SAME positional index Cbnk::Export
-		// uses (advance Cwars.begin() by the stored Cwar index, counting null slots).
-		const map<int, Cwar*>* cwars = bank.Cwars;
+		// Resolve the live wave archive through the SAME wave-archive index Cbnk::Export
+		// uses (WarTable::Find: a position in the INFO record table).
+		const WarTable* cwars = bank.Cwars;
 
 		if (!cwars)
 		{
@@ -478,9 +460,9 @@ namespace play
 			return nullptr;
 		}
 
-		auto it = findWarByPosition(*cwars, zone.Cwav->Cwar);
+		auto it = cwars->Find(zone.Cwav->Cwar);
 
-		if (it == cwars->end())
+		if (it == cwars->ByFileId.end())
 		{
 			reason = DropReason::WarPositionMissing;
 			return nullptr;

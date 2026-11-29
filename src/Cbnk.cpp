@@ -149,7 +149,7 @@ double ConvertTune(float tune)
 	return 1200 * ChangeLogBase(tune, 2);
 }
 
-Cbnk::Cbnk(const string& fileName, uint8_t* data, streamoff length, map<int, Cwar*>* cwars, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Cwars(cwars), Opts(opts)
+Cbnk::Cbnk(const string& fileName, uint8_t* data, streamoff length, const WarTable* cwars, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Cwars(cwars), Opts(opts)
 {
 	Length = length;
 
@@ -275,6 +275,19 @@ bool Cbnk::Parse()
 		CbnkCwav cwav{};
 		cwav.Cwar = Ctx.ReadFixLen(pos, 4) - 0x5000000;
 		cwav.Id = Ctx.ReadFixLen(pos, 4);
+
+		// The index names a record of the archive's wave-archive table, and every
+		// sample the exporter and the player resolve goes through it, so one past
+		// the table is a malformed reference, not something to carry forward. A
+		// sentinel sample (Id >= 0xF000) is never resolved, so its archive word is
+		// not read as an index; with no archive behind the bank there is no table
+		// to check against.
+		if (Cwars && cwav.Id < 0xF000 && cwav.Cwar >= Cwars->RecordIds.size())
+		{
+			Ctx.Error(pos - 8, "A wave archive index below the wave-archive count", cwav.Cwar);
+
+			return false;
+		}
 
 		Cwavs.push_back(cwav);
 	}
@@ -638,23 +651,15 @@ bool Cbnk::Export()
 		// Resolve the live Cwav here, in the exporter -- the parse walk above only
 		// recorded the raw reference. The sample was decoded in memory when its
 		// wave-archive was extracted; read it back from the live Cwav instead of
-		// re-opening the .wav. The positional lookup locates that wave-archive
-		// (advance begin() by Cwar). Guard the cases that were previously a
-		// missing-file throw or a crash: past the map's end, an absent wave-archive
-		// (nullptr), an out-of-range id, or a sample that never converted. On healthy
-		// data none of these fire, so this matches the old RequireOpen-throws contract.
-		size_t k = 0;
-		auto it = Cwars->begin();
+		// re-opening the .wav. The wave-archive index locates that wave-archive
+		// (WarTable::Find). Guard the cases that were previously a missing-file
+		// throw or a crash: an index with no stored slot, an absent wave-archive
+		// (nullptr), an out-of-range id, or a sample that never converted. On
+		// healthy data none of these fire, so this matches the old
+		// RequireOpen-throws contract.
+		auto it = Cwars->Find(Cwavs[i].Cwar);
 
-		for (; it != Cwars->end(); ++it, ++k)
-		{
-			if (k == Cwavs[i].Cwar)
-			{
-				break;
-			}
-		}
-
-		if (it == Cwars->end() || it->second == nullptr || Cwavs[i].Id >= it->second->Cwavs.size() || !it->second->Cwavs[Cwavs[i].Id]->Converted)
+		if (it == Cwars->ByFileId.end() || it->second == nullptr || Cwavs[i].Id >= it->second->Cwavs.size() || !it->second->Cwavs[Cwavs[i].Id]->Converted)
 		{
 			throw runtime_error("could not open or read file (missing, empty, or unreadable): " + to_string(Cwavs[i].Id) + ".wav");
 		}
@@ -745,15 +750,14 @@ bool Cbnk::Export()
 			{
 				if ((Insts[i].Notes[j].Exists) && (Insts[i].Notes[j].Cwav->Id < 0xF000))
 				{
-					size_t k = 0;
-					auto it = Cwars->begin();
+					auto it = Cwars->Find(Insts[i].Notes[j].Cwav->Cwar);
+					const uint32_t waveId = Insts[i].Notes[j].Cwav->Id;
 
-					for (; it != Cwars->end(); ++it, ++k)
+					// Guarded like the sample walk above: it read the same table,
+					// so on data that got here this never fires.
+					if (it == Cwars->ByFileId.end() || it->second == nullptr || waveId >= it->second->Cwavs.size())
 					{
-						if (k == Insts[i].Notes[j].Cwav->Cwar)
-						{
-							break;
-						}
+						throw runtime_error("could not open or read file (missing, empty, or unreadable): " + to_string(waveId) + ".wav");
 					}
 
 					SFGeneratorItem keyRange(SFGenerator::kKeyRange, RangesType(Insts[i].Notes[j].StartNote, Insts[i].Notes[j].EndNote));
@@ -821,7 +825,7 @@ bool Cbnk::Export()
 					};
 
 					// Channel count comes from the live Cwav (resolved via the same
-					// positional lookup as sampleModes above), not the raw model record.
+					// WarTable::Find lookup as sampleModes above), not the raw model record.
 					if (it->second->Cwavs[Insts[i].Notes[j].Cwav->Id]->ChanCount == 1)
 					{
 						instrumentZones.push_back(SFInstrumentZone(leftSamples[Insts[i].Notes[j].Cwav->Id], zoneGens(pan), vector<SFModulatorItem> { }));

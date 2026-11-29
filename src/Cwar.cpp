@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -27,7 +28,7 @@ Cwar::Cwar(const string& fileName, uint8_t* data, streamoff length, bool ownsDat
 	{
 		// The parent buffer does not outlive this child: a group-resident wave
 		// archive is built from the stack-local Cgrp's Data but stored in the
-		// archive-lifetime shared Cwars map, so it must own a private copy.
+		// archive-lifetime shared wave-archive table (WarTable), so it must own a private copy.
 		Data = new uint8_t[Length];
 		copy(data, data + Length, Data);
 	}
@@ -235,4 +236,16 @@ bool Cwar::Export()
 	}
 
 	return true;
+}
+
+map<int, Cwar*>::const_iterator WarTable::Find(uint32_t index) const
+{
+	// The index is a position in the INFO record table; the file id that record
+	// names is the key the live wave archive was stored under.
+	if (index >= RecordIds.size())
+	{
+		return ByFileId.end();
+	}
+
+	return ByFileId.find(static_cast<int>(RecordIds[index]));
 }

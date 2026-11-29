@@ -18,7 +18,7 @@
 // summaries) and write no audio.
 //   --zones  one row per existing zone of every in-archive bank: where the zone
 //            sits (bank, program, key range), the wave it references (raw index,
-//            wave-archive position resolved to a file id the way the player does,
+//            wave-archive index resolved to a file id the way the player does,
 //            wave index, rate, frames, loop), its pitch/level/envelope fields and
 //            the unnamed words in hex, and a status: "ok" or why the zone cannot
 //            sound (";substituted-index" flags a raw index past the bank's sample
@@ -551,33 +551,38 @@ namespace
 			cout << line << "\n";
 		}
 
-		// The positional index a bank stores resolves through the map, which orders its
-		// wave archives by file id; report whether that order is also the order of the
-		// archive's own wave-archive records (it is the player's existing assumption).
-		size_t pos = 0;
+		// A bank's wave-archive index is a position in the archive's wave-archive record
+		// table (WarTable::Find). Two records that name one file id share a single stored
+		// slot, so the later record's archive displaces the earlier one's; list each
+		// record that repeats an earlier record's file id.
 		size_t external = 0;
-		vector<string> differing;
 
-		for (auto it = csar.Cwars.begin(); it != csar.Cwars.end(); ++it, ++pos)
+		for (auto it = csar.Cwars.ByFileId.begin(); it != csar.Cwars.ByFileId.end(); ++it)
 		{
 			if (!it->second)
 			{
 				++external;
 			}
+		}
 
-			if (pos >= csar.CwarRecords.size() || static_cast<uint32_t>(it->first) != csar.CwarRecords[pos].Id)
+		set<uint32_t> seenIds;
+		vector<string> repeated;
+
+		for (size_t r = 0; r < csar.CwarRecords.size(); ++r)
+		{
+			if (!seenIds.insert(csar.CwarRecords[r].Id).second)
 			{
-				differing.push_back(to_string(pos) + "->" + to_string(it->first));
+				repeated.push_back(to_string(r) + "->" + to_string(csar.CwarRecords[r].Id));
 			}
 		}
 
 		cout << "# " << rows << " zone row(s) from " << banksBuilt << " of " << csar.CbnkRecords.size()
 			<< " bank(s); " << silent << " of them cannot sound\n";
-		cout << "# wave-archive map: " << csar.Cwars.size() << " archive(s), " << external << " external; "
-			<< csar.CwarRecords.size() << " wave-archive record(s); position order "
-			<< (differing.empty() ? "matches the record order" : "DIFFERS from the record order at");
+		cout << "# wave-archive table: " << csar.Cwars.ByFileId.size() << " archive(s), " << external << " external; "
+			<< csar.CwarRecords.size() << " wave-archive record(s); "
+			<< (repeated.empty() ? "no record repeats a file id" : "records repeating an earlier file id:");
 
-		for (const string& d : differing)
+		for (const string& d : repeated)
 		{
 			cout << " " << d;
 		}

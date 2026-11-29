@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <ios>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -84,4 +85,26 @@ struct Cwar
 	// typed fields; the FILE payload is copied from RawFile. Reads only model
 	// state, never Data. Call only after a successful Parse() and RetainSpans().
 	std::vector<uint8_t> Serialize() const;
+};
+
+// The wave archives of one sound archive as its banks look them up. A bank's
+// CWAV table names a wave archive by INDEX (the engine's item id, low 24 bits):
+// a position in the archive's INFO wave-archive record table. That is neither a
+// file id nor a rank within ByFileId -- group-resident wave archives are stored
+// into the same map, and file ids are not dense -- so the record order travels
+// with the live objects and Find resolves the index through it.
+struct WarTable
+{
+	// The live wave archives by file id; a null slot is a record whose file is
+	// not embedded in the archive (an external wave archive).
+	std::map<int, Cwar*> ByFileId;
+
+	// The file id each INFO wave-archive record names, in record order. Filled
+	// by Csar::Parse; empty for a table with no archive behind it.
+	std::vector<uint32_t> RecordIds;
+
+	// The slot the bank-stored wave-archive index names, or ByFileId.end() when
+	// the index is past the record table or no slot was stored for the record's
+	// file id. A returned slot's pointer may still be null (external).
+	std::map<int, Cwar*>::const_iterator Find(uint32_t index) const;
 };

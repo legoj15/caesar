@@ -425,6 +425,24 @@ House rules:
   files in the corpus) and stderr gains the new notices (47 archives); every
   other output, and the player, output-identical.
 
+- **A bank finds its wave archive through the archive's record order, and a bad
+  index is refused when the bank is read.** A bank names a wave archive by its
+  position in the sound archive's wave-archive records. The converter and
+  `caesar-play` found it by counting along a table sorted by file id, which gives
+  the same answer only while the two orders agree; both now look the record up
+  by position. Over the 93-archive corpus the two always agreed (41,091 sample
+  references in 85 archives, 12 of them reaching banks that live in a group), and
+  a file-id reading would have found none of them, so extraction output is
+  byte-identical. A bank whose sample points past the wave-archive records now
+  stops at parse with an `ERROR IN` report naming the offset, instead of at the
+  sample lookup; no corpus archive has one. `caesar-play` refuses such a bank
+  too, where it used to silence the zone. A record that repeats an earlier
+  record's file id resolves to the archive stored under that id (no corpus
+  archive has one). The summary line `caesar-play
+  --zones` prints about wave archives no longer says whether two orders match
+  (nothing depends on that any more) and instead lists records that repeat an
+  earlier record's file id.
+
 - **The MIDI exporter converts from the same sequencing VM the player runs.**
   `Cseq::Export` used to walk the command data itself, one track at a time
   from its start to its end, with its own copy of the sequencing rules. It now

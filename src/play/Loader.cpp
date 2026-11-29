@@ -149,11 +149,11 @@ namespace play
 			// Construct + parse every wave archive into Csar::Cwars, decoding its
 			// samples in memory. This mirrors Csar::Export's Cwar loop exactly
 			// minus the disk writes: an absent (external) entry is still recorded as
-			// a null slot so the positional Cwar index the banks use stays correct
-			// (Cbnk resolves a sample's wave archive by advancing Cwars.begin() by
-			// the stored index, counting the null slots). The child Cwavs are then
-			// constructed and Parse()d -- Parse decodes the PCM into Cwav::Channels
-			// and sets Converted -- but never ExportWav()'d.
+			// a null slot (Cbnk resolves a sample's wave archive through the record
+			// order Csar::Parse stored, and the slot for an external record must
+			// still exist to be told apart from an index past the table). The child
+			// Cwavs are then constructed and Parse()d -- Parse decodes the PCM into
+			// Cwav::Channels and sets Converted -- but never ExportWav()'d.
 			for (const CsarCwar& cwar : csar.CwarRecords)
 			{
 				uint8_t* data = nullptr;
@@ -161,7 +161,7 @@ namespace play
 
 				if (!locateChild(csar, cwar.Id, data, length))
 				{
-					csar.Cwars[cwar.Id] = nullptr;
+					csar.Cwars.ByFileId[cwar.Id] = nullptr;
 					continue;
 				}
 
@@ -171,9 +171,9 @@ namespace play
 				// built and no voice resolved until the load is done). (Whether a
 				// file can be located depends on the id alone, so the branch above
 				// never displaces anything.)
-				Cwar* displaced = csar.Cwars[cwar.Id];
+				Cwar* displaced = csar.Cwars.ByFileId[cwar.Id];
 				Cwar* war = new Cwar(cwar.FileName + ".bcwar", data, length, false, *arch->ctx);
-				csar.Cwars[cwar.Id] = war;
+				csar.Cwars.ByFileId[cwar.Id] = war;
 				delete displaced;
 
 				if (!war->Parse())

@@ -17,7 +17,7 @@
 using namespace std;
 using namespace filesystem;
 
-Cgrp::Cgrp(const string& fileName, uint8_t* data, streamoff length, map<int, Cwar*>* cwars, const map<int, bool>& cseqsFromCsar, const map<int, string>& namesFromCsar, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Cwars(cwars), CseqsFromCsar(cseqsFromCsar), NamesFromCsar(namesFromCsar), Opts(opts)
+Cgrp::Cgrp(const string& fileName, uint8_t* data, streamoff length, WarTable* cwars, const map<int, bool>& cseqsFromCsar, const map<int, string>& namesFromCsar, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Cwars(cwars), CseqsFromCsar(cseqsFromCsar), NamesFromCsar(namesFromCsar), Opts(opts)
 {
 	Length = length;
 
@@ -360,7 +360,7 @@ bool Cgrp::Export()
 				// The .bcwar was just written from [pos, pos + cwarLength) into
 				// this Cgrp's buffer; hand that span to the child instead of
 				// re-reading the file. Unlike the Csar path, this Cwar is stored
-				// in the archive-lifetime shared Cwars map yet built from the
+				// in the archive-lifetime shared wave-archive table (WarTable) yet built from the
 				// stack-local Cgrp's Data, which is freed when this Cgrp is
 				// destroyed at the end of Csar's group loop -- so it must own a
 				// private copy (ownsData = true), not borrow.
@@ -370,18 +370,18 @@ bool Cgrp::Export()
 				// displace that Cwar without freeing it, leaking the object and
 				// its decoded PCM. Nothing keeps a pointer into this map past the
 				// statement that looks it up (a bank resolves each sample fresh,
-				// positionally, at emit time), so free the displaced object once
-				// the replacement has taken its place. Every object retires its
+				// through its wave-archive index, at emit time), so free the
+				// displaced object once the replacement has taken its place. Every object retires its
 				// own parse frame, so this cannot take the group's or a sibling's
 				// bounds range with it.
-				Cwar* displaced = (*Cwars)[Files[i].Id];
-				(*Cwars)[Files[i].Id] = new Cwar(warcFile, pos, cwarLength, true, Ctx);
+				Cwar* displaced = Cwars->ByFileId[Files[i].Id];
+				Cwars->ByFileId[Files[i].Id] = new Cwar(warcFile, pos, cwarLength, true, Ctx);
 				delete displaced;
 
 				// Parse the model, then write the sub-files and recurse into the
 				// child Cwavs, back to back per file (see the Csar call site) so
 				// the .bcwav dumps, stdout echoes, and diagnostics stay identical.
-				if (!(*Cwars)[Files[i].Id]->Parse() || !(*Cwars)[Files[i].Id]->Export())
+				if (!Cwars->ByFileId[Files[i].Id]->Parse() || !Cwars->ByFileId[Files[i].Id]->Export())
 				{
 					return false;
 				}
@@ -412,7 +412,7 @@ bool Cgrp::Export()
 				// The .bcbnk was just written from [pos, pos + cbnkLength) into this
 				// Cgrp's buffer; hand that span to the child instead of re-reading
 				// the file. Unlike the group's wave archives (copied into the
-				// archive-lifetime shared Cwars map), this Cbnk lives only in
+				// archive-lifetime shared wave-archive table (WarTable)), this Cbnk lives only in
 				// Cgrp::Cbnks and is freed in ~Cgrp before Cgrp::Data, so the borrow
 				// is safe even though its conversion is deferred to later in this
 				// same Export call.

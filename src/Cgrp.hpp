@@ -45,12 +45,12 @@ struct Cgrp
 
 	// The frame this object's constructor pushed (Push returns its id); the
 	// destructor removes that frame by id, so the wave archives this group
-	// stores in the archive-lifetime Cwars map -- which outlive it -- keep
+	// stores in the archive-lifetime wave-archive table (WarTable) -- which outlive it -- keep
 	// their own frames, and the group cannot leave its frame behind by
 	// removing one of theirs.
 	uint32_t Frame = 0;
 
-	std::map<int, Cwar*>* Cwars;
+	WarTable* Cwars;
 	std::vector<Cbnk*> Cbnks;
 	std::vector<Cseq*> Cseqs;
 	std::map<int, bool> CseqsFromCsar;
@@ -98,7 +98,7 @@ struct Cgrp
 	// never frees it. The group's own children (Cbnk/Cseq borrow spans into this
 	// Data, i.e. windows into Csar::Data; the group-resident Cwar copies) are all
 	// freed before this borrowed Data would notionally end, so the chain is safe.
-	Cgrp(const std::string& fileName, uint8_t* data, std::streamoff length, std::map<int, Cwar*>* cwars, const std::map<int, bool>& cseqsFromCsar, const std::map<int, std::string>& namesFromCsar, const Options& opts, ParseContext& ctx);
+	Cgrp(const std::string& fileName, uint8_t* data, std::streamoff length, WarTable* cwars, const std::map<int, bool>& cseqsFromCsar, const std::map<int, std::string>& namesFromCsar, const Options& opts, ParseContext& ctx);
 	~Cgrp();
 
 	// Parse the CGRP/INFO headers and the file table into the model. No file

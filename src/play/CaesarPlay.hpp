@@ -18,7 +18,6 @@ struct Csar;
 struct Cbnk;
 struct CbnkNote;
 struct Cseq;
-struct Cwar;
 struct Cwav;
 class SeqVoiceModelFactory;
 
@@ -62,8 +61,8 @@ namespace play
 		NoZone,               // no existing zone's [StartNote, EndNote] covers the key
 		ZoneNoCwav,           // the zone carries no sample reference
 		SentinelSample,       // the zone's sample id is a >= 0xF000 "no sample" sentinel
-		CwarsNull,            // the bank has no wave-archive map
-		WarPositionMissing,   // the zone's wave-archive position is not in the map
+		CwarsNull,            // the bank has no wave-archive table
+		WarPositionMissing,   // the zone's wave-archive index names no stored slot
 		WarExternal,          // that wave archive is external (a null slot)
 		SampleIndexRange,     // the sample id is beyond the wave archive's sample count
 		SampleNotConverted,   // the sample did not decode
@@ -81,9 +80,9 @@ namespace play
 		DropReason reason = DropReason::None;
 		bool haveZone = false;       // a zone covering the key was found; the fields below are valid
 		uint32_t zoneIndex = 0;      // index into the instrument's Notes
-		uint32_t cwarPos = 0;        // CbnkCwav.Cwar: positional index into Csar::Cwars (null slots count)
+		uint32_t cwarPos = 0;        // CbnkCwav.Cwar: the wave-archive index, a position in the INFO record table
 		uint32_t waveIndex = 0;      // CbnkCwav.Id: the sample's index inside that wave archive
-		int32_t warFileId = -1;      // that position's wave-archive FILE id; -1 = position not in the map
+		int32_t warFileId = -1;      // that record's wave-archive FILE id; -1 = the index names no stored slot
 		uint32_t rootKey = 0;
 		float tune = 1.0f;
 		uint32_t volume = 0;
@@ -92,14 +91,8 @@ namespace play
 		uint32_t sampleRate = 0;     // the wave's native rate
 	};
 
-	// The wave archive at positional index `pos` of a Csar::Cwars map, counting the
-	// null (external) slots: the SAME mapping resolveVoice and Cbnk::Export use to turn
-	// a CbnkCwav.Cwar into a wave archive. Returns end() when `pos` is out of range;
-	// the iterator's key is the archive's file id.
-	std::map<int, Cwar*>::const_iterator findWarByPosition(const std::map<int, Cwar*>& cwars, size_t pos);
-
 	// The decoded sample one zone plays, resolved exactly as resolveVoice does it
-	// (positional wave archive -> sample index -> Converted -> non-empty channel 0).
+	// (wave archive by its index -> sample index -> Converted -> non-empty channel 0).
 	// Null on failure, with `reason` set; `trace` (optional) gets every fact known up to
 	// the failure.
 	const Cwav* resolveZoneWave(const Cbnk& bank, const CbnkNote& zone, VoiceTrace* trace, DropReason& reason);
@@ -503,7 +496,7 @@ namespace play
 	// Resolve (program, key, velocity) against the loaded bank and its wave
 	// archives, the way Cbnk's SF2 emit walk resolves a note zone -> sample: pick
 	// the instrument's key-split zone containing `key`, take its root key / volume
-	// / tune, then resolve the live Cwav through the positional Cwars index.
+	// / tune, then resolve the live Cwav through the bank's wave-archive index.
 	// Returns false for a note with no matching instrument, zone, or sample
 	// (a dropped note), leaving `out` untouched. `bank` is the track's CURRENT bank
 	// (the sequence default, or a 0xB6-switched one), so a mid-sequence bank change
