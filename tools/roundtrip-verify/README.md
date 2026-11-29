@@ -15,12 +15,11 @@ This is the companion to ab-verify, not a replacement:
 ## Status (stage-1 complete, wave children included)
 
 Every deep format serialises byte-identically over the whole corpus, each unit
-compared after its source buffer was poisoned (see "Poisoning" below): **BCSEQ
-22,420, BCBNK 11,277, BCWAR 10,708, BCWAV 75,840 (every wave inside every wave
-archive), BCGRP 1,259 and BCSAR 93 (the container)**, none mismatched, none skipped.
-The one opaque child is BCWSD (CWSD is not parsed yet, issue #6); it reports
-SKIPPED **informationally** and does not hold an archive short of a pass. The
-whole corpus aggregates to **exit 0**.
+compared after its source buffer was poisoned (see "Poisoning" below); the
+counts are in docs/HISTORY.md (#16). The one opaque child is BCWSD (CWSD is not
+parsed yet, issue #6); it reports SKIPPED **informationally** and does not hold
+an archive short of a pass. Regions the models do not name are written as zero,
+which holds over the corpus; a nonzero one shows as a MISMATCH, never a pass.
 
 The wave formats never re-encode: CWAV's DSP-ADPCM and IMA-ADPCM payloads (and
 the wave and group archives' FILE payloads, and the group's INFX chunk) are

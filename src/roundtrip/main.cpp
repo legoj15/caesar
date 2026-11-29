@@ -176,7 +176,9 @@ namespace
 			{
 				uint64_t waveOffset = static_cast<uint64_t>(archiveOffset) + record.Offset;
 
-				if (!seen.insert(static_cast<uint32_t>(waveOffset)).second)
+				// A sum past 32 bits is a damaged record: keep it (it reports DAMAGED) rather
+				// than letting its truncated key alias another unit's.
+				if (waveOffset <= UINT32_MAX && !seen.insert(static_cast<uint32_t>(waveOffset)).second)
 				{
 					continue;
 				}
@@ -329,7 +331,8 @@ namespace
 	// more branch here.
 	//
 	// Order inside every branch is the proof: parse the model, take the owned spans
-	// its Serialize reads (RetainSpans), POISON the buffer it was parsed from, and only
+	// its Serialize reads (RetainSpans; BCSEQ and BCBNK hold none, their models are
+	// fully typed), POISON the buffer it was parsed from, and only
 	// then Serialize. `data` is overwritten in place, so the caller hands a private copy
 	// for every child, and the BCSAR container -- whose buffer is the archive's own --
 	// is verified last. `poison` off is the control the self-test uses; `poisoned` says

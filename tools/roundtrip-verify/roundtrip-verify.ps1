@@ -166,7 +166,9 @@ function ConvertTo-RtRecord { param([string] $Key, [int] $Exit, [string[]] $Line
     foreach ($line in $Lines) {
         $f = $line -split "`t"
         if ($f.Count -lt 1 -or $f[0] -ne 'VERIFY') { continue }
-        $get = { param($p) [int](($f | Where-Object { $_ -like "$p=*" }) -replace "$p=", '') }
+        # A field the exe did not print (an older build) reads as 0, so the poison check
+        # below refuses it with its own message instead of a cast error.
+        $get = { param($p) $m = @($f | Where-Object { $_ -like "$p=*" }) | Select-Object -First 1; if ($m) { [int]($m -replace "$p=", '') } else { 0 } }
         $formats.Add([pscustomobject]@{
             Format     = $f[2]
             Matched    = (& $get 'matched')
@@ -206,7 +208,8 @@ function Get-RtVerdict { param([object[]] $Records)
             # Every unit that was compared must have been compared after its source was
             # poisoned. A shortfall means the exe skipped the poison somewhere: its
             # matches say nothing about whether Serialize reads the live buffer.
-            $poisonShort   += [Math]::Max(0, ($fmt.Matched + $fmt.Mismatched) - $fmt.Poisoned)
+            # More poisoned than compared is as wrong as fewer: the exe's tally is broken.
+            $poisonShort   += [Math]::Abs(($fmt.Matched + $fmt.Mismatched) - $fmt.Poisoned)
         }
     }
 

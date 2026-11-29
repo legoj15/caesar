@@ -77,6 +77,8 @@ bool Cgrp::Parse()
 
 	uint32_t fileOffset = 0;
 
+	ChunkIds.clear();
+
 	for (uint32_t i = 0; i < chunkCount; ++i)
 	{
 		uint32_t chunkId = Ctx.ReadFixLen(pos, 4);
@@ -131,6 +133,8 @@ bool Cgrp::Parse()
 
 		fileOffsets.push_back(infoOffset + 8 + Ctx.ReadFixLen(pos, 4));
 	}
+
+	Files.clear();
 
 	for (uint32_t i = 0; i < fileCount; ++i)
 	{

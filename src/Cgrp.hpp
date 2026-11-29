@@ -120,8 +120,8 @@ struct Cgrp
 	bool RetainSpans();
 
 	// Re-serialize the parsed model back to the exact source .bcgrp bytes: the
-	// inverse of Parse. The header and its chunk table, the INFO file table (every
-	// record's offset words recomputed against the sections) and the FILE header are
+	// inverse of Parse. The header and its chunk table, the INFO file table (each
+	// record's offset word written as parsed, RawOffset) and the FILE header are
 	// rebuilt from the typed fields; the FILE payload and the INFX chunk are copied
 	// from RawFile / RawInfx. Reads only model state, never Data. Call only after a
 	// successful Parse() and RetainSpans().
