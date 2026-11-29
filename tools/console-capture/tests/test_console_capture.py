@@ -225,8 +225,9 @@ class FakeRosalinaMenu:
         # framebuffer BMPs (the real menu writes them to /luma/screenshots/).
         self._on_screenshot = on_screenshot
         self.screenshots_taken = 0
-        # (pid, name, started_ms) rows behind "Process list"; the screen lists
-        # PAGE of them, DRIGHT/DLEFT page and wrap, as the real one does.
+        # (pid, name, started_ms) rows behind "Process list" (started_ms None =
+        # a zombie row); the screen lists PAGE of them, DRIGHT/DLEFT page and
+        # wrap, as the real one does.
         self.processes = list(processes) if processes is not None else []
 
     # -- input-client surface ----------------------------------------------- #
@@ -317,8 +318,11 @@ class FakeRosalinaMenu:
             for k, (pid, name, started) in enumerate(
                     self.processes[first:first + self.PAGE]):
                 mark = "  >  " if first + k == self.cursor else "     "
+                # Luma prints "Zombie" in place of the start time for a process
+                # that has exited (process_list.c, ProcessListMenu_FormatInfoLine)
+                when = "Zombie" if started is None else f"{started}ms"
                 rows.append(RosalinaRow(
-                    30 + 11 * k, f"{mark}{pid:<7d} {name:<11s} {started}ms"))
+                    30 + 11 * k, f"{mark}{pid:<7d} {name:<11s} {when}"))
         elif self.state == "sysconfig":
             rows.append(RosalinaRow(10, "   System configuration menu"))
             for i, e in enumerate(self.SYSCONFIG):
@@ -896,6 +900,12 @@ REAL_PLAZA_SUSPENDED_PROCESSES = REAL_HOME_PROCESSES + [
 ]
 
 
+def _home_check_step(path):
+    """The step that carries the HOME start-state check, found by the check's
+    identity rather than by what the step happens to be called."""
+    return next(s for s in path if s.state_check == cc.HOME_CLEAR_CHECK)
+
+
 def _home_sess(tmp_path, processes):
     """A session whose Rosalina driver reads a fake overlay with these processes,
     plus a counting sink for navigation input and an eye that counts grabs: the
@@ -982,8 +992,9 @@ def test_home_check_refuses_when_the_list_cannot_be_read(tmp_path):
     ok, note = sess.check_no_suspended_software()
     assert not ok
     # and through navigate(): the same refusal at the home-ready checkpoint
-    res = sess.navigate(plaza_path_for_track("Entrance")[:1])
-    assert not res.ok and res.data["failed_step"] == "home-ready"
+    path = plaza_path_for_track("Entrance")
+    res = sess.navigate(path[:1])
+    assert not res.ok and res.data["failed_step"] == _home_check_step(path).name
 
 
 def test_path_refuses_before_any_navigation_input_when_software_is_suspended(
@@ -996,10 +1007,11 @@ def test_path_refuses_before_any_navigation_input_when_software_is_suspended(
     sess, menu, eye, sink = _home_sess(tmp_path, REAL_PLAZA_SUSPENDED_PROCESSES)
     res = sess.navigate(path)
     assert not res.ok
-    assert res.data["failed_step"] == "home-ready"
+    assert res.data["failed_step"] == _home_check_step(path).name
     # no HOME, no DLEFT, no touch: the only thing the shared client sent is the
-    # re-anchor that undoes the chord's leaked DDOWN
-    assert all(keys == ("DUP",) for keys in sink.press_log) and sink.touch_log == []
+    # re-anchor that undoes the chord's leaked DDOWN (and it did send that)
+    assert sink.press_log and all(keys == ("DUP",) for keys in sink.press_log)
+    assert sink.touch_log == []
     assert eye.grabs == 0                                   # and it never looked at a screen
     # the only input was the overlay's own: the chord and the menu's presses
     assert all("HOME" not in keys for keys in menu.press_log)
@@ -1014,8 +1026,9 @@ def test_path_starts_when_nothing_is_suspended(tmp_path, monkeypatch):
     sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
     res = sess.navigate(path[:1])
     assert res.ok, res.message
-    assert all(keys == ("DUP",) for keys in sink.press_log) and sink.touch_log == []
-    assert res.data["checkpoints"][0]["step"] == "home-ready"
+    assert sink.press_log and all(keys == ("DUP",) for keys in sink.press_log)
+    assert sink.touch_log == []
+    assert res.data["checkpoints"][0]["step"] == _home_check_step(path).name
 
 
 def test_unknown_state_check_name_is_an_error(tmp_path):
@@ -1031,10 +1044,13 @@ def test_unknown_state_check_name_is_an_error(tmp_path):
 class FlakyListMenu(FakeRosalinaMenu):
     """The process list as a bad link or a busy console would show it."""
 
-    def __init__(self, *a, drop_dright=None, truncated=False, rows_overflowed=False,
-                 garble_row=None, garble_page=None, torn_first=False, **k):
+    def __init__(self, *a, drop_dright=None, double_dright=None, truncated=False,
+                 rows_overflowed=False, garble_row=None, garble_page=None,
+                 torn_first=False, redraw_on_torn=False, **k):
         super().__init__(*a, **k)
         self.drop_dright = drop_dright        # 1-based DRIGHT press that is lost
+        self.double_dright = double_dright    # 1-based DRIGHT press that lands twice
+        self.redraw_on_torn = redraw_on_torn  # the torn screen finishes redrawing
         self.dright_seen = 0
         self.truncated = truncated
         self.rows_overflowed = rows_overflowed
@@ -1050,6 +1066,8 @@ class FlakyListMenu(FakeRosalinaMenu):
             if self.dright_seen == self.drop_dright:
                 self.press_log.append(frozenset({"DRIGHT"}))   # sent, never arrived
                 return
+            if self.dright_seen == self.double_dright:
+                super().press(buttons, hold_ms)                # arrives twice
         super().press(buttons, hold_ms)
 
     def read_once(self, planes: int = 0, **kw):
@@ -1065,6 +1083,11 @@ class FlakyListMenu(FakeRosalinaMenu):
             if self.torn_first and self._torn_epoch != scr.epoch:
                 self._torn_epoch = scr.epoch                 # torn once per screen
                 scr.torn = True
+                if self.redraw_on_torn:
+                    # the redraw that tore this read has finished by the re-read:
+                    # the re-read carries a newer epoch than the torn screen
+                    self.epoch += 1
+                    self._torn_epoch = self.epoch
         return scr
 
 
@@ -1131,6 +1154,75 @@ def test_a_torn_page_is_read_again(tmp_path, monkeypatch):
     assert [(r.pid, r.name, r.started_ms) for r in rows] == REAL_PLAZA_SUSPENDED_PROCESSES
 
 
+def test_a_lost_press_after_a_torn_reread_is_still_a_lost_press(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    # The page was torn mid-redraw, so it is read again and the re-read carries a
+    # newer epoch. The "did the screen move" test for the next DRIGHT must start
+    # from the screen that was actually read, not the torn one before it: from
+    # the torn screen's older epoch a lost press looks like it moved the screen.
+    # One page, so the repeated page would otherwise read as an ordinary wrap.
+    one_page = REAL_HOME_PROCESSES[:7]
+    sess, menu = _flaky_sess(tmp_path, one_page, torn_first=True,
+                             redraw_on_torn=True, drop_dright=1)
+    with pytest.raises(RuntimeError):
+        sess.rosalina_driver().list_processes()
+    assert menu.state == "closed"
+    # the same list with the press delivered reads fine
+    sess, menu = _flaky_sess(tmp_path, one_page, torn_first=True, redraw_on_torn=True)
+    rows = sess.rosalina_driver().list_processes()
+    assert [(r.pid, r.name, r.started_ms) for r in rows] == one_page
+
+
+def test_a_zombie_row_is_a_process_not_an_unreadable_list(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    # Luma prints "Zombie" where the start time goes for a process that has
+    # exited. It has a pid and a name and is no title the HOME menu can resume,
+    # so it must not refuse the whole check on a console that is otherwise clean.
+    rows = cc.parse_process_rows(["      5       rosalina    Zombie"], strict=True)
+    assert [(r.pid, r.name) for r in rows] == [(5, "rosalina")]
+    assert rows[0].started_ms is None
+    with_zombie = [(pid, name, None if name == "rosalina" else ms)
+                   for pid, name, ms in REAL_HOME_PROCESSES]
+    sess, menu, eye, sink = _home_sess(tmp_path, with_zombie)
+    ok, note = sess.check_no_suspended_software()
+    assert ok, note
+    # and software is still found next to a zombie
+    with_software = [(pid, name, None if name == "rosalina" else ms)
+                     for pid, name, ms in REAL_PLAZA_SUSPENDED_PROCESSES]
+    sess, menu, eye, sink = _home_sess(tmp_path, with_software)
+    ok, note = sess.check_no_suspended_software()
+    assert not ok and "MEET" in note
+
+
+# Four pages, and a suspended title sitting on the SECOND one: a skipped page 2
+# hides it. Every other row is a known system module, so only the pids can tell.
+def _four_page_list_with_a_title_on_page_two():
+    names = sorted(cc.SYSTEM_PROCESS_NAMES)
+    rows = [(pid, names[pid % len(names)], 1000 + pid) for pid in range(66)]
+    rows[20] = (20, "MEET", 1020)
+    return rows
+
+
+def test_a_doubled_page_press_that_skips_a_page_is_not_a_clean_list(tmp_path, monkeypatch):
+    _no_deadzone(monkeypatch)
+    # One DRIGHT that lands twice skips the whole second page. Its pids are
+    # strictly increasing, so a full skipped page leaves a gap of more than a
+    # page of pids between what was read and what came next; the order check
+    # alone (pid above the last) lets it through, and the short last page then
+    # ends the read as an ordinary wrap with the title never seen.
+    rows = _four_page_list_with_a_title_on_page_two()
+    sess, menu = _flaky_sess(tmp_path, rows)
+    assert [p.pid for p in cc.unknown_processes(sess.rosalina_driver().list_processes())] == [20]
+    for doubled in (1, 2):
+        sess, menu = _flaky_sess(tmp_path, rows, double_dright=doubled)
+        with pytest.raises(RuntimeError):
+            sess.rosalina_driver().list_processes()
+        assert menu.state == "closed"
+    sess, menu = _flaky_sess(tmp_path, rows, double_dright=1)
+    ok, _ = sess.check_no_suspended_software()
+    assert not ok
+
+
 def test_a_state_check_runs_before_its_steps_taps(tmp_path, monkeypatch):
     _no_deadzone(monkeypatch)
     _no_settle(monkeypatch)
@@ -1148,14 +1240,14 @@ def test_a_state_check_runs_before_its_steps_taps(tmp_path, monkeypatch):
 def test_the_fixed_count_override_keeps_the_home_check():
     # the check needs no eye, so a caller with no usable eye still gets it
     steps = cc.plaza_music_player_path(0, modal_clear_a_presses=2)
-    assert steps[0].name == "home-ready" and steps[0].state_check is not None
+    assert steps[0].state_check == cc.HOME_CLEAR_CHECK       # and it comes first
 
 
 def test_the_home_check_is_on_by_default_and_can_be_opted_out(monkeypatch, tmp_path):
     def checks(path):
-        return [s.name for s in path if s.state_check is not None]
+        return [s.state_check for s in path if s.state_check is not None]
 
-    assert checks(plaza_path_for_track("Entrance")) == ["home-ready"]
+    assert checks(plaza_path_for_track("Entrance")) == [cc.HOME_CLEAR_CHECK]
     assert checks(cc.PLAZA_PROFILE.path_for_track("Entrance", home_check=False)) == []
     assert checks(cc.plaza_music_player_path(0, home_check=False)) == []
     seen = {}
@@ -1166,7 +1258,7 @@ def test_the_home_check_is_on_by_default_and_can_be_opted_out(monkeypatch, tmp_p
 
     monkeypatch.setattr(cc.ConsoleCaptureSession, "navigate", fake_navigate)
     assert cc.main(["--ip", "127.0.0.1", "navigate", "--track", "Entrance"]) == 0
-    assert checks(seen["path"]) == ["home-ready"]
+    assert checks(seen["path"]) == [cc.HOME_CLEAR_CHECK]
     assert cc.main(["--ip", "127.0.0.1", "navigate", "--track", "Entrance",
                     "--no-home-check"]) == 0
     assert checks(seen["path"]) == []
@@ -1177,8 +1269,9 @@ def test_a_missing_frame_is_an_eye_error_and_presses_nothing(tmp_path, monkeypat
     # An eye that times out hands back None. That is no evidence the card is
     # still up, so the closed loop must not answer it with more presses.
     sess, eye, sink = _eye_sess(tmp_path, [None])
-    res = sess.navigate([_clear_modals_step()])
-    assert not res.ok and res.data["failed_step"] == "clear-modals"
+    step = _clear_modals_step()
+    res = sess.navigate([step])
+    assert not res.ok and res.data["failed_step"] == step.name
     assert sink.press_log == []
     assert res.data["checkpoints"][0]["repeats"] == 0
 
@@ -1212,15 +1305,19 @@ class WiredSink(CountingSink):
         self.menu.neutral()
 
 
-def _wired_sess(tmp_path, monkeypatch, processes, menu_cls=FakeRosalinaMenu, **menu_kw):
+def _wired_sess(tmp_path, monkeypatch, processes, menu_cls=FakeRosalinaMenu,
+                sess_kw=None, **menu_kw):
     """A session in production wiring: it builds its own RosalinaMenuDriver over
-    its shared input client (the sink) and a reader (the fake overlay)."""
+    its shared input client (the sink) and a reader (the fake overlay).
+    ``sess_kw`` adds session collaborators (the preflight needs an NTR and a
+    file service)."""
     _no_deadzone(monkeypatch)
     menu = menu_cls(processes=processes, **menu_kw)
     sink = WiredSink(menu)
     monkeypatch.setattr(cc, "RosalinaReader", lambda ip, port: menu)
     sess = ConsoleCaptureSession(_cfg(tmp_path), input_client=sink,
-                                 screen_sources={"ntr": ScriptedEye([_plaza_frame("plaza")])})
+                                 screen_sources={"ntr": ScriptedEye([_plaza_frame("plaza")])},
+                                 **(sess_kw or {}))
     return sess, menu, sink
 
 
@@ -1229,7 +1326,10 @@ def _chord_indexes(sink):
 
 
 def _reanchor_indexes(sink):
-    return [i for i, (keys, _) in enumerate(sink.trace) if keys == ("DUP",)]
+    # a DUP sent while the overlay is closed: the volume walk's own DUP steps
+    # are overlay input and are not re-anchors
+    return [i for i, (keys, state) in enumerate(sink.trace)
+            if keys == ("DUP",) and state == "closed"]
 
 
 def _assert_reanchored(sink):
@@ -1296,6 +1396,68 @@ def test_the_path_re_anchors_before_its_row_relative_prefix(tmp_path, monkeypatc
     assert _reanchor_indexes(sink) and max(_reanchor_indexes(sink)) < first_nav
 
 
+def _preflight_kw():
+    return {"ntr_client": FakeNTR(), "ftp_list": FakeFtp().list}
+
+
+def test_the_preflight_volume_walk_undoes_the_chords_leaked_ddown_too(tmp_path, monkeypatch):
+    # The volume walk opens the very same chord over the very same HOME menu, so
+    # its leaked DDOWN needs the same compensating DUP: without it, preflight
+    # then navigate starts the row-relative prefix one row low.
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, [], sess_kw=_preflight_kw())
+    res = sess.preflight()
+    assert res.ok, res.message
+    assert menu.value == sess.cfg.rosalina_volume       # the walk really ran
+    _assert_reanchored(sink)
+
+
+def test_a_failed_volume_walk_undoes_the_leak_too(tmp_path, monkeypatch):
+    class BrokenApply(FakeRosalinaMenu):
+        def _apply(self, keys):
+            if self.state == "volume" and "A" in keys:      # Apply never confirms
+                self.epoch += 1
+                return
+            super()._apply(keys)
+
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, [], menu_cls=BrokenApply,
+                                   sess_kw=_preflight_kw())
+    res = sess.preflight()
+    assert not res.ok
+    _assert_reanchored(sink)
+
+
+def test_preflight_then_navigate_re_anchors_before_the_prefix(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # No home check on this path (the opt-out), so the preflight's walk is the
+    # only overlay round-trip before the HOME press that starts the prefix.
+    path = cc.PLAZA_PROFILE.path_for_track("Entrance", home_check=False)[:1]
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, [], sess_kw=_preflight_kw())
+    assert sess.preflight().ok
+    res = sess.navigate(path)
+    assert res.ok, res.message
+    first_nav = next(i for i, (keys, _) in enumerate(sink.trace) if keys == ("HOME",))
+    dups = _reanchor_indexes(sink)
+    assert dups and max(dups) < first_nav
+    assert min(dups) > max(_chord_indexes(sink))        # after the overlay round-trip
+
+
+def test_a_driver_that_cannot_be_built_refuses_the_path_before_any_input(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # No console IP: building the Rosalina driver raises. The home check must
+    # answer "could not tell" (a failed checkpoint), not let the exception out
+    # of navigate() -- and nothing may have been pressed.
+    cfg = _cfg(tmp_path)
+    cfg.n3ds.ip = None
+    sink = CountingSink()
+    sess = ConsoleCaptureSession(cfg, input_client=sink,
+                                 screen_sources={"ntr": ScriptedEye([_plaza_frame("plaza")])})
+    path = plaza_path_for_track("Entrance")
+    res = sess.navigate(path[:1])
+    assert not res.ok
+    assert res.data["failed_step"] == _home_check_step(path).name
+    assert sink.press_log == [] and sink.touch_log == []
+
+
 # --- a path that cannot run is refused before its first tap -------------------
 def _tap_then(step):
     """A path whose FIRST step presses: the proof that a bad later step was
@@ -1332,6 +1494,34 @@ def test_an_unknown_state_check_is_refused_before_any_input(tmp_path, monkeypatc
     sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
     with pytest.raises(ValueError):
         sess.navigate(_tap_then(NavStep("look", (), settle_ms=0, state_check="no-such-check")))
+    assert sink.press_log == [] and eye.grabs == 0
+
+
+def test_an_unknown_screen_source_is_refused_before_any_input(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # A step naming an eye that does not exist used to fail only when reached,
+    # after the earlier steps had pressed.
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
+    look = NavStep("look", (), ExpectScreen("x", "top"), settle_ms=0, source="no-such-eye")
+    with pytest.raises(ValueError):
+        sess.navigate(_tap_then(look))
+    assert sink.press_log == [] and eye.grabs == 0
+    # the two built-in eyes and an injected one are known names
+    for name in ("ntr", "rosalina-screenshot"):
+        sess._preflight_path([NavStep("look", (), ExpectScreen("x", "top"), source=name)])
+    sess._sources["injected"] = eye
+    sess._preflight_path([NavStep("look", (), ExpectScreen("x", "top"), source="injected")])
+
+
+def test_a_step_with_a_state_check_and_a_frame_expectation_is_refused(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    # navigate() runs a state-check step as a precondition only and never takes
+    # its frame, so an expectation on the same step would be silently skipped.
+    sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
+    both = NavStep("look", (), ExpectScreen("x", "top"), settle_ms=0,
+                   state_check=cc.HOME_CLEAR_CHECK)
+    with pytest.raises(ValueError):
+        sess.navigate(_tap_then(both))
     assert sink.press_log == [] and eye.grabs == 0
 
 

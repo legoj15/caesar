@@ -56,6 +56,7 @@ pipeline is exercisable against the n3ds-mcp simulators with no hardware.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import os
@@ -193,9 +194,12 @@ ROSALINA_VOLUME_ENTRY = "Control volume"
 # Two live-measured input hazards around the overlay (2026-07-18):
 #   * the open chord LEAKS its DDOWN into the app underneath (the plaza music
 #     player's list cursor moved down one entry) -- navigation state must be
-#     re-anchored after any menu round-trip, never assumed. The preflight runs
-#     while the console sits on the HOME menu, where the leak is harmless, and
-#     the HOME->plaza prefix re-anchors with a DLEFT saturation anyway.
+#     re-anchored after any menu round-trip, never assumed. On the HOME menu
+#     the leak can leave the cursor a row down, which the HOME->plaza prefix
+#     (a DLEFT saturation, which only fixes the column) does not undo; so every
+#     overlay round-trip the session makes (the volume walk, the process-list
+#     look) ends with one compensating DUP per chord sent
+#     (ConsoleCaptureSession._undo_overlay_leak).
 #   * for ~1 s after the close pulse the resuming app DROPS inputs (a play tap
 #     vanished without a trace); POST_MENU_CLOSE_DEADZONE_S waits it out.
 POST_MENU_CLOSE_DEADZONE_S = 1.2
@@ -312,7 +316,10 @@ class NavStep:
     it BEFORE the step's taps: if it fails the checkpoint fails and no tap is
     sent; if it passes the taps (if any) run and the step is done. It is for a
     fact no screen shows reliably (software suspended under the HOME menu),
-    so the step has no ``expect`` frame and, being a look, normally no taps.
+    so the step has no ``expect`` frame and, being a look, normally no taps:
+    navigate() refuses, before any tap, a step that carries both a
+    ``state_check`` and an ``expect`` (it would run the check and skip the
+    frame checkpoint without saying so).
     """
 
     name: str
@@ -328,29 +335,34 @@ class NavStep:
 @dataclass(frozen=True)
 class ProcessRow:
     """One row of Rosalina's process list: kernel pid, the process's name, and
-    the start time in ms the list prints beside it."""
+    the start time in ms the list prints beside it. A process that has exited
+    shows "Zombie" there instead (Luma's process_list.c); ``started_ms`` is None
+    for such a row."""
 
     pid: int
     name: str
-    started_ms: int
+    started_ms: Optional[int]
 
 
-_PROCESS_ROW_RE = re.compile(r"^\s*>?\s*(\d+)\s+(\S.*?)\s+(\d+)ms\s*$")
+_PROCESS_ROW_RE = re.compile(
+    r"^\s*>?\s*(\d+)\s+(\S.*?)\s+(?:(\d+)ms|(Zombie))\s*$")
 
 
 def parse_process_rows(rows: Sequence[str], *, strict: bool = False) -> list[ProcessRow]:
     """The process rows among a Rosalina screen's text lines (the cursor row's
     leading ``>`` is accepted).
 
-    Lenient by default: the title row, blank rows and anything else that is not
-    ``<pid> <name> <N>ms`` are skipped. With ``strict`` a non-blank row that does
+    A row is ``<pid> <name> <N>ms``, or ``<pid> <name> Zombie`` for a process
+    that has exited. Lenient by default: the title row, blank rows and anything
+    else that is not a row are skipped. With ``strict`` a non-blank row that does
     not parse raises ValueError instead -- for a reader that must account for
     every row, because skipping a row there is skipping a process."""
     out: list[ProcessRow] = []
     for text in rows:
         m = _PROCESS_ROW_RE.match(text)
         if m:
-            out.append(ProcessRow(int(m.group(1)), m.group(2), int(m.group(3))))
+            started = int(m.group(3)) if m.group(3) is not None else None
+            out.append(ProcessRow(int(m.group(1)), m.group(2), started))
         elif strict and text.strip():
             raise ValueError(f"unparsable process-list row {text!r}")
     return out
@@ -982,8 +994,13 @@ class RosalinaMenuDriver:
         raise RuntimeError(f"cursor never reached {entry!r} within {max_steps} DDOWN steps")
 
     # -- the process list ---------------------------------------------------- #
-    def _read_process_page(self, scr: RosalinaScreen) -> list[ProcessRow]:
-        """One screen of the process list as rows, or RuntimeError.
+    def _read_process_page(self, scr: RosalinaScreen
+                           ) -> tuple[list[ProcessRow], RosalinaScreen]:
+        """One screen of the process list as ``(rows, screen)``, or RuntimeError.
+
+        ``screen`` is the readout the rows were taken from: after a torn read it
+        is the re-read, not the one passed in, and the caller must measure the
+        next press against ITS epoch (the torn one is older).
 
         A page that cannot be trusted whole is refused, never read short: a torn
         snapshot is read again (a few times), a truncated or row-overflowed
@@ -1007,7 +1024,7 @@ class RosalinaMenuDriver:
             raise RuntimeError(f"{exc}") from exc
         if not page:
             raise RuntimeError(f"did not land on the process list (rows: {scr.text!r})")
-        return page
+        return page, scr
 
     def list_processes(self) -> list[ProcessRow]:
         """Every running process, read off the overlay's "Process list" screen.
@@ -1016,8 +1033,10 @@ class RosalinaMenuDriver:
         DRIGHT until the list wraps back to its first page, then closes the
         overlay. The rows are text, so the result does not depend on the HOME
         theme or on what the screens show. Like the volume walk it leaves the
-        overlay closed on every path, and the chord's DDOWN leaks into whatever
-        is under the overlay (harmless on the HOME menu, where this runs).
+        overlay closed on every path. The chord's DDOWN leaks into whatever is
+        under the overlay, which this method does not undo: a caller that must
+        leave the app as it found it does (see
+        :meth:`ConsoleCaptureSession._undo_overlay_leak`).
 
         The caller treats the result as "these are ALL the processes", so
         anything that could make it short raises RuntimeError instead:
@@ -1027,11 +1046,22 @@ class RosalinaMenuDriver:
         * the wrap, which must come back to the very first pid and only after a
           short page (the last page of a list is the only short one), and pages
           that go backwards or continue past a short page;
+        * a page that starts more than a page of pids after the last one read:
+          the pids are strictly increasing, so a whole 18-row page skipped by a
+          DRIGHT that landed twice leaves a gap of at least 19, while a normal
+          page boundary on a console whose system modules hold consecutive pids
+          (0..38 on the one measured) leaves 1. It costs no read: the list has
+          no page indicator to read (Luma draws a title and the rows, and the IP
+          while its GDB server runs) and the readout epoch counts glyphs, so it
+          cannot count presses. A skipped page that is the last one wraps to the
+          first page and refuses as "first page after a full page";
         * a torn, truncated or row-overflowed readout, or a row that does not
           parse (see :meth:`_read_process_page`).
 
-        The cost is a refused run where a retry might have worked (a list whose
-        last page happens to be exactly full cannot be told from a stuck screen).
+        The cost is a refused run where a retry might have worked. A list whose
+        count is an exact multiple of 18 ends on a full page, so its wrap cannot
+        be told from a screen that never moved, and always refuses (the message
+        says so and names ``--no-home-check``).
         """
         processes: list[ProcessRow] = []
         prev_full = False
@@ -1040,14 +1070,18 @@ class RosalinaMenuDriver:
             scr = self.seek_cursor(ROSALINA_PROCESS_LIST_ENTRY)
             scr = self.press_and_wait(("A",), after_epoch=scr.epoch)
             for _ in range(PROCESS_LIST_MAX_PAGES):
-                page = self._read_process_page(scr)
+                page, scr = self._read_process_page(scr)
                 if processes:
                     if page[0].pid == processes[0].pid:     # back at the first page
                         if prev_full:
                             raise RuntimeError(
                                 "the process list returned to its first page after a "
-                                "full page; that cannot be told from a screen that "
-                                "never moved")
+                                "full page. That is what a list with an exact multiple "
+                                f"of {PROCESS_LIST_PAGE_ROWS} processes looks like, and "
+                                "also what a screen that never moved looks like, and the "
+                                "two cannot be told apart. If the console really holds "
+                                f"{len(processes)} processes, check that by hand and run "
+                                "with --no-home-check")
                         break
                     if not prev_full:
                         raise RuntimeError(
@@ -1056,6 +1090,11 @@ class RosalinaMenuDriver:
                         raise RuntimeError(
                             f"process-list pages out of order (pid {page[0].pid} after "
                             f"{processes[-1].pid})")
+                    if page[0].pid - processes[-1].pid > PROCESS_LIST_PAGE_ROWS:
+                        raise RuntimeError(
+                            f"the process list jumped from pid {processes[-1].pid} to "
+                            f"{page[0].pid}, more than a page of pids: a page may have "
+                            "been skipped (a press that landed twice)")
                 processes.extend(page)
                 prev_full = len(page) >= PROCESS_LIST_PAGE_ROWS
                 before = scr.epoch
@@ -1166,6 +1205,11 @@ class RosalinaMenuDriver:
 # =========================================================================== #
 # Screen sources -- the per-step "eye" that grabs a checkpoint frame
 # =========================================================================== #
+
+# The eyes ConsoleCaptureSession.screen_source builds itself (an injected source
+# may add more names).
+BUILTIN_SCREEN_SOURCES = ("ntr", "rosalina-screenshot")
+
 
 class ScreenSource(Protocol):
     """A pluggable eye that produces a checkpoint frame for one NavStep.
@@ -1661,11 +1705,13 @@ def plaza_entry_steps(
     steps: list[NavStep] = []
     if home_check:
         # Look before the first tap: that tap is HOME, which resumes suspended
-        # software instead of opening the menu. The look sends Rosalina-only
-        # input: the open chord (L+DDOWN+SELECT, whose DDOWN reaches the HOME
-        # menu underneath, as always), then DDOWN, A and DRIGHT presses the
-        # overlay consumes, then the close pulse. It sends no HOME press and
-        # touches nothing, so a refusal leaves a suspended title suspended.
+        # software instead of opening the menu. The look sends the overlay's
+        # own input: the open chord (L+DDOWN+SELECT, whose DDOWN reaches the
+        # HOME menu underneath), then DDOWN, A and DRIGHT presses the overlay
+        # consumes, then the close pulse; and, once the overlay has closed, one
+        # compensating DUP per chord to undo that leaked DDOWN. It sends no HOME
+        # press and touches nothing, so a refusal leaves a suspended title
+        # suspended.
         steps.append(NavStep("home-ready", (), settle_ms=0,
                              state_check=HOME_CLEAR_CHECK))
     steps.append(NavStep(
@@ -2064,6 +2110,11 @@ class ConsoleCaptureSession:
             )
         return self._rosalina
 
+    def _known_screen_sources(self) -> set[str]:
+        """The names :meth:`screen_source` resolves: the built-in eyes and any
+        injected one."""
+        return set(BUILTIN_SCREEN_SOURCES) | set(self._sources)
+
     def screen_source(self, name: str) -> ScreenSource:
         """Resolve a NavStep's ``source`` name to a :class:`ScreenSource`.
 
@@ -2089,9 +2140,8 @@ class ConsoleCaptureSession:
             )
         else:
             raise ValueError(
-                f"unknown screen source {name!r}; known: 'ntr', "
-                f"'rosalina-screenshot'" +
-                (f", {sorted(self._sources)}" if self._sources else ""))
+                f"unknown screen source {name!r}; known: "
+                f"{sorted(self._known_screen_sources())}")
         self._sources[name] = src
         return src
 
@@ -2149,25 +2199,47 @@ class ConsoleCaptureSession:
         path's next tap is the HOME press that resumes suspended software, so
         "could not tell" must stop it too.
 
-        **Re-anchor.** The overlay's open chord (L+DDOWN+SELECT) reaches the app
-        underneath, DDOWN included, and on the HOME menu a leaked DDOWN can leave
-        the cursor a row lower -- while the plaza prefix that follows (12 DLEFT,
-        2 DRIGHT) is row-relative. So whatever the verdict, and however the read
-        ended, the check finishes by sending one compensating DUP per chord it
-        sent (:attr:`RosalinaMenuDriver.chords_sent`), through the shared input
-        client, after the overlay has closed. Safe whether or not the leak
-        landed, given what the path already assumes -- that the cursor starts on
-        the plaza tile's row, the TOP row: if the DDOWN moved the cursor down one
-        row, the DUP moves it back; if the DDOWN did nothing (a one-row HOME
-        menu), a DUP from the top row does nothing either. (That DUP is a no-op
-        from the top row is the owner's account of the HOME menu; it has not been
-        measured. A HOME layout with the plaza on a lower row needs the prefix
-        made row-absolute instead; see the README.)
+        The overlay's open chord leaks a DDOWN into the HOME menu underneath, so
+        the check ends with the compensating DUP per chord (see
+        :meth:`_undo_overlay_leak`), whatever the verdict. A driver that cannot
+        even be built (no console IP configured) is a refusal too, before any
+        input.
         """
-        driver = self.rosalina_driver()
+        try:
+            driver = self.rosalina_driver()
+        except Exception as exc:
+            return False, (
+                f"could not set up the Rosalina driver ({exc}); not starting, "
+                "because the HOME press that begins the path would RESUME a "
+                "suspended title and nothing was read to rule one out.")
+        with self._undo_overlay_leak(driver):
+            return self._home_verdict(driver)
+
+    @contextlib.contextmanager
+    def _undo_overlay_leak(self, driver):
+        """Around an overlay round-trip: undo the chord's leaked DDOWN after it.
+
+        The overlay's open chord (L+DDOWN+SELECT) reaches the app underneath,
+        DDOWN included, and on the HOME menu a leaked DDOWN can leave the cursor
+        a row lower -- while the plaza prefix that follows (12 DLEFT, 2 DRIGHT)
+        is row-relative (the DLEFT saturation fixes the column only). So on every
+        exit of the block, normal or not, one compensating DUP per chord the
+        driver sent inside it (:attr:`RosalinaMenuDriver.chords_sent`; a re-sent
+        chord counts twice) goes out through the shared input client, after the
+        overlay has closed. Both overlay round-trips the session makes use this:
+        the process-list look and the volume walk.
+
+        Safe whether or not the leak landed, given what the path already assumes
+        -- that the cursor starts on the plaza tile's row, the TOP row: if the
+        DDOWN moved the cursor down one row, the DUP moves it back; if the DDOWN
+        did nothing (a one-row HOME menu), a DUP from the top row does nothing
+        either. That a DUP is a no-op from the top row is the owner's account of
+        the HOME menu and has NOT been measured. A HOME layout with the plaza on
+        a lower row needs the prefix made row-absolute instead (see the README).
+        """
         chords_before = getattr(driver, "chords_sent", 0)
         try:
-            return self._home_verdict(driver)
+            yield
         finally:
             leaked = getattr(driver, "chords_sent", 0) - chords_before
             if leaked > 0:
@@ -2249,8 +2321,9 @@ class ConsoleCaptureSession:
         confirmed from the cursor text and the applied value is read back from
         the "Value: [NN%]" row, so a drifted menu or a dropped input FAILS the
         preflight instead of silently mis-pinning the level. Run this while the
-        console sits on the HOME menu: the chord's DDOWN leak is harmless there
-        and navigate()'s DLEFT saturation re-anchors afterwards.
+        console sits on the HOME menu. The walk's open chord leaks a DDOWN into
+        whatever is under the overlay, so the walk ends with the compensating DUP
+        (:meth:`_undo_overlay_leak`), whether it succeeded or not.
         """
         if self.cfg.rosalina_volume is None:
             return StageResult(
@@ -2261,7 +2334,9 @@ class ConsoleCaptureSession:
                 {"applied": False, "volume": None, "skipped": True},
             )
         try:
-            result = self.rosalina_driver().set_volume_override(self.cfg.rosalina_volume)
+            driver = self.rosalina_driver()
+            with self._undo_overlay_leak(driver):
+                result = driver.set_volume_override(self.cfg.rosalina_volume)
         except Exception as exc:
             return StageResult(
                 "volume", False,
@@ -2452,16 +2527,30 @@ class ConsoleCaptureSession:
         Everything a later step needs that can be checked now is checked now: a
         closed-loop step needs a real predicate; a ``template`` hint's picture
         must load and match the region it is compared with; a ``state_check``
-        must name a check this session has. Any of them failing mid-path would
-        stop it after the earlier steps had already pressed. Raises ValueError
+        must name a check this session has, and must not share its step with an
+        ``expect`` (navigate() would run the check and skip the frame); a
+        ``source`` must name an eye this session has. Any of them failing
+        mid-path would stop it after the earlier steps had already pressed (or,
+        for the state check with a frame, pass it unchecked). Raises ValueError
         naming the step."""
         self._require_closed_loop_predicates(path)
         known = self._state_checks()
+        sources = self._known_screen_sources()
         for i, step in enumerate(path):
             if step.state_check is not None and step.state_check not in known:
                 raise ValueError(
                     f"step '{step.name}' (#{i}) names an unknown state check "
                     f"{step.state_check!r}; known: {sorted(known)}")
+            if step.state_check is not None and step.expect is not None:
+                raise ValueError(
+                    f"step '{step.name}' (#{i}) has both a state_check and an "
+                    "expect: navigate() runs the state check as a precondition "
+                    "only and never takes the step's frame, so the expectation "
+                    "would be skipped without a word. Split it into two steps.")
+            if step.source not in sources:
+                raise ValueError(
+                    f"step '{step.name}' (#{i}) names an unknown screen source "
+                    f"{step.source!r}; known: {sorted(sources)}")
             exp = step.expect
             if exp is not None and "template" in exp.hints:
                 ref = exp.hints["template"]

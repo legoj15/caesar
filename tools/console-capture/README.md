@@ -22,7 +22,7 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
 | --- | --- | --- |
 | 1. preflight | `preflight()` | File service reachable + NTR stream healthy; re-applies the Rosalina volume-override pin **closed-loop against the text readout** (every press verified from the cursor text, the value read back from the `Value: [NN%]` row). |
 | 2. deploy | `deploy(bcsar)` | **Verify-first**, straight over the file service (`/luma/titles/` content lane, port 4952 — **no ftpd**): `ftp_get` the remote back and sha256-compare — identical bytes = "already deployed, verified" with no write; differing bytes are pushed then re-verified. Refuses a >16 MiB cartridge **before** transferring, and names a missing LayeredFS directory (the lane has no MKD). |
-| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed; a frame that never arrives (the eye timed out) is an eye error there and sends no press. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame, BEFORE its own taps (the path's first step: is software suspended under HOME?). Before the first tap the whole path is pre-flighted and refused with a `ValueError` naming the step if a closed-loop step has no predicate, a `template` picture will not load or does not match its region, or a `state_check` name is unknown. |
+| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed; a frame that never arrives (the eye timed out) is an eye error there and sends no press. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame, BEFORE its own taps (the path's first step: is software suspended under HOME?). Before the first tap the whole path is pre-flighted and refused with a `ValueError` naming the step if a closed-loop step has no predicate, a `template` picture will not load or does not match its region, a `state_check` name is unknown, a `state_check` shares its step with an `expect` (the frame would be skipped without a word), or a `source` names no eye. |
 | 4. record | `record(out, passes, ...)` | ffmpeg/dshow capture of N passes' seconds, then a **level/noise assertion** (peak window, noise floor, both channels present; loud fail on clipping/silence). |
 | 5. verdict | `verdict(capture, render)` | Runs `console_tolerance.py`; maps exit 0/1/2 → PASS / out-of-tolerance / harness-error. |
 | 6. perturbation A/B | `perturbation_ab(...)` | Records the same pass twice, NTR streaming **on** then **off**, and reports whether the audio moved beyond noise (proves the stream doesn't perturb the DAC). |
@@ -50,9 +50,11 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   `RosalinaMenuDriver` over the readout; `get_screen` cannot see the overlay
   at all (the menu freezes the GPU), which is why the readout is the only eye.
 - **Two input hazards around the overlay**: the open chord **leaks its DDOWN**
-  into the app underneath (re-anchor navigation after any menu round-trip),
-  and for ~1 s after the close pulse the resuming app **drops inputs**
-  (`POST_MENU_CLOSE_DEADZONE_S` waits it out). The readout can also stall past
+  into the app underneath (re-anchor navigation after any menu round-trip; the
+  session does so for its own two, the preflight's volume walk and the
+  process-list look, with one compensating `DUP` per chord, see the start-state
+  contract below), and for ~1 s after the close pulse the resuming app
+  **drops inputs** (`POST_MENU_CLOSE_DEADZONE_S` waits it out). The readout can also stall past
   its own retry budget during open/close transitions — the driver's tolerant
   reads absorb that.
 - **HOME→plaza prefix**: saturate DLEFT (12×), then 2× DRIGHT — StreetPass
@@ -104,10 +106,9 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   `tests/fixtures/real/` holds crops of REAL frames at the predicate regions
   (cut with `frame_tool.py`; four distinct name-label crops: title card,
   announcement card, walkable view, quick plaza; two tab crops: walkable,
-  quick; three track rows) and the tests run the predicates and the clear
-  loop on them. A second frame of the title card and of the walkable view,
-  from another day, cut crops byte-identical to the first (the regions are
-  uniform there) and was dropped, not counted.
+  quick; two track rows, the neighbours of Dark Room, whose own crop is the
+  `reference/` template) and the tests run the predicates and the clear loop
+  on them.
   **Two plaza views (measured 2026-11-26).** The plaza opens either in the
   walkable view (the crowd; top-right "Y Mii Filter") or in the quick plaza
   (your Mii alone; a "Y Switch Icons" tab on the bottom screen), and it
@@ -146,57 +147,73 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   limit of 6. The first three rows sit in the first screen of the list, where
   the highlight is elsewhere; they keep the count only.
   `navigate --track "Find Mii - Dark Room"` takes it.
-- **Start-state contract**: the HOME menu with **no suspended software**, and
-  the path's first step (`home-ready`) now checks it before any input that
-  navigates. It used to be a colour on the HOME menu's bottom bar, which
-  belongs to the console's **HOME theme**: the console shuffles themes per
-  boot, and on the 2026-11-28 theme the clean bar reads (242, 242, 253) where
-  the range wanted red, so it refused a clean console. The check is now
-  Rosalina's process list (`RosalinaMenuDriver.list_processes`, text, 18 rows
-  a page, DRIGHT pages and wraps; no screen is read): nothing suspended means
-  every process is one of the 39 known system modules (`SYSTEM_PROCESS_NAMES`,
-  read off a clean console). A suspended plaza adds `MEET` and an `nfc`
-  helper (both gone again after the close). Any other name refuses, naming
-  it, as does a list that cannot be read whole: the next tap is the HOME press
-  that RESUMES a suspended title, so "could not tell" stops the path too. The
-  read is paranoid about being short, because a short list is a false "clear":
-  a DRIGHT that does not move the screen (a lost press) refuses; the wrap must
-  return to the very first pid and only after a short page; a torn snapshot is
-  read again, and a truncated or row-overflowed readout, or any row that does
-  not parse, refuses. The cost is a refused run where a retry might have
-  worked. The look sends **Rosalina-only input**: the open chord (L+DDOWN+
-  SELECT — its DDOWN reaches the HOME menu underneath, as with every overlay
-  open), then DDOWN, A and DRIGHT presses the overlay consumes, then the close
-  pulse. It sends no HOME press and no touch, so a refusal leaves a suspended
-  title suspended. The step is a state check evaluated before any tap of its
-  own.
-  **Re-anchor after the look.** The chord's DDOWN reaches the HOME menu, and
-  the prefix that follows (HOME, 12 DLEFT, 2 DRIGHT) is row-relative: a cursor
-  left a row down would launch the wrong tile, and the banner checkpoint only
-  proves a frame arrived. The check therefore finishes by sending ONE
-  COMPENSATING `DUP` PER CHORD it sent (`RosalinaMenuDriver.chords_sent`, so a
-  re-sent chord is undone twice), through the shared input client, after the
-  overlay has closed, whatever the verdict (a refusal that left the cursor
-  lower would add up over refused runs). Why this and not a row-absolute
-  prefix: the prefix would need the plaza tile's absolute row, and the HOME
-  layout is user-mutable. Why it is safe whether or not the leak landed, given
-  what the prefix already assumes (the cursor starts on the plaza tile's row,
-  the top row): if the DDOWN moved the cursor down a row, the DUP moves it
-  back; if the DDOWN did nothing (a one-row HOME menu), a DUP from the top
-  row does nothing either. That a DUP is a no-op from the top row is the
-  owner's account of the HOME menu and has **not been measured**; a HOME
-  with the plaza on a lower row needs the prefix made row-absolute instead.
-  The preflight's volume walk opens the same chord and has the same leak; it
-  is not re-anchored here. The check is **on by default, also under the fixed-count
-  `modal_clear_a_presses` override** (it needs no eye); `--no-home-check` (or
-  `home_check=False` on the path builders, `SoundTestProfile.home_check`) skips
-  it, and the path then starts with the HOME press, so you own that
-  precondition. Close suspended software with HOME → `X` → `A`. Resuming a
-  suspended plaza skips the splash/modals, which the encoded path does not
-  model.
-  **Live 2026-11-28:** with the plaza suspended the harness refused in 7 s
-  naming `MEET` and `nfc`, left the plaza suspended, and sent no HOME press and
-  no touch (only the Rosalina input above).
+- **Start-state contract**: the HOME menu with **no suspended software**. The
+  path's first step (`home-ready`, a `NavStep.state_check`) checks it before any
+  navigating input, because the path's next tap is the HOME press, which
+  **resumes** suspended software. The check reads Rosalina's process list
+  (`RosalinaMenuDriver.list_processes`: text, 18 rows a page, DRIGHT pages and
+  wraps; no screen is read, so the HOME theme does not matter). Nothing
+  suspended means every process is one of the 39 known system modules
+  (`SYSTEM_PROCESS_NAMES`, read off a clean console). Any other name refuses,
+  naming it (a suspended plaza shows as `MEET` plus an `nfc` helper), and so does
+  a list that cannot be read whole: "could not tell" must stop the path too.
+  Close suspended software with HOME → `X` → `A`; resuming a suspended plaza
+  skips the splash and modals, which the encoded path does not model.
+  **It is on by default**, also under the fixed-count `modal_clear_a_presses`
+  override (it needs no eye); `--no-home-check` (`home_check=False` on the path
+  builders, `SoundTestProfile.home_check`) skips it, and then the path starts
+  with the HOME press and you own the precondition.
+  - *What it sends:* the overlay's own input (the open chord L+DDOWN+SELECT, then
+    DDOWN, A and DRIGHT presses the overlay consumes, then the close pulse) and,
+    once the overlay has closed, **one compensating `DUP` per chord sent** to the
+    HOME menu (next point). No HOME press and no touch, so a refusal leaves a
+    suspended title suspended. The list is read from text, and refused rather
+    than read short: a DRIGHT that does not move the screen, a wrap that does not
+    return to the first pid or comes before a short page, pages that go backwards
+    or past a short page, a page that starts more than a page of pids after the
+    last one (a skipped page, below), a torn snapshot that stays torn, a
+    truncated or row-overflowed readout, and any row that does not parse. A
+    `Zombie` row (an exited process, printed where the start time goes) is a
+    process like any other, not an error. The cost is a refused run where a retry
+    might have worked; in particular a console holding an exact multiple of 18
+    processes always refuses, because the wrap after a full last page cannot be
+    told from a screen that never moved (the message says so; check by hand and
+    use `--no-home-check`).
+  - *Re-anchor:* the overlay's open chord reaches the HOME menu underneath, DDOWN
+    included, and the prefix that follows (HOME, 12 DLEFT, 2 DRIGHT) is
+    row-relative (DLEFT saturation fixes the column only), so a cursor left a row
+    down would launch the wrong tile. Both overlay round-trips the session makes,
+    the look and the preflight's volume walk, therefore end with one `DUP` per
+    chord the driver sent (a re-sent chord is undone twice), through the shared
+    input client, whatever the outcome. **Unmeasured:** that a `DUP` from the top
+    row of HOME is a no-op is the owner's account, and has not been tried on the
+    console; if it moved the cursor (a wrap to the bottom row, say) every run
+    would start a row off. A HOME layout with the plaza on a lower row needs the
+    prefix made row-absolute instead.
+  - *Residual risk, a skipped page:* a DRIGHT that landed twice skips a page, and
+    the list offers no cheap way to see it: Luma draws only a title and the rows
+    (and the console's IP while its GDB server runs), so there is no page
+    indicator, and the readout epoch counts glyphs drawn (the screen redraws only
+    on a key press or a process change), so it can tell that a press did nothing
+    but not how many presses landed. What the read uses instead costs no extra
+    read: pids only increase down the list, so a skipped full page leaves a gap
+    of at least 19 pids, which refuses. That holds only while the pids really
+    do increase and the gap is not already large at a page boundary; on the one
+    console read the system modules held pids 0..38 with nothing between them.
+    A console whose pids jump by more than a page exactly at a page boundary
+    would be refused (use the opt-out).
+  - *Not run on the console:* only the first version of this look (commit
+    `cfce184`: a lenient row parser, the first-pid wrap test alone, no
+    torn/truncated checks, no `DUP`) has run on hardware, once, and it refused a
+    suspended plaza correctly. **Nothing added since — the strict row parser, the
+    torn/truncated checks, the page-order and gap checks, the lost-press check
+    that reads the screen it re-read, the compensating `DUP` — has been run on
+    the console.**
+    The strict parser refuses any row it does not recognise, so a row layout the
+    offline fakes do not model would refuse every run; from the fork's
+    `process_list.c`, two such layouts exist (a `( ) ` / `(x) ` checkbox column
+    while Luma's GDB server runs, and no start time at all on a Luma release
+    build); neither is accepted. Those are refusals, not false clears.
 - **Running beside an n3ds MCP session**: the video port is a single bind
   (below), so a run with an agent's MCP attached has no NTR frames. `--eye-dir
   DIR` swaps the checkpoint eye for `DirectoryScreenSource`: each checkpoint
@@ -206,24 +223,25 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   began is never used. `-v` prints every checkpoint. The agent keeps calling
   `get_screen` while the run waits; nothing else touches port 4951 meanwhile.
 - **Crash at the first whole-path run (2026-11-28, cause not established).**
-  The harness (home-ready, then the HOME→plaza prefix, then the launching A)
-  was driven with `--eye-dir`; the console lost the network about 12 s after
-  the launch (the splash was the last frame) and came back after a restart.
-  The newest Luma dump (`/luma/dumps/arm11/crash_dump_00000006.dmp`) is a
-  prefetch abort in process `pm`, core 1, in supervisor mode, with the program
-  counter (`0xff41de78`) on the kernel stack the thread was using (`sp`
-  `0xff41de60`) and `lr` in kernel space — a fault in the process manager's
-  kernel context, not in the plaza or the plugin. The two dumps before it
-  (`MEET`, prefetch aborts at `0x07001e30` / `0x07001f38`, the 3GX plugin's
-  mapping) are older incidents. What the run did first that the earlier
-  by-hand launches that day had not: it read the process list twice in a
-  minute (the screen polls every process at 20 Hz while it is open) and sent
-  HOME at the HOME menu before the prefix. That is correlation, not a cause.
-  **Decision for the owner:** the read is the suspected trigger, so the check
-  has an explicit opt-out (`--no-home-check`) and is on by default only until
-  it has been tried under supervision. After an owner-present repro (read,
-  close, launch by hand; then the harness's prefix alone), keep it default or
-  flip the default (`SoundTestProfile.home_check`, `plaza_entry_steps`).
+  Driving the whole path once (the look, the HOME→plaza prefix, the launching
+  `A`) ended with the console leaving the network about 12 s after the launch
+  and restarting; Luma's newest dump was a fault in the process manager's kernel
+  context (`pm`), not in the plaza or the plugin. That run had read the process
+  list twice in a minute, which three earlier by-hand reads that day did not
+  cross; so the read is a suspect only by being new. Not reproduced, not
+  cleared. The dump details are in `docs/HISTORY.md` (#47).
+  **A candidate cause, found in the fork's source and not a verdict:** the
+  process-list row formatter (`sysmodules/rosalina/source/menus/process_list.c`
+  line 97, upstream Luma code) `sprintf`s `"%lums"` plus 15 spaces and a newline
+  into a 24-byte stack buffer, which overflows for any start time of six or more
+  digits (`MEET`'s eight-digit time writes 3 bytes past the end). Every list
+  read draws such rows. The crash dump names `pm`, not `rosalina`, so the link
+  between the two is unproven.
+  **Decision for the owner:** the look has an explicit opt-out
+  (`--no-home-check`) and is on by default only until it has been tried under
+  supervision. After an owner-present repro (read, close, launch by hand; then
+  the harness's prefix alone), keep it default or flip the default
+  (`SoundTestProfile.home_check`, `plaza_entry_steps`).
 - **Deploy semantics** (hardware-verified 2026-07-19): the boot-time Rosalina
   file service (TCP 4952, on at boot in dev mode) now has a **STOR-only
   `/luma/titles/` content lane** (16 MiB ceiling), so `deploy` pushes the
@@ -385,10 +403,13 @@ suspended console, refusal of a suspended plaza, a lost page press / a torn,
 truncated or unparsable readout refused rather than read short, the check
 run before a step's own taps and kept under the fixed-count override, the
 `--no-home-check` opt-out, refusal before any navigation input, the chord's
-leaked DDOWN undone by one DUP per chord sent — counted on the session's own
-shared input client, not the fake overlay's private sink), the **pre-flight**
-(missing or wrong-sized template, unknown state check: refused before the first
-tap), a **frame
+leaked DDOWN undone by one DUP per chord sent, for the look and for the
+preflight's volume walk — counted on the session's own shared input client,
+not the fake overlay's private sink; a doubled DRIGHT that skips a page, a
+`Zombie` row, a lost press after a torn re-read, a driver that cannot be built),
+the **pre-flight** (missing or wrong-sized template, unknown state check or
+screen source, a state check sharing a step with an expectation: refused before
+the first tap), a **frame
 that never arrives presses nothing** in a closed-loop step, the **plaza predicates on real-frame
 crops** (`tests/fixtures/real/`), the **title checkpoint** on the Dark Room
 row (a neighbouring row stops the path before the play), the `template`
@@ -410,10 +431,13 @@ predicate, `screens_from_image`, `DirectoryScreenSource`, and
   The `"rosalina-screenshot"` eye and the offline `ScreenSource` seam
   prerequisite are **done**.
 - **Whole-path runs from each start state on the console.** Only the refusal
-  with the plaza suspended has run (2026-11-28, correct). The full path from a
-  clean HOME menu crashed the console at its launch (see the crash note above),
-  and the quick-plaza start has not run. **Needs console**, and the crash
-  understood first.
+  with the plaza suspended has run (2026-11-28, correct), and with the first
+  version of the look: the later changes to it (strict parser, torn/order/gap
+  checks, the compensating `DUP`, the preflight's `DUP`) have not. The full
+  path from a clean HOME menu crashed the console at its launch (see the crash
+  note above), and the quick-plaza start has not run. **Needs console**, and the
+  crash understood first. Also unmeasured: that a `DUP` from the top row of
+  HOME does nothing.
 - **A frame of the "Careful!" modal.** Never seen in the three fresh launches
   that finished on 2026-11-28 (it showed in July); see what shows it, capture
   it, and add its label region to the real-frame fixtures. **Needs console.**
