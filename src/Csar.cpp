@@ -549,6 +549,14 @@ bool Csar::Parse()
 					cseq.AllocateTrackFlags = Ctx.ReadFixLen(maskPos, 4);
 
 					pos += cseq.CbnkOffset;
+
+					// The bank-slot table: a count word, then one ItemId word per
+					// slot, the word before slot 0 being the count (the same layout
+					// the 2026-11-16 fix located slot 0 from).
+					uint8_t* countPos = pos - 4;
+					uint8_t* slotPos = pos;
+					uint32_t slotCount = Ctx.ReadFixLen(countPos, 4);
+
 					cseq.BankIndex = Ctx.ReadFixLen(pos, 2);
 
 					// Export indexes CbnkRecords with this (the bank records are
@@ -559,6 +567,31 @@ bool Csar::Parse()
 						Ctx.Error(pos - 2, "A bank index below the bank count", cseq.BankIndex);
 
 						return false;
+					}
+
+					cseq.BankSlots.push_back(cseq.BankIndex);
+
+					// The sound's other slots, which a 0xB6 bank select reaches. A
+					// count of 0 reads as the one slot read above (no archive has
+					// one; synthetic records leave the word zero), and the format
+					// holds at most four. A slot's id names a bank by its low half
+					// (the high byte is the bank item type); 0xFFFFFFFF, or an index
+					// past the bank table, is a slot with no bank, which the record
+					// itself does not make malformed: only slot 0 is required.
+					if (slotCount > CsarCseq::MaxBankSlots)
+					{
+						Ctx.Warning(countPos, "more bank slots than the format holds; the extra ones are ignored",
+							"bank slots beyond the fourth ignored");
+
+						slotCount = CsarCseq::MaxBankSlots;
+					}
+
+					for (uint32_t slot = 1; slot < slotCount; ++slot)
+					{
+						uint8_t* idPos = slotPos + 4 * slot;
+						uint32_t bank = Ctx.ReadFixLen(idPos, 4) & 0xFFFF;
+
+						cseq.BankSlots.push_back((bank < CbnkRecords.size()) ? bank : CsarCseq::NoBankSlot);
 					}
 				}
 
@@ -915,7 +948,7 @@ bool Csar::Export(const string& archiveDir)
 					// offsets.
 					SeqVoiceBinding voices;
 					voices.models = voiceModels.get();
-					voices.bankIndex = cseq.BankIndex;
+					voices.bankSlots = cseq.BankSlots;
 
 					// A caller with no factory (caesar_core alone) passes no binding,
 					// so it is told nothing about notes of length 0 (VoiceModel.hpp).

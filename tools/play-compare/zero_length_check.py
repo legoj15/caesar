@@ -26,6 +26,16 @@ The cases:
   f  tie on: a zero-length note on a looped wave in an endless loop (the shape
      of Ibiza_Sound SEQ_SE_NINJA_KAGEBASHIRI, once a silent .mid, #61).
 
+Two more cases are about the sound's own bank slots (a 0xB6 bank select picks a
+slot of the sound's INFO slot table, not a bank of the archive): the archive has
+three banks and a sound with two slots, and the player's trace and the .mid are
+held to the bank the slot names:
+  g  `0xB6 1` then a zero-length note: the bank of slot 1 (bank-table index 2,
+     a longer wave) is the one sounding, where the archive's bank 1 (slot 0,
+     a shorter wave) is not; the note after it starts when that wave ends;
+  h  `0xB6 2` on a sound with two slots: the note finds no bank and drops, and
+     the .mid still carries it.
+
 Exit codes: 0 every case passed, 1 a case failed, 2 the check could not run.
 Standard library only.
 """
@@ -46,6 +56,8 @@ import mid_trace_compare as mtc        # noqa: E402  (pairing, the verdicts, the
 
 TIMEBASE = 48                          # the converter's and the player's default
 ONE_SHOT_SAMPLES = 5000                # at the native rate: about 14.7 ticks at 120 BPM
+LONG_SHOT_SAMPLES = 12000              # about 35.2 ticks: the wave of the slot cases' second bank
+NATIVE_RATE = 32728
 
 
 def varlen(value):
@@ -108,6 +120,24 @@ def archive_bytes(commands):
     return diag_smoke.build_playable_archive(
         diag_smoke.build_cseq(commands), diag_smoke.build_cbnk_instruments(len(waves)),
         diag_smoke.build_bcwar(waves), track_mask=0x3)
+
+
+def slots_archive_bytes(commands):
+    """Three banks in the table, the sound's two slots naming banks 1 and 2: the
+    bank at table index 1 (the sound's primary bank, slot 0) sounds the short
+    wave at program 0, the bank at index 2 (slot 1) the long one. Index 0 is a
+    decoy. The sound is allocated track 0 only. The primary bank's folder is B."""
+    waves = [diag_smoke.build_cwav_pcm8(bytes([0x40]) * ONE_SHOT_SAMPLES, sample_rate=NATIVE_RATE),
+             diag_smoke.build_cwav_pcm8(bytes([0x40]) * LONG_SHOT_SAMPLES, sample_rate=NATIVE_RATE)]
+    short_bank = diag_smoke.build_cbnk_instruments(1, [0])
+    long_bank = diag_smoke.build_cbnk_instruments(1, [1])
+    return diag_smoke.build_playable_archive(
+        diag_smoke.build_cseq(commands), short_bank, diag_smoke.build_bcwar(waves),
+        track_mask=0x1, more_banks=[short_bank, long_bank], slots=[1, 2])
+
+
+def bank_select(slot):
+    return bytes([0xB6, slot])
 
 
 def midi_note_spans(data):
@@ -190,6 +220,24 @@ def tick_of(notes, track, key):
     return ticks[0] if len(ticks) == 1 else None
 
 
+def trace_rows(play, archive):
+    """The player's trace of a one-sequence archive as one dict per note row."""
+    run = subprocess.run([play, '--trace', str(archive)], capture_output=True)
+    if run.returncode != 0:
+        raise RuntimeError('caesar-play --trace exited %d: %s' % (
+            run.returncode, run.stderr.decode('utf-8', 'replace').strip()))
+    header, rows = None, []
+    for line in run.stdout.decode('utf-8', 'replace').splitlines():
+        if not line.strip() or line.startswith('#'):
+            continue
+        cells = line.split('\t')
+        if header is None:
+            header = cells
+        elif cells != header:
+            rows.append(dict(zip(header, cells)))
+    return rows
+
+
 CASES = [
     ('a', 'note-wait on: a zero-length note, then a timed note',
      lambda: assemble(lambda _: note(60, 0) + note(62, 24) + FIN),
@@ -256,6 +304,70 @@ def run_case(case, caesar, play, work, verbose):
     return problems
 
 
+def run_slot_case(name, caesar, play, work, verbose):
+    """Cases g and h: build the three-bank archive, convert and trace it, hold
+    the trace and the .mid to the bank the track's slot names."""
+    if name == 'g':
+        commands = bank_select(1) + note(60, 0) + note(62, 24) + FIN
+    else:
+        commands = bank_select(2) + note(60, 12) + FIN
+    folder = work / name
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    archive = folder / ('zero_%s.bcsar' % name)
+    archive.write_bytes(slots_archive_bytes(assemble(lambda _: commands)))
+
+    problems = []
+    result = mtc.convert_and_compare(caesar, play, str(archive), str(folder / 'out'))
+    if result['skipped']:
+        raise RuntimeError('the player gave no trace: %s' % result['skipped'])
+    rows = result['results']
+    if len(rows) != 1:
+        raise RuntimeError('%d sequences compared, not one' % len(rows))
+    if rows[0]['verdict'] != 'match':
+        problems.append('verdict %s (%s)' % (rows[0]['verdict'], mtc.sequence_line(rows[0]).strip()))
+
+    traced = trace_rows(play, archive)
+    by_key = dict((int(r['key']), r) for r in traced)
+    mid = folder / 'out' / archive.stem / 'B' / 'A.mid'
+    spans = midi_note_spans(mid.read_bytes())
+    if verbose:
+        print('   trace: %s' % [(r['key'], r['tick'], r['bank_pos'], r['status']) for r in traced])
+        print('   .mid:  %s' % sorted(spans, key=lambda s: (s[0], s[1], s[3])))
+
+    if name == 'g':
+        zero, after = by_key.get(60), by_key.get(62)
+        if zero is None or after is None:
+            problems.append('the trace lacks the zero-length note or the one after it')
+            return problems
+        if zero['status'] != 'fired':
+            problems.append('the note after `0xB6 1` did not sound: %s' % zero['status'])
+        if zero['bank_pos'] != '2':
+            problems.append('the note sounds from bank position %s, not 2 (slot 1\'s bank)' % zero['bank_pos'])
+        # The note after the zero-length one starts when the long wave ends.
+        wave_ticks = LONG_SHOT_SAMPLES * 2 * TIMEBASE / NATIVE_RATE        # 120 BPM, TIMEBASE ticks a beat
+        for what, tick in (('player', int(after['tick'])),
+                           ('.mid', min((s[1] for s in spans if s[3] == 62), default=-1))):
+            if not wave_ticks - 1 <= tick <= wave_ticks + 3:
+                problems.append('the %s starts the next note at tick %d; the long wave ends at tick %.1f'
+                                % (what, tick, wave_ticks))
+    else:
+        only = by_key.get(60)
+        if only is None:
+            problems.append('the trace lacks the note')
+        elif not only['status'].startswith('dropped'):
+            problems.append('a note after `0xB6 2` on a two-slot sound sounded: %s' % only['status'])
+        if not any(s[0] == 0 and s[3] == 60 for s in spans):
+            problems.append('the .mid does not carry the dropped note')
+    return problems
+
+
+SLOT_CASES = [
+    ('g', 'a bank select to slot 1 sounds the bank of slot 1, not the archive\'s bank 1'),
+    ('h', 'a bank select past the sound\'s slot count drops the note; the .mid keeps it'),
+]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--caesar', required=True, help='caesar executable')
@@ -283,11 +395,23 @@ def main(argv=None):
             for problem in problems:
                 print('      ' + problem)
             failed += bool(problems)
+
+        for name, what in SLOT_CASES:
+            try:
+                problems = run_slot_case(name, caesar, play, work, args.verbose)
+            except (Exception, SystemExit) as exc:
+                sys.stderr.write('zero_length_check: case %s could not run: %s\n' % (name, exc))
+                return 2
+            print('%s  %s: %s' % ('PASS' if not problems else 'FAIL', name, what))
+            for problem in problems:
+                print('      ' + problem)
+            failed += bool(problems)
     finally:
         if not args.keep:
             shutil.rmtree(work, ignore_errors=True)
 
-    print('%d of %d cases passed' % (len(CASES) - failed, len(CASES)))
+    total = len(CASES) + len(SLOT_CASES)
+    print('%d of %d cases passed' % (total - failed, total))
     return 1 if failed else 0
 
 

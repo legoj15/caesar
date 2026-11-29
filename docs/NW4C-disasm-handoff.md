@@ -511,7 +511,7 @@ recipe + analysis scripts: the stage-3 session records (HISTORY 2026-07-16).
 The open semantics question (ROADMAP battery-v2 bullet): is `0xB6 <arg>`'s argument a **global**
 index into the archive's `CbnkRecords`/INFO bank table (caesar's current reading, in both the
 player and convert-time handling), or an index into the **sound's own up-to-N INFO bank SLOTS**
-(caesar parses only slot 0)? **It is a SLOT index.** High confidence — the whole chain from the
+(caesar parsed only slot 0 until #4)? **It is a SLOT index.** High confidence — the whole chain from the
 opcode handler to the per-sound bank array was byte-traced this session (capstone-only, gap-tolerant
 disassembly of MiiPlaza `code.bin`, load base `0x00100000`; the base title's SDK-5.2 MeetSound
 build, same binary as sessions 1–5). caesar's global reading is wrong the moment a track issues
@@ -616,7 +616,9 @@ battery was only ever weak evidence; the disasm is the decider.)
 SeqTrack fields recovered here: bankNo `+0x4D`, prgNo(u16) `+0x50`, player back-ptr `+0xC0`;
 TrackParam sub-block base `+0x1C`. Offsets are MeetSound SDK-5.2; logic is SDK-invariant.
 
-### What must change in caesar if we act on this (SLOT wins) — scoped, not implemented
+### What must change in caesar if we act on this (SLOT wins) — IMPLEMENTED by #4 (2026-11-29)
+
+> Status: done. `CsarCseq::BankSlots` holds the counted slot table (up to 4, not the MeetSound build's cap of 2; see HISTORY "#4"); the player resolves a per-track slot at note-on and drops the note on a missing or empty slot. The plan below is kept as the record of what was scoped.
 
 Two edits, plus the convert-time cosmetic. The INFO parser and the player bank plumbing are the
 substance; both are load-bearing because the *default* already coincides, so only multi-bank sounds

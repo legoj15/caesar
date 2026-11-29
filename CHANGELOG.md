@@ -646,6 +646,21 @@ House rules:
 
 ### Fixed
 
+- **A `0xB6` bank select picks one of the sound's own bank slots, not a bank of
+  the archive (#4).** The argument is a slot of the bank list in the sound's
+  INFO record, 0 being its primary bank (`docs/NW4C-disasm-handoff.md`,
+  Session 6); `caesar-play` read it as an index into the archive's bank table,
+  so `0xB6 0` left the sound's own bank and a higher argument reached an
+  unrelated one. A slot past the sound's count, or an empty one, now drops the
+  note as the engine does (traces say `dropped:bank-slot-empty`); a negative
+  variable argument wraps to slot 255 and drops too (the engine stores
+  `arg & 0xFF`). Output impact: `caesar-play` renders and traces change for the
+  2,159 sequences in 35 archives whose `0xB6` resolves differently (the
+  `bank-blackboard` render golden is re-pinned); `.mid` output changes in 269
+  files in 11 archives, where the notes after a zero-length note now start when
+  the right bank's wave ends; stderr notice counts change in 14 archives; no
+  `.sf2`, other file or stdout changes. A `.mid` still cannot switch banks, so
+  the `0xB6` notice stays (#66). Evidence in `docs/HISTORY.md`.
 - **IMA-ADPCM waves (codec 3) are decoded.** They were not: a wave of that
   codec came out as a `.wav` with a header and no samples (and an empty SF2
   sample), with a notice that said it had been left silent. The decoder is the

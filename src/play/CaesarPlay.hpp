@@ -37,7 +37,13 @@ namespace play
 	{
 		uint32_t index = 0;        // 0-based over the renderable sequences (the --seq index)
 		std::string name;          // the INFO symbol name
-		uint32_t bankIndex = 0;    // index into Csar::CbnkRecords: the bank this seq binds to
+		uint32_t bankIndex = 0;    // index into Csar::CbnkRecords: the bank this seq binds to (slot 0)
+
+		// The sound's own INFO bank slots as CbnkRecords indices (CsarCseq::BankSlots:
+		// an empty slot is CsarCseq::NoBankSlot; [0] == bankIndex). A 0xB6 bank select
+		// indexes this list, not Csar::CbnkRecords.
+		std::vector<uint32_t> bankSlots;
+
 		uint32_t startOffset = 0;  // entry start within the shared sequence bank (DATA+8-relative)
 		uint32_t allocMask = 1;    // the INFO track allocation mask (bit i = track i exists)
 		uint32_t recordIndex = 0;  // index into Csar::CseqRecords
@@ -54,6 +60,7 @@ namespace play
 	{
 		None,                 // resolved (a zone's status "ok")
 		BankIndexRange,       // bank index >= Csar::CbnkRecords.size()
+		BankSlotEmpty,        // the track's 0xB6 slot is past the sound's slot count, or names no bank
 		BankExternal,         // bank has no in-archive data
 		BankParseFailed,      // bank constructor/Parse threw or returned false
 		ProgramRange,         // program >= the bank's instrument count
@@ -139,7 +146,7 @@ namespace play
 	struct NoteTraceRow
 	{
 		NoteOrigin origin;
-		uint32_t bankIndex = 0;      // CbnkRecords index the note resolved against (after any 0xB6)
+		uint32_t bankIndex = 0;      // CbnkRecords index the note resolved against (the track's 0xB6 slot); CsarCseq::NoBankSlot when the slot names none
 		int track = 0;
 		uint32_t startSample = 0;    // on the 32,728 Hz bus
 		uint32_t gateSamples = 0;
@@ -187,14 +194,19 @@ namespace play
 		bool quiet = false;                // bank parses print nothing, not even errors
 		std::unique_ptr<Cbnk> bank;  // the chosen sequence's bank; null until resolveSequence
 		std::unique_ptr<Cseq> seq;   // the chosen sequence; null until resolveSequence
-		uint32_t bankIndex = 0;      // the sequence's default bank (index into CbnkRecords)
+		uint32_t bankIndex = 0;      // the sequence's default bank (index into CbnkRecords): slot 0 of bankSlots
 
-		// C10: additional banks a 0xB6 mid-sequence switch selects, built on demand and
-		// cached by CbnkRecords index. A slot holds the built bank, or the reason the
-		// bank cannot be built (external, or it failed to parse), so that is found out
-		// once and not again on every note. Both empty = not tried yet. Declared after
-		// `seq` so it destructs BEFORE ~Csar frees the wave archives these banks
-		// resolve against (the same ordered-teardown rule the members above follow).
+		// The chosen sound's bank slots, as SequenceInfo::bankSlots; set by resolveSequence.
+		// The 0xB6 bank select picks a slot of this list.
+		std::vector<uint32_t> bankSlots;
+
+		// C10: additional banks a 0xB6 mid-sequence switch selects (through bankSlots),
+		// built on demand and cached by CbnkRecords index. An entry holds the built
+		// bank, or the reason the bank cannot be built (external, or it failed to
+		// parse), so that is found out once and not again on every note. Both empty =
+		// not tried yet. Declared after `seq` so it destructs BEFORE ~Csar frees the
+		// wave archives these banks resolve against (the same ordered-teardown rule
+		// the members above follow).
 		struct SwitchBank
 		{
 			std::unique_ptr<Cbnk> bank;

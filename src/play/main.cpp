@@ -784,7 +784,7 @@ namespace
 				f.push_back(s->name);
 				f.push_back(to_string(s->recordIndex));
 				f.push_back(fmtHex(s->startOffset));
-				f.push_back(to_string(r.bankIndex));
+				f.push_back((r.bankIndex == CsarCseq::NoBankSlot) ? string() : to_string(r.bankIndex));   // a slot with no bank has no position
 				f.push_back(bankId);
 				f.push_back(to_string(r.track));
 				f.push_back(to_string(r.origin.tick));

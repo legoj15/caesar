@@ -401,6 +401,7 @@ namespace play
 		{
 			case DropReason::None: return "ok";
 			case DropReason::BankIndexRange: return "bank-index-range";
+			case DropReason::BankSlotEmpty: return "bank-slot-empty";
 			case DropReason::BankExternal: return "bank-external";
 			case DropReason::BankParseFailed: return "bank-parse-failed";
 			case DropReason::ProgramRange: return "program-range";

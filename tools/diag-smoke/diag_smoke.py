@@ -364,10 +364,11 @@ def build_cbnk_empty(info_offset=0x20, table_offsets=(16, 20)):
     return bytes(bank)
 
 
-def build_cbnk_instruments(wave_count):
+def build_cbnk_instruments(wave_count, wave_indices=None):
     # Cbnk::Parse, for a bank the player can sound: instrument i is a single-zone
     # instrument (type 0x6000, one zone over keys 0..127) playing wave i of the
-    # first wave archive at its own rate at key 60 (root key 60, tune 1.0), at
+    # first wave archive (wave wave_indices[i] of it, when given) at its own rate
+    # at key 60 (root key 60, tune 1.0), at
     # full volume, centred, with an instant attack and release and full sustain.
     # The layout is the 0x20-byte header, the 24-byte INFO header at 0x20 (its
     # table offsets relative to INFO + 8), the wave table (a count, then one
@@ -381,7 +382,7 @@ def build_cbnk_instruments(wave_count):
     tables += u32(wave_count)
 
     for i in range(wave_count):
-        tables += u32(0x5000000) + u32(i)
+        tables += u32(0x5000000) + u32(i if wave_indices is None else wave_indices[i])
 
     inst_table_off = 16 + len(tables)
     tables += u32(wave_count)
@@ -667,22 +668,35 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     return bytearray(header + strg + info + file_block), layout
 
 
-def build_playable_archive(sequence, bank, war, track_mask=0xFFFF):
+def build_playable_archive(sequence, bank, war, track_mask=0xFFFF, more_banks=(), slots=None):
     """An archive both caesar and caesar-play take the whole way: one sequence
     (build_cseq bytes) bound to one bank (build_cbnk_instruments) whose waves sit
     in one wave archive (build_bcwar), each an internal file of the archive (file
     ids 0, 1 and 2). The sequence record is the one build_archive writes, with the
     sound's track allocation mask set; the bank and the sequence are both named
-    "A" (the one string) and the wave archive WARC_2."""
-    files = [sequence, bank, war]
+    "A" and the wave archive WARC_2.
+
+    more_banks adds banks to the bank table after `bank` (file ids 3 and up; the
+    k-th bank of the table is named "A", "B", "C"...). slots is the sequence's own
+    bank-slot table, one bank-table index per slot (the record's counted table of
+    bank ItemIds); left out, the record carries the count word 0 and the one
+    bank 0, as it always did."""
+    banks = [bank] + list(more_banks)
+    files = [sequence, bank, war] + list(more_banks)
+    bank_file_ids = [1] + [3 + k for k in range(len(more_banks))]
+    names = [b"A", b"B", b"C", b"D", b"E"][:len(banks)]
 
     strg = bytearray(b"STRG")
     strg += u32(0)
     strg += u32(0x2400) + u32(0x10)
     strg += u32(0x2401) + u32(0x24)
-    strg += u32(1)
-    strg += u32(0x1F01) + u32(0x10) + u32(2)
-    strg += b"A\0"
+    strg += u32(len(names))
+    name_rel = 4 + 12 * len(names)
+    for name in names:
+        strg += u32(0x1F01) + u32(name_rel) + u32(len(name) + 1)
+        name_rel += len(name) + 1
+    for name in names:
+        strg += name + b"\0"
     pad32(strg)
     strg[4:8] = u32(len(strg))
 
@@ -699,14 +713,21 @@ def build_playable_archive(sequence, bank, war, track_mask=0xFFFF):
 
     # The sequence record (see build_archive): the bank reference at 0x44, the
     # track mask at 0x4C, the start offset at 0x54, the bank's index at 0x60.
-    seq_record = bytearray(0x64)
+    seq_record = bytearray(0x64 if slots is None else 0x60 + 4 * len(slots))
     seq_record[0:28] = (u32(0) + u32(0) + u32(0x7F) + u32(0x2203)
                         + u32(0x44) + u32(0) + u32(0))
     seq_record[0x4C:0x50] = u32(track_mask)
 
+    if slots is not None:
+        seq_record[0x5C:0x60] = u32(len(slots))
+        for k, bank_index in enumerate(slots):
+            seq_record[0x60 + 4 * k:0x64 + 4 * k] = u32(0x3000000 + bank_index)
+
     tables = dict((table_id, u32(0)) for table_id in INFO_TABLE_IDS)
     tables[INFO_CSEQ_ID] = info_table(0x2200, [bytes(seq_record)])
-    tables[INFO_CBNK_ID] = info_table(0x2206, [u32(1) + u32(0) + u32(0) + u32(0) + u32(0)])
+    tables[INFO_CBNK_ID] = info_table(0x2206, [
+        u32(file_id) + u32(0) + u32(0) + u32(0) + u32(k)
+        for k, file_id in enumerate(bank_file_ids)])
     tables[INFO_CWAR_ID] = info_table(0x2207, [u32(2) + u32(0) + u32(0)])
     tables[INFO_FILE_ID] = info_table(0x220A, [
         u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(rel) + u32(len(blob))

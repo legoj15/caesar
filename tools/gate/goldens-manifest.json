@@ -236,11 +236,11 @@
       "root": "LocalAppData",
       "rel": "caesar-play-goldens/goldens/renders/bank-blackboard/sha.txt",
       "sha256": null,
-      "pinnedRenderSha256": "299B05F88E7C3E323CC94100F36464BC93E5D15DE14B1E9C96AED00567CA4FC6",
+      "pinnedRenderSha256": "03FA9212103CE474B3589CC9F569EF3D8E6616287B502E1C7A29CB5C8553E744",
       "enforce": "none",
       "gates": false,
       "status": "local-regenerated",
-      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 mid-sequence 0xB6 bank-switch witness (WarioWare SEQ_M_BLACKBOARD1, 5 switches / 9 tracks / 0 dropped notes). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha C52D9694690E.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha FC895E1B61A8.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha BF897F8AC57B.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 1E74C10E4E85.."
+      "provenance": "caesar-play 0.5.1 (exe 433AF774..), pinned 2026-07-16. C10 mid-sequence 0xB6 bank-switch witness (WarioWare SEQ_M_BLACKBOARD1, 5 switches / 9 tracks / 0 dropped notes). Re-pinned 2026-11-26 (exe 879C5E9D..) for the pan-law fix (#29: byte 0 is hard left, engine sqrt table); previous sha C52D9694690E.. Re-pinned 2026-11-26 (exe 4AB5B409..) for note-offs on the sequencer's tick grid (a note's length counts down in ticks; ends move by under a frame at constant tempo); previous sha FC895E1B61A8.. Re-pinned 2026-11-26 (exe 2902A0BA89A6..) envelope clock 5 ms per frame, start and floor -904, gain on the 0.1 dB grid (console-measured through the DSP tap); previous sha BF897F8AC57B.. Re-pinned 2026-11-26 (exe DFBBD026611B..) tick clock carries the time to the next tick and re-reads the tempo after every tick; first tick in the first frame (console-measured through the DSP tap); previous sha 1E74C10E4E85.. Re-pinned 2026-11-29 (exe 1D6FAF77..) for #4 (0xB6 selects a slot of the sound's own bank list, not a global bank): track 4's `0xB6 0` stays on the sound's primary bank 2 where it used to jump to bank 0, so 4 of the 122 notes change bank (all 122 still resolve, 0 dropped); previous sha 299B05F88E7C.."
     },
     {
       "id": "play-lpf-slide",

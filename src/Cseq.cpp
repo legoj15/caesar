@@ -2823,8 +2823,8 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask, const SeqVoiceBindin
 
 	if ((recorder.zeroLengthNotes > 0) && (voices != nullptr) && (voices->models != nullptr))
 	{
-		pass1Model = voices->models->make(voices->bankIndex);
-		pass2Model = voices->models->make(voices->bankIndex);
+		pass1Model = voices->models->make(voices->bankSlots);
+		pass2Model = voices->models->make(voices->bankSlots);
 	}
 
 	const bool parkedRuns = (pass1Model != nullptr) && (pass2Model != nullptr);

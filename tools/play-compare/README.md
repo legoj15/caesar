@@ -147,10 +147,16 @@ player's own gate):
 - **c**: track 0 parks on a zero-length note while track 1, opened first, plays on;
 - **d**: track 0 parks for good on a looped wave while track 1 plays and ends;
 - **e**: tie on, a zero-length note on a one-shot, then Fin;
-- **f**: tie on, a zero-length note on a looped wave in an endless loop. The
-  last two are the shape of the two sequences #61 found silent in the `.mid`
-  (a tie region closed at its own start was dropped before the voice model
-  gave it a length).
+- **f**: tie on, a zero-length note on a looped wave in an endless loop (these
+  two are the shape of the two sequences #61 found silent in the `.mid`: a
+  tie region closed at its own start was dropped before the voice model gave
+  it a length);
+- **g**: a bank select (`0xB6 1`) on a sound with two bank slots, in an archive
+  of three banks: the player's trace and the `.mid` follow the bank of slot 1
+  (a longer wave), not the archive's bank 1, so the note after a zero-length
+  note starts when the longer wave ends;
+- **h**: `0xB6 2` on that sound, past its two slots: the player drops the note
+  and the `.mid` still carries it.
 
 Exit 0 when every case passes, 1 when one fails, 2 when it could not run.
 It needs no game data, so it is the check to hand to someone without the corpus.

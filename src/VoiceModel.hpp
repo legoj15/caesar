@@ -77,10 +77,12 @@ class SeqVoiceModels
 public:
 	virtual ~SeqVoiceModels() = default;
 
-	// A fresh model for a sequence bound to bank `bankIndex` (an index into
-	// Csar::CbnkRecords), or null when that bank cannot be built (it is not in
-	// the archive, or it does not parse).
-	virtual std::unique_ptr<SeqVoiceModel> make(uint32_t bankIndex) = 0;
+	// A fresh model for a sequence whose sound has these bank slots (CsarCseq::
+	// BankSlots: CbnkRecords indices, an empty slot marked CsarCseq::NoBankSlot;
+	// slot 0 is the sequence's primary bank and a 0xB6 bank select picks a slot of
+	// this list). Null when there are no slots or the primary bank cannot be built
+	// (it is not in the archive, or it does not parse).
+	virtual std::unique_ptr<SeqVoiceModel> make(const std::vector<uint32_t>& bankSlots) = 0;
 };
 
 // What a caller installs in Options::VoiceModels to give the converter voice
@@ -105,5 +107,5 @@ public:
 struct SeqVoiceBinding
 {
 	SeqVoiceModels* models = nullptr;   // null: no model can be had for this sequence (its bank is unknown)
-	uint32_t bankIndex = 0;             // the bank the sequence binds to, when models is set
+	std::vector<uint32_t> bankSlots;    // the sound's bank slots (CsarCseq::BankSlots), when models is set
 };

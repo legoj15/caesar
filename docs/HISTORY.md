@@ -7943,6 +7943,22 @@ The trace's `bank_id` is the bank's item id; the converter's folder is its symbo
 
 Added `zero_length_check.py` cases e (tie on, zero-length note on a one-shot, then Fin; length checked against the player's own gate) and f (tie on, zero-length note on a looped wave in an endless loop, the Ibiza shape). Cases a-d never turned tie on. Current build: 6 of 6 pass; stage-1b converter: 0 of 6, e and f as `missing`.
 
+### #4: 0xB6 bank select indexes the sound's own bank slots (2026-11-29)
+
+Session 6 of the disassembly (NW4C-disasm-handoff) settled that the `0xB6` argument is a slot of the bank list in the sound's INFO record, 0 being the primary bank, not an index into the archive's bank table. caesar read only slot 0 and used the argument as an archive index, so `0xB6 0` sent a track to archive bank 0 and a higher argument reached an unrelated bank.
+
+`Csar::Parse` now reads the whole counted slot table, which sits behind a fixed reference (0x100, 0x18, always) at the head of the bank-reference tail, into `CsarCseq::BankSlots`; `BankIndex` stays slot 0. INFO census over all 49,351 internal sequence records in the 93 archives: counts 1/2/3/4 = 45,921 / 2,653 / 623 / 154, never 0 or above 4. 67 slots (slot 1+, only in Torte, JokerSound and GreenCube) hold `0xFFFFFFFF`; slot 0 is never empty; 112 records list the same bank twice. A count of 0 reads as 1 (synthetic fixtures), above 4 clamps with a Warning that never fires, a slot id past the bank table becomes `NoBankSlot`. MeetSound, where the disassembled build caps stored slots at 2, declares at most 2, so honouring up to 4 never conflicts with a measured cap; other titles' caps are unverified.
+
+The player keeps a slot per track (default 0, raw `arg & 0xFF`; reset on first open, kept on re-open, as before) and resolves it at note-on; a slot past the count or empty drops the note (`bank-slot-empty`), as the engine's NULL bank does. The converter's voice model (zero-length-note measurement) takes the same list through `SeqVoiceModels::make` / `SeqVoiceBinding`.
+
+Execution census (`caesar-play --trace`, 93 archives): 2,768 sequences execute a `0xB6`, arguments only 0-3 (4,065 / 3,816 / 1,094 / 196 executions) - the maximum matches the 4-slot maximum. Three groups change: 2,232 with 2+ slots and argument 1+; 49 with one slot and argument 1+ (engine drops); 858 running `0xB6 0` with a primary bank other than archive bank 0.
+
+Trace A/B (old vs new `caesar-play --trace`, 45,150 sequences): 2,159 change in 35 archives, every one executing a `0xB6`; nothing else changes in rows, exit codes or messages. 12 predicted sequences did not change (checked one: no note follows its select). 51 sequences now drop 189 of 625 notes on an empty slot; only 2 lose every note, both named DUMMY.
+
+Converter: ab-verify changed 269 `.mid` in 11 archives, all in sequences that execute a `0xB6` and whose trace changed; 0 `.sf2` or other files; stdout identical; stderr in 14 archives, notice counts only. `mid_trace_compare` over the 35 archives: no new `differs` (5 `match`->`more`, a track parked on a held looped sound as documented; 2 `more`->`match`). Render goldens: only `bank-blackboard` moved (4 of 122 notes, track 4's `0xB6 0`, now stay on the sound's primary bank 2), re-pinned. `zero_length_check.py` cases g and h (renamed from the implementer's e/f on merge after #61 took those letters) use a three-bank archive with a two-slot sound; both fail on the previous build, and two mutants (slot past count falls back to 0; slot ids read a word late) are caught.
+
+Left: a `.mid` cannot switch banks (#66); drum kits off channel 9 (#65); a count word larger than the record's slot words reads up to 12 bytes of the next INFO subtable as slots (bounds-checked, accepted only if it happens to be a valid bank index; never seen on the corpus); records sharing one `.bcseq` entry export the same `.mid`, so the zero-length measurement follows whichever exported last (pre-existing for `BankIndex`).
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -8152,3 +8168,5 @@ Added `zero_length_check.py` cases e (tie on, zero-length note on a one-shot, th
 - `impl` (Sonnet) on #42 item B: complete with a two-way corpus census (93 archives by `--zones`, 41,091 sample references by an instrumented converter). Not started at `implement_single`: the verdict needed a census over archives not in the repository.
 - `review_fast` on #42 item B: glm-flash and deepseek-flash approve; Haiku `reviewer` pass with nits. The orchestrator merged it after #51 stage 1c (conflicts in the round-trip tool and the changelog), guarded the instrument walk's lookup, stated the player's refusal in the changelog, and added the diag-smoke fixture.
 - `impl` (Sonnet) on #61: complete, no code change (already fixed by #51 stage 1c), a tie-case regression check added. Not started at `implement_single`: investigation against corpus archives and an older build. Orchestrator reviewed the tools-only diff and ran the check (6/6).
+- `impl` (Sonnet) on #4: complete with an INFO + execution census, trace A/B over 45,150 sequences, ab-verify, mid_trace_compare and per-net gate runs. Not started at `implement_single`: acceptance is corpus censuses and A/B over archives not in the repository.
+- `review_fast` on #4: shop26 and glm-flash approve (lows: warning position one word early, an overstated count reads into the next subtable); Haiku `reviewer` pass with nits. Taken: warning position, changelog rewritten with the render impact and the evidence moved here, handoff plan marked implemented. Left: the overstated-count read (recorded above).

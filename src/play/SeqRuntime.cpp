@@ -1,5 +1,6 @@
 #include "CaesarPlay.hpp"
 
+#include "Csar.hpp"
 #include "Cseq.hpp"
 #include "SeqVm.hpp"
 #include "VoiceModel.hpp"
@@ -58,8 +59,11 @@ namespace play
 			uint32_t portaDurSamples = 0;
 			int tieRegion = -1;
 
-			// C10: the track's CURRENT bank (0xB6) at note-on -- the voice resolves its
-			// instrument against this bank, so a mid-sequence switch re-points it.
+			// C10: the CbnkRecords index of the bank the track's CURRENT slot (0xB6)
+			// names at note-on -- the voice resolves its instrument against this bank,
+			// so a mid-sequence switch re-points it. CsarCseq::NoBankSlot when the slot
+			// is past the sound's slot count or empty: the engine's note-on finds no
+			// bank there and drops the note.
 			uint32_t bankIndex = 0;
 
 			// A written length of 0 (disasm Session 8 Q2: Parse turns length <= 0 into -1,
@@ -153,12 +157,14 @@ namespace play
 			int portaTime = 0;        // 0xCF
 			int lastNoteKey = -1;     // previous note's key (default glide origin)
 
-			// C10 track features. bankIndex (0xB6) re-points the instrument lookup to
-			// another CbnkRecords bank mid-sequence; velRange (0xB3) scales note-on
-			// velocities (127 = identity); muted (0xDD) suppresses this track's notes
-			// (time still advances). Damper (0xDF) and the LPF (0xD8) live as curves on
-			// the timeline (they affect a sounding voice per frame / at note-off).
-			uint32_t bankIndex = 0;
+			// C10 track features. bankSlot (0xB6) re-points the instrument lookup to
+			// another of the sound's own bank slots mid-sequence (0 = the primary bank,
+			// SeqTrack::InitParam; the raw `arg & 0xFF`, resolved against the slot list
+			// only at note-on); velRange (0xB3) scales note-on velocities (127 =
+			// identity); muted (0xDD) suppresses this track's notes (time still
+			// advances). Damper (0xDF) and the LPF (0xD8) live as curves on the
+			// timeline (they affect a sounding voice per frame / at note-off).
+			uint32_t bankSlot = 0;
 			int velRange = 127;
 			bool muted = false;
 
@@ -175,7 +181,9 @@ namespace play
 			double tempoBpm = kDefaultTempoBpm;
 			uint32_t timebase = kDefaultTimebase;
 
-			uint32_t defaultBankIndex = 0;   // the sequence's bound bank (0xB6 default)
+			// The sound's bank slots (CbnkRecords indices, CsarCseq::NoBankSlot for an
+			// empty one): what a track's bankSlot indexes at note-on.
+			vector<uint32_t> bankSlots;
 
 			ParamCurve masterVolume;   // 0xC2, sequence-wide, live (C7)
 
@@ -391,6 +399,17 @@ namespace play
 		// in zoneTrace (when given).
 		bool resolveEventVoice(LoadedArchive& arch, const NoteEvent& ev, VoiceSpec& v, VoiceTrace* zoneTrace)
 		{
+			// A slot with no bank is the engine's NULL bank: the note is dropped.
+			if (ev.bankIndex == CsarCseq::NoBankSlot)
+			{
+				if (zoneTrace)
+				{
+					zoneTrace->reason = DropReason::BankSlotEmpty;
+				}
+
+				return false;
+			}
+
 			DropReason bankReason = DropReason::None;
 			Cbnk* bank = getBank(arch, ev.bankIndex, zoneTrace ? &bankReason : nullptr);
 
@@ -744,7 +763,10 @@ namespace play
 					ev.priority = clamp<int>(64 + t.trackPriority, 0, 255);
 					ev.track = track;
 					ev.mono = t.mono;
-					ev.bankIndex = t.bankIndex;   // C10: resolve against the current bank
+					// C10: the bank of the track's current slot (0xB6; slot 0 until one
+					// runs). The engine resolves the slot at note-on, in the sound's own
+					// slot array; one with no bank is dropped when the voice resolves.
+					ev.bankIndex = (t.bankSlot < rt.bankSlots.size()) ? rt.bankSlots[t.bankSlot] : CsarCseq::NoBankSlot;
 
 					// A length-0 note sounds until released (track end, 0xC8,
 					// 0xB2 on, 0xDD 2 or 3, re-open), its one-shot wave runs out,
@@ -1092,15 +1114,18 @@ namespace play
 				return;
 			}
 
-			// C10 track features. Bank switch (0xB6): re-point the track's instrument
-			// lookup to another CbnkRecords bank; captured per note at note-on.
+			// C10 track features. Bank select (0xB6): re-point the track's instrument
+			// lookup to another of the SOUND'S OWN bank slots (disasm Session 6: the
+			// handler stores `arg & 0xFF` raw into SeqTrack[+0x4D]; the slot is resolved
+			// at note-on against the sound's INFO slot array, so an index past the count
+			// is not an error here, it drops the notes that follow). Captured per note.
 			if (c == 0xB6)
 			{
 				int32_t v = sc.value;
 
-				if (!drop && v >= 0)
+				if (!drop)
 				{
-					t.bankIndex = static_cast<uint32_t>(v);
+					t.bankSlot = static_cast<uint32_t>(v) & 0xFFu;
 
 					if (rt.stats) { ++rt.stats->bankSwitches; }
 				}
@@ -1273,7 +1298,6 @@ namespace play
 					TrackState& t = rt.tracks[open.track];
 					t = TrackState{};
 					t.timeline.reset();   // fresh SeqTrack::InitParam defaults (assignment above cleared it)
-					t.bankIndex = rt.defaultBankIndex;   // inherit the sequence's bank until 0xB6
 				}
 			}
 
@@ -1433,10 +1457,10 @@ namespace play
 			// `arch` resolves the voices whose length the note-finish wait needs; the
 			// clock stops at maxSamples, and a voice is held at most two seconds past
 			// it (the render cap).
-			Sequencer(LoadedArchive* arch, uint32_t defaultBankIndex, uint32_t maxSamples)
+			Sequencer(LoadedArchive* arch, const vector<uint32_t>& bankSlots, uint32_t maxSamples)
 				: sink(rt), clock(rt, maxSamples)
 			{
-				rt.defaultBankIndex = defaultBankIndex;
+				rt.bankSlots = bankSlots;
 				rt.arch = arch;
 				rt.renderCap = maxSamples + 2u * kNativeRate;
 				sink.maxSamples = maxSamples;
@@ -1647,12 +1671,12 @@ namespace play
 
 		const uint32_t maxSamples = maxSeconds * kNativeRate;
 
-		// C10: arch.bankIndex is the bank 0xB6 switches away from. The clock stops
-		// at maxSamples; a hard cap two seconds past it bounds each voice's
-		// envelope release tail (a release byte 0 is a 9.4-minute tail) so the bus
-		// cannot grow unbounded past the render window, and the note-wait channel
-		// check computes voice ends against it.
-		Sequencer seq(&arch, arch.bankIndex, maxSamples);
+		// C10: arch.bankSlots are the banks 0xB6 selects among (slot 0 is the
+		// default). The clock stops at maxSamples; a hard cap two seconds past it
+		// bounds each voice's envelope release tail (a release byte 0 is a
+		// 9.4-minute tail) so the bus cannot grow unbounded past the render window,
+		// and the note-wait channel check computes voice ends against it.
+		Sequencer seq(&arch, arch.bankSlots, maxSamples);
 		Runtime& rt = seq.rt;
 		rt.stats = &stats;
 		rt.captureOrigin = (trace != nullptr);
@@ -1840,7 +1864,7 @@ namespace play
 		class PlayVoiceModel : public SeqVoiceModel
 		{
 		public:
-			PlayVoiceModel(LoadedArchive& arch, uint32_t bankIndex) : seq(&arch, bankIndex, kModelMaxSamples)
+			PlayVoiceModel(LoadedArchive& arch, const vector<uint32_t>& bankSlots) : seq(&arch, bankSlots, kModelMaxSamples)
 			{
 				seq.recordTicks = true;
 				seq.clock.maxTicks = kModelMaxTicks;
@@ -2102,14 +2126,16 @@ namespace play
 		public:
 			explicit PlayVoiceModels(unique_ptr<LoadedArchive> borrowed) : arch(std::move(borrowed)) {}
 
-			unique_ptr<SeqVoiceModel> make(uint32_t bankIndex) override
+			unique_ptr<SeqVoiceModel> make(const vector<uint32_t>& bankSlots) override
 			{
-				if (!getBank(*arch, bankIndex))
+				// The primary bank (slot 0) has to build; the other slots build when a
+				// note resolves against them, and drop the note if they cannot.
+				if (bankSlots.empty() || !getBank(*arch, bankSlots[0]))
 				{
 					return nullptr;
 				}
 
-				return make_unique<PlayVoiceModel>(*arch, bankIndex);
+				return make_unique<PlayVoiceModel>(*arch, bankSlots);
 			}
 
 		private:

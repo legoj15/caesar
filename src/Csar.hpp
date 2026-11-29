@@ -105,9 +105,10 @@ struct CsarCseq
 	uint32_t WarnOffset = 0;
 
 	// A 0x2203 sequence with in-archive data (Type == 0x2203 && Files[Id].Internal).
-	// The bank-reference tail beyond CbnkOffset (StartOffset + BankIndex) is only
-	// reached for these; the rest of that tail is unparsed and is covered by this
-	// record's own Files[Id] data span for the stage-1 copy-through.
+	// The bank-reference tail beyond CbnkOffset (the track mask, StartOffset and
+	// the counted bank-slot table) is only reached for these; the rest of that tail
+	// is unparsed and is covered by this record's own Files[Id] data span for the
+	// stage-1 copy-through.
 	bool Convertible = false;
 	uint32_t StartOffset = 0;    // entry start within DATA+8 (bank-shared sequence entry)
 
@@ -120,7 +121,20 @@ struct CsarCseq
 	// The default is never converted with: only a record whose word was read
 	// reaches the exporter (Convertible is set in the same branch).
 	uint32_t AllocateTrackFlags = 1;
-	uint32_t BankIndex = 0;      // index into CbnkRecords whose directory hosts the .bcseq
+	uint32_t BankIndex = 0;      // index into CbnkRecords whose directory hosts the .bcseq (= BankSlots[0])
+
+	// The sound's own bank slots: the counted table at the head of the bank-reference
+	// tail (one ItemId word per slot; the corpus has counts 1 to 4, never 0). Each
+	// entry is the CbnkRecords index of the slot's bank, or NoBankSlot when the slot
+	// names no bank (the archive stores 0xFFFFFFFF for an unused slot, and an id
+	// past the bank table resolves the same way). BankSlots[0] is BankIndex, the
+	// sound's primary bank; a 0xB6 bank select picks a slot of THIS list, never an
+	// archive-wide bank (disasm Session 6: the engine's note-on asks the sound's own
+	// slot array, and a slot past the count or an empty one drops the note).
+	// Filled for Convertible records only; at least one entry there.
+	static constexpr uint32_t NoBankSlot = 0xFFFFFFFF;
+	static constexpr uint32_t MaxBankSlots = 4;
+	std::vector<uint32_t> BankSlots;
 };
 
 struct CsarCgrp

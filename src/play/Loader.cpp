@@ -246,6 +246,7 @@ namespace play
 			info.index = static_cast<uint32_t>(out.size());
 			info.name = rec.FileName;
 			info.bankIndex = rec.BankIndex;
+			info.bankSlots = rec.BankSlots;
 			info.startOffset = rec.StartOffset;
 			info.allocMask = rec.AllocateTrackFlags;
 			info.recordIndex = static_cast<uint32_t>(r);
@@ -315,6 +316,7 @@ namespace play
 			arch.startOffset = info.startOffset;
 			arch.allocMask = info.allocMask;
 			arch.bankIndex = info.bankIndex;
+			arch.bankSlots = info.bankSlots;
 			arch.seqVolume = info.volume;
 			arch.switchBanks.resize(csar.CbnkRecords.size());
 		}
@@ -334,6 +336,7 @@ namespace play
 		// object removes its own ParseContext frame, so the order is a convention
 		// rather than a requirement.
 		arch.switchBanks.clear();
+		arch.bankSlots.clear();
 		arch.seq.reset();
 		arch.bank.reset();
 
