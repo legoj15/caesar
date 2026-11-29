@@ -2847,8 +2847,9 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask, const SeqVoiceBindin
 		}
 
 		measured = pass1Model->zeroLengthNotes();
-		heldTicks = 4 * pass1Model->timebase();
+		heldTicks = static_cast<uint32_t>(min<uint64_t>(4 * static_cast<uint64_t>(pass1Model->timebase()), UINT32_MAX));
 		recorder.events = std::move(parkedRecorder.events);
+		pass1Model.reset(); // its tick record is spent; pass 2 runs its own
 	}
 
 	// Pass 2: write the .mid and raise the notices.

@@ -52,7 +52,7 @@ class SeqVoiceModel : public SeqVmSink
 {
 public:
 	// Move the clock on to the next tick. Call it once before every
-	// SeqVm::step(). False when the clock has reached its safety bound (an hour),
+	// SeqVm::step(). False when the clock has reached its safety bound (an hour, or a tick count),
 	// and the run has to stop there.
 	virtual bool advanceTick() = 0;
 

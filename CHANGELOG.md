@@ -422,7 +422,8 @@ House rules:
   them end at the last tick (at least four beats), with a notice; notes whose
   wave or bank is not in the archive keep a short or zero length, also with a
   notice. `.mid` changes in sequences that run a zero-length note (13,255
-  files in the corpus); every other output, and the player, output-identical.
+  files in the corpus) and stderr gains the new notices (47 archives); every
+  other output, and the player, output-identical.
 
 - **The MIDI exporter converts from the same sequencing VM the player runs.**
   `Cseq::Export` used to walk the command data itself, one track at a time

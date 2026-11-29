@@ -1446,7 +1446,7 @@ namespace play
 			Sequencer& operator=(const Sequencer&) = delete;
 
 			// Move on to the next tick; call SeqVm::step() for it when this says
-			// true. False when the clock has reached maxSamples.
+			// true. False when the clock has reached maxSamples or maxTicks.
 			bool advanceTick()
 			{
 				if (!clock.advance())
@@ -1466,7 +1466,7 @@ namespace play
 				return true;
 			}
 
-			// Whether the clock stopped at maxSamples.
+			// Whether the clock stopped at maxSamples or maxTicks.
 			bool capped() const
 			{
 				return clock.frame * kFrameSamples >= clock.maxSamples || clock.ticks >= clock.maxTicks;

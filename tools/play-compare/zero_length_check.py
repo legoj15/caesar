@@ -192,10 +192,10 @@ def run_case(case, caesar, play, work, verbose):
     problems = []
     result = mtc.convert_and_compare(caesar, play, str(archive), str(folder / 'out'))
     if result['skipped']:
-        return ['the player gave no trace: %s' % result['skipped']]
+        raise RuntimeError('the player gave no trace: %s' % result['skipped'])
     rows = result['results']
     if len(rows) != 1:
-        return ['%d sequences compared, not one' % len(rows)]
+        raise RuntimeError('%d sequences compared, not one' % len(rows))
     row = rows[0]
     if row['verdict'] != 'match':
         problems.append('verdict %s (%s)' % (row['verdict'], mtc.sequence_line(row).strip()))
