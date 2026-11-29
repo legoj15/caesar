@@ -554,9 +554,10 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None, note_bo
     # first wave archive (wave wave_indices[i] of it, when given) at its own rate
     # at key 60 (root key 60, tune 1.0), at
     # full volume, centred, with an instant attack and release and full sustain.
-    # kit_keys, a dict {instrument index: key count}, makes those instruments
-    # drum kits instead (type 0x6002, one zone a key over keys 0..count-1, every
-    # zone playing the instrument's wave). note_bodies, a dict {instrument index:
+    # kit_keys, a dict {instrument index: key count, or (first key, key count)},
+    # makes those instruments drum kits instead (type 0x6002, one zone a key over
+    # keys first..first+count-1, first 0 unless given, every zone playing the
+    # instrument's wave). note_bodies, a dict {instrument index:
     # bytes}, gives a single-zone instrument that note body instead.
     # The layout is the 0x20-byte header, the 24-byte INFO header at 0x20 (its
     # table offsets relative to INFO + 8), the wave table (a count, then one
@@ -564,8 +565,8 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None, note_bo
     # instrument table (a count, then one (0x5900, offset) entry an instrument,
     # the offset relative to the end of the INFO header), then each instrument:
     # its type, the 0x8 word, its note-table entries (0x5901, offset) -- a kit
-    # first has the note count less one (a big-endian half-word) and a zero
-    # half-word -- and, past the entries, the 64-byte note bodies: a reference
+    # first has its first and last key (a byte each) and a zero half-word --
+    # and, past the entries, the 64-byte note bodies: a reference
     # (0x6000 direct table, 8 bytes on) to a velocity table that is one reference
     # (0x5902, 8 bytes on) to one velocity region (velocity_region).
     kit_keys = kit_keys or {}
@@ -589,8 +590,8 @@ def build_cbnk_instruments(wave_count, wave_indices=None, kit_keys=None, note_bo
         tables += u32(0x5900) + u32(body_rel + len(bodies))
 
         if i in kit_keys:
-            keys = kit_keys[i]
-            bodies += u32(0x6002) + u32(0x8) + (keys - 1).to_bytes(2, "big") + u16(0)
+            first, keys = kit_keys[i] if isinstance(kit_keys[i], tuple) else (0, kit_keys[i])
+            bodies += u32(0x6002) + u32(0x8) + bytes([first, first + keys - 1]) + u16(0)
             for j in range(keys):
                 bodies += u32(0x5901) + u32(4 + 8 * keys + 0x40 * j)
             for j in range(keys):
@@ -1646,6 +1647,18 @@ def build_kit_program_change():
                                   build_bcwar(waves), track_mask=0x1)
 
 
+def build_kit_first_key():
+    # Not a failure fixture: a bank whose instrument 1 is a drum kit over keys
+    # 36..39 (type 0x6002, first key 36, last key 39). The kit's zones must sit on
+    # those keys (check_kit_keys). A reader of the two key bytes as one big-endian
+    # count (36 * 256 + 39, plus one) walks thousands of notes past the bank.
+    waves = [build_cwav_pcm8(bytes([0x40, 0xC0]) * 32, sample_rate=32728, looped=True),
+             build_cwav_pcm8(bytes([0x40, 0xC0]) * 8, sample_rate=32728, looped=True)]
+    return build_playable_archive(build_cseq(bytes([0x81, 0x01, 0x24, 0x64, 0x18, 0xFF])),
+                                  build_cbnk_instruments(2, kit_keys={1: (36, 4)}),
+                                  build_bcwar(waves), track_mask=0x1)
+
+
 def build_bank_note_flags_without_volume():
     # Not a failure fixture: a bank of two instruments playing the same wave with
     # the same parameters (root key 62, pan 30, a distinctive envelope). Instrument
@@ -2477,6 +2490,20 @@ def check_same_zones(out_dir, stem):
     return None
 
 
+def check_kit_keys(out_dir, stem):
+    """build_kit_first_key's drum kit converts to one zone a key over keys 36..39."""
+    sf2 = os.path.join(out_dir, stem, "A", "A.sf2")
+    if not os.path.isfile(sf2):
+        return "%s was not written" % os.path.relpath(sf2, out_dir)
+    zones = read_sf2_instrument_zones(sf2).get("1")
+    if not zones:
+        return "the .sf2 lacks instrument 1"
+    ranges = sorted((amount & 0xFF, (amount >> 8) & 0xFF) for zone in zones for op, amount in zone if op == 43)
+    if ranges != [(k, k) for k in range(36, 40)]:
+        return "the kit's zones cover keys %s, not 36..39 one a key" % ranges
+    return None
+
+
 def check_wave_pcm(relative, samples, then=None):
     """A check that a written .wav (relative to -o) decodes to the given PCM8 wave,
     and that every path in `then` (also relative to -o) was written too."""
@@ -2806,6 +2833,9 @@ CASES = [
     Case("kit-program-change-off-the-drum-channel", "a program change to a drum kit from channel 0 reaches the kit's preset, not another instrument",
          build_kit_program_change, 0, r"\S", r"ERROR IN",
          check=check_kit_reachable),
+    Case("kit-first-key", "a drum kit whose key range starts at key 36: its zones sit on keys 36..39",
+         build_kit_first_key, 0, r"\S", r"ERROR IN",
+         check=check_kit_keys),
     Case("bank-note-flags-without-volume", "a bank note leaves its volume out (flags 0x21D): it converts like the note that writes the default",
          build_bank_note_flags_without_volume, 0, r"\S", r"ERROR IN",
          check=check_same_zones),

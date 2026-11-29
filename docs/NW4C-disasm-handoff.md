@@ -1365,9 +1365,9 @@ upper bytes 0, note-parameter pad 0; 7,208 regions set ignore-note-off, 731 a no
 (fast path included) and keep every region; `PutNoteFields` is the one description the gap capture
 and `Serialize` share. Output is unchanged on the corpus. **Not acted on (audible, follow-up):**
 picking the region by velocity (SF2 velocity ranges; the player's zone lookup), ignore-note-off, key
-group (exclusive release), interpolation. **Latent caesar bug found on the way:** the instrument-level
-`0x6002` table is `u8 min, u8 max`, but `Cbnk::Parse` reads a big-endian half-word as `count - 1`,
-right only while `min == 0` (true for all 317 corpus kits).
+group (exclusive release), interpolation. **Latent caesar bug found on the way (fixed, #73):** the
+instrument-level `0x6002` table is `u8 min, u8 max`, but `Cbnk::Parse` read a big-endian half-word
+as `count - 1`, right only while `min == 0` (true for all 317 corpus kits).
 
 ## Still open
 

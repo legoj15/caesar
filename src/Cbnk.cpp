@@ -276,7 +276,7 @@ static void PutNoteFields(const CbnkNote& note, Put&& put)
 // capture and Serialize for the same reason. It runs from the instrument's body
 // offset through the end of its note-offset table: the 8-byte type+0x8 header,
 // the type-specific block (0x6000 none, 0x6001 the note count + one EndNote byte
-// each + 4-byte-alignment pad, 0x6002 the note-count-1 half-word + a zero
+// each + 4-byte-alignment pad, 0x6002 the first and last key bytes + a zero
 // half-word), then NoteCount 8-byte note-table entries.
 static uint32_t InstHeaderLength(const CbnkInst& inst)
 {
@@ -457,15 +457,31 @@ bool Cbnk::Parse()
 				break;
 			}
 
+			// A drum kit's index table: the first and last key, one byte each, then
+			// a zero half-word (read by the engine's 0x2E4148 key lookup, the same
+			// form a note's 0x6002 velocity table has). Every corpus kit starts at
+			// key 0. A last key below the first names no key, so the engine plays
+			// nothing for the kit; it converts to no zone, with a notice.
 			case 0x6002:
 			{
-				Insts[i].NoteCount = Ctx.ReadFixLen(pos, 2, false) + 1;
+				Insts[i].KitFirstKey = static_cast<uint8_t>(Ctx.ReadFixLen(pos, 1));
+				Insts[i].KitLastKey = static_cast<uint8_t>(Ctx.ReadFixLen(pos, 1));
+				Insts[i].NoteCount = 0;
+
+				if (Insts[i].KitLastKey >= Insts[i].KitFirstKey)
+				{
+					Insts[i].NoteCount = Insts[i].KitLastKey - Insts[i].KitFirstKey + 1u;
+				}
+				else
+				{
+					Ctx.Warning(pos - 2, "Drum kit's last key is below its first; the kit plays no key", "drum kit with an empty key range");
+				}
 
 				for (uint32_t j = 0; j < Insts[i].NoteCount; ++j)
 				{
 					CbnkNote note{};
-					note.StartNote = j;
-					note.EndNote = j;
+					note.StartNote = static_cast<uint8_t>(Insts[i].KitFirstKey + j);
+					note.EndNote = note.StartNote;
 
 					Insts[i].Notes.push_back(note);
 				}
@@ -1313,8 +1329,9 @@ vector<uint8_t> Cbnk::Serialize()
 		}
 		else if (inst.Type == 0x6002)
 		{
-			put(p, inst.NoteCount - 1, 2, false);
-			p += 4;   // the half-word count plus a zero half-word
+			put(p, inst.KitFirstKey, 1);
+			put(p + 1, inst.KitLastKey, 1);
+			p += 4;   // the first and last key bytes plus a zero half-word
 		}
 
 		// Note offset table: (raw table word, offset) per note.

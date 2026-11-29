@@ -177,6 +177,12 @@ struct CbnkInst
 	uint32_t NoteCount = 0;
 	std::vector<CbnkNote> Notes;
 
+	// A drum kit's (0x6002) key range: the table's first and last key bytes. Note
+	// j plays key KitFirstKey + j; a last key below the first names no key (the
+	// engine's lookup finds nothing). Kept raw so the header round-trips.
+	uint8_t KitFirstKey = 0;
+	uint8_t KitLastKey = 0;
+
 	bool IsDrumKit = false;
 };
 

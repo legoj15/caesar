@@ -860,6 +860,14 @@ House rules:
 
 ### Fixed
 
+- **A drum kit whose keys start above 0 converts (#73).** A kit's key table
+  holds its first and last key, a byte each; the converter read the two as one
+  big-endian count, which is right only when the first key is 0 (every kit in the
+  corpus). A kit starting at key 36 was refused as a damaged bank; it now
+  converts with one zone a key over its own range, and round-trips. Output
+  impact: output-identical over the corpus; only a kit whose first key is not 0
+  changes.
+
 - **A group's unnamed files no longer overwrite an output the archive named
   (#71).** Two gaps the symbol-collision pass (#37) left. A group-resident wave
   archive or bank the INFO section does not enumerate is named by the numeric

@@ -38,12 +38,13 @@ controls (`control`, `group-control`, `group-warc-id-collision`,
 `direct-war-control`, `direct-adpcm-control`, `bank-control`,
 `direct-seq-control`, `group-seq-control`) and
 `group-seq-warning-names-sequence` (which passes `-w` and exits 0) and
-`kit-program-change-off-the-drum-channel` and `bank-note-flags-without-volume`
-(exit 0, output checked) must exit exactly 1 (never a crash) and print its
-marker. `bank-note-flags-without-volume` gives two instruments one sound, once
+`kit-program-change-off-the-drum-channel`, `kit-first-key` and
+`bank-note-flags-without-volume` (exit 0, output checked) must exit exactly 1
+(never a crash) and print its marker. `bank-note-flags-without-volume` gives two instruments one sound, once
 with every note parameter written (flags `0x21F`) and once with the volume left
 out (flags `0x21D`, so the later parameters and the envelope sit elsewhere); the
-two must convert to the same SF2 zone.
+two must convert to the same SF2 zone. `kit-first-key` is a drum kit over keys
+36..39; its zones must sit on those keys, one a key.
 
 `bank-control` swaps the stub for a whole bank with no samples and no
 instruments (`build_cbnk_empty`), which parses, converts and re-serialises.
