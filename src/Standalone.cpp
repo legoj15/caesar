@@ -349,14 +349,27 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 				string base = TypedName(label.first, "SEQ");
 				string safe = base;
 
-				// Two labels can map to one safe name (a repeated symbol); the later
-				// ones are suffixed apart rather than overwrite the earlier .mid.
-				for (size_t n = 2; named.count(safe) != 0; ++n)
+				// Two labels can map to one safe name (a repeated symbol, or two that
+				// differ only in case on a case-insensitive file system); the later
+				// ones are suffixed apart rather than overwrite the earlier .mid. The
+				// fold is unconditional, as a wave sound's is (Cwsd::Export), so the
+				// names come out the same on every platform.
+				auto fold = [](string text)
+				{
+					for (char& c : text)
+					{
+						c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+					}
+
+					return text;
+				};
+
+				for (size_t n = 2; named.count(fold(safe)) != 0; ++n)
 				{
 					safe = base + "_" + to_string(n);
 				}
 
-				named.insert(safe);
+				named.insert(fold(safe));
 
 				path mid = seqDir / (safe + ".mid");
 				string midPath = mid.string();

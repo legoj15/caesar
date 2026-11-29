@@ -1659,6 +1659,13 @@ def build_standalone_cseq_two_entries():
     return build_cseq(CSEQ_TWO_ENTRIES, labels=[("first", 0), ("second", 4)])
 
 
+def build_standalone_cseq_case_collision():
+    # Two entries whose labels differ only in case: on a case-insensitive file
+    # system they would name one file, so the later one is suffixed apart and
+    # both entries are written (the fold is applied on every platform).
+    return build_cseq(CSEQ_TWO_ENTRIES, labels=[("Main", 0), ("main", 4)])
+
+
 def build_standalone_cbnk_empty():
     # A bank that names no sample needs no wave archive, so ExtractChild converts it.
     return build_cbnk_empty()
@@ -2091,6 +2098,9 @@ CASES = [
     Case("standalone-cseq-two-entries", "a loose two-entry .bcseq writes one .mid per label, each entry starting on its own note",
          build_standalone_cseq_two_entries, 0, r"\S", r"ERROR IN",
          ext=".bcseq", check=check_standalone_cseq_entries("first", "second")),
+    Case("standalone-cseq-case-collision", "a loose .bcseq whose two labels differ only in case writes both entries, the later one suffixed",
+         build_standalone_cseq_case_collision, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_standalone_cseq_entries("Main", "main_2")),
     Case("standalone-cbnk-empty", "a loose .bcbnk that names no sample converts to a .sf2",
          build_standalone_cbnk_empty, 0, r"\S", r"ERROR IN",
          ext=".bcbnk", check=check_written("{stem}.sf2")),

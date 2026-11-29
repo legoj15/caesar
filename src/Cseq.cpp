@@ -1314,7 +1314,12 @@ namespace
 			smfSetTimebase(smf, 48);
 		}
 
-		smfWriteFile(smf, path.c_str());
+		// A .mid the file system refuses (a reserved or over-long name, a folder in
+		// the way) is an error, not a silent success, as a .wav's is (WriteWav).
+		if (!smfWriteFile(smf, path.c_str()))
+		{
+			throw runtime_error("could not write file " + path);
+		}
 	}
 
 	void CseqMidiSink::command(int track, uint32_t tick, CseqCmdIt it, int32_t arg, bool noteWait, int32_t zeroLengthAs)

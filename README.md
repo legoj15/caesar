@@ -83,7 +83,8 @@ instead. Multiple archives can be given in one invocation; a malformed one is
 reported and skipped without affecting the others.
 
 Single files taken out of an archive work too, whatever they are called: a
-`.bcwav` wave becomes a `.wav`, a `.bcseq` sequence becomes a `.mid`, and a
+`.bcwav` wave becomes a `.wav`, a `.bcseq` sequence becomes a `.mid` (or a
+folder of them, one per sequence it holds), and a
 `.bcwar` (wave archive) or `.bcgrp` (group) becomes a folder of the same. A
 `.bcbnk` bank needs the wave archives of the archive it came from, so on its own
 it is only converted if it uses no samples, and is otherwise refused with a

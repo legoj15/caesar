@@ -32,7 +32,8 @@ House rules:
   archive around them; the IMA-ADPCM waves, which only ever exist loose, are
   now reachable from the command line. A wave writes `<name>.wav`, a sequence
   `<name>.mid` (from the top of its data, with no bank, as a group's sequence
-  does), a wave archive a folder `<name>/` of `<n>.bcwav` and `<n>.wav`, a group
+  does; a labelled multi-entry bank writes `<name>/<label>.mid` instead, see
+  #67 below), a wave archive a folder `<name>/` of `<n>.bcwav` and `<n>.wav`, a group
   a folder `<name>/` laid out as inside an archive. A bank is converted only if
   it names no sample; otherwise it is refused with a one-line reason (its
   samples are named by index into its archive's wave-archive table), and in a
@@ -540,12 +541,15 @@ House rules:
   now writes one `.mid` per distinct label target, into a folder named for the
   input (`<stem>/<label>.mid`, the label made safe the way an archive names a
   sequence; the first label in file order names a target two labels share, and
-  labels that map to one safe name are suffixed `_2`, `_3`, ...), each entry
+  labels that map to one safe name, case ignored, are suffixed `_2`, `_3`, ...),
+  each entry
   converted from its own offset as an archive's entry is. A file with no labels
   keeps the one `<stem>.mid` from the top of the data, exactly as before.
   `tools/diag-smoke` gains fixtures for both (a two-entry bank whose entries
-  play different notes, and a label-less file). Output impact: only loose
-  `.bcseq` inputs change; archive output is identical.
+  play different notes, a label-less file, and two labels differing only in
+  case). A `.mid` the file system refuses to create is now an error for that
+  input instead of a silent success. Output impact: only loose `.bcseq` inputs
+  change; archive output is identical.
 
 - **A wave whose sample rate would wrap the WAV byte rate is refused.** The shared
   RIFF writer (`WriteWav`, used for a wave's own `.wav` and for wave sounds) now
