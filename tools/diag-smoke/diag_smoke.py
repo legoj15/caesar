@@ -1144,6 +1144,133 @@ def build_wave_sound_archive(cwsd, in_group=False, group_repeats=(), extra_files
     return build_wsd_archive([war, bytes(cwsd)] + list(extra_files), [], [0], 1 if sound_file is None else sound_file)
 
 
+def build_named_archive(wars=(), banks=(), absent_banks=(), groups=()):
+    """An archive whose INFO records carry the given symbols, so a name the archive
+    format lets a record choose can be chosen: Csar::Parse reads each record's symbol
+    index into the STRG table, and every output directory and file is named from it.
+
+    `wars` are (symbol, samples) pairs, each a wave archive of the archive's own (one
+    PCM8 wave of those samples); `banks` are symbols of banks of its own (an empty
+    bank, converted to a .sf2); `absent_banks` are symbols of bank records whose file is
+    not in the archive's FILE table, the bank itself living in an extra group (called
+    "G") under the record's file id, as a real archive's group-resident banks do;
+    `groups` are (symbol, [(file id, blob)]) pairs, each an embedded group. File ids
+    follow the file table: wave archives, banks, absent banks, then groups.
+    """
+    files = []          # blobs, None for an absent file
+    war_records = []
+    bank_records = []
+    group_records = []
+    symbols = []
+
+    def symbol_index(symbol):
+        if symbol not in symbols:
+            symbols.append(symbol)
+        return symbols.index(symbol)
+
+    for symbol, samples in wars:
+        war_records.append(u32(len(files)) + u32(0) + u32(1) + u32(symbol_index(symbol)))
+        files.append(build_bcwar([build_cwav_pcm8(samples=samples)]))
+
+    for symbol in banks:
+        bank_records.append(u32(len(files)) + u32(0) + u32(0) + u32(0) + u32(symbol_index(symbol)))
+        files.append(build_cbnk_empty())
+
+    absent_ids = []
+    for symbol in absent_banks:
+        absent_ids.append(len(files))
+        bank_records.append(u32(len(files)) + u32(0) + u32(0) + u32(0) + u32(symbol_index(symbol)))
+        files.append(None)
+
+    group_blobs = [(symbol, build_bcgrp(group_files)[0]) for symbol, group_files in groups]
+    if absent_ids:
+        group_blobs.append(("G", build_bcgrp([(file_id, build_cbnk_empty()) for file_id in absent_ids])[0]))
+
+    for symbol, blob in group_blobs:
+        group_records.append(u32(len(files)) + u32(0x1) + u32(symbol_index(symbol)))
+        files.append(blob)
+
+    # STRG: the symbols as one string table. Entry offsets are relative to the table
+    # (STRG + 0x18); the lookup tree Parse keeps as an opaque span starts after the
+    # strings, on a word boundary.
+    table = bytearray(u32(len(symbols)))
+    strings = bytearray()
+    for symbol in symbols:
+        raw = symbol.encode("ascii") + b"\0"
+        table += u32(0x1F01) + u32(4 + 12 * len(symbols) + len(strings)) + u32(len(raw))
+        strings += raw
+
+    tree = (0x10 + len(table) + len(strings) + 3) // 4 * 4
+    strg = bytearray(b"STRG")
+    strg += u32(0)
+    strg += u32(0x2400) + u32(0x10)
+    strg += u32(0x2401) + u32(tree)
+    strg += table + strings
+    pad32(strg)
+    strg[4:8] = u32(len(strg))
+
+    strg_off = 0x40
+    info_off = strg_off + len(strg)
+
+    rel_offsets = []
+    cursor = 0x18
+    for blob in files:
+        rel_offsets.append(cursor)
+        if blob is not None:
+            cursor += len(blob) + (-len(blob) % 0x20)
+
+    file_records = [
+        u32(0) if blob is None else
+        u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(rel) + u32(len(blob))
+        for rel, blob in zip(rel_offsets, files)]
+
+    tables = dict((table_id, u32(0)) for table_id in INFO_TABLE_IDS)
+    if war_records:
+        tables[INFO_CWAR_ID] = info_table(0x2207, war_records)
+    if bank_records:
+        tables[INFO_CBNK_ID] = info_table(0x2206, bank_records)
+    if group_records:
+        tables[INFO_CGRP_ID] = info_table(0x2208, group_records)
+    tables[INFO_FILE_ID] = info_table(0x220A, file_records)
+
+    refs = bytearray()
+    body = bytearray()
+    cursor = INFO_REFS_SIZE
+    for table_id in INFO_TABLE_IDS:
+        refs += u32(table_id) + u32(cursor)
+        body += tables[table_id]
+        cursor += len(tables[table_id])
+    refs += u32(INFO_END_ID) + u32(cursor)
+
+    info = bytearray(b"INFO")
+    info += u32(0)
+    info += refs + body
+    pad32(info)
+    info[4:8] = u32(len(info))
+
+    file_off = info_off + len(info)
+    file_block = bytearray(b"FILE") + u32(0) + b"\0" * 24
+    for blob in files:
+        if blob is not None:
+            file_block += blob
+            pad32(file_block)
+    file_block[4:8] = u32(len(file_block))
+
+    total = 0x40 + len(strg) + len(info) + len(file_block)
+    header = bytearray(0x40)
+    header[0:4] = b"CSAR"
+    header[4:6] = b"\xFF\xFE"
+    header[6:8] = u16(0x40)
+    struct.pack_into("<I", header, 8, 0x02030100)
+    struct.pack_into("<I", header, 12, total)
+    struct.pack_into("<I", header, 16, 3)
+    struct.pack_into("<III", header, 20, 0x2000, strg_off, len(strg))
+    struct.pack_into("<III", header, 32, 0x2001, info_off, len(info))
+    struct.pack_into("<III", header, 44, 0x2002, file_off, len(file_block))
+
+    return bytearray(header + strg + info + file_block)
+
+
 def put32(data, offset, value):
     struct.pack_into("<I", data, offset, value)
 
@@ -1626,6 +1753,75 @@ def build_direct_wsd_war_in_later_group():
     # once every group has stored its wave archives, so the wave resolves.
     group, _ = build_bcgrp([(3, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])
     return build_wsd_archive([build_cwsd()[0]], [group], [3], 0)
+
+
+THIRD_SAMPLES = b"\x30\x70\xB0\xF0"
+
+
+def build_warc_symbol_dotdot():
+    # Csar::Export, the direct wave archive's folder: composed as <archive folder> /
+    # <symbol>, so a symbol of ".." made it the folder above the archive's own and the
+    # wave archive's dump and waves landed beside the archive folder.
+    return build_named_archive(wars=[("..", FIRST_SAMPLES)])
+
+
+def build_bank_symbol_dotdot():
+    # The same for a bank of the archive's own: its folder, .bcbnk and .sf2.
+    return build_named_archive(banks=[".."])
+
+
+def build_group_bank_symbol_dotdot():
+    # Cgrp::Export, a group-resident bank: the group has only the file id, so it takes
+    # the name the INFO record gave that id (Csar's name table). The record's symbol is
+    # "..", so the group's bank folder was the folder above the archive's.
+    return build_named_archive(absent_banks=[".."])
+
+
+def build_warc_symbol_collision():
+    # Three wave archives of different waves whose symbols are one name (twice, and once
+    # in another case, which a case-insensitive file system folds onto it): each is a
+    # different record with its own file id, so each must keep its folder and its wave.
+    return build_named_archive(wars=[("W", FIRST_SAMPLES), ("W", SECOND_SAMPLES), ("w", THIRD_SAMPLES)])
+
+
+def build_bank_symbol_collision():
+    # The same three names for banks of the archive's own: each keeps its .bcbnk and .sf2.
+    return build_named_archive(banks=["B", "B", "b"])
+
+
+def build_group_bank_symbol_collision():
+    # The same three names for banks that live in a group: the group's walk names each
+    # from Csar's name table, which must hold three different names for three files.
+    return build_named_archive(absent_banks=["B", "B", "b"])
+
+
+def build_group_symbol_collision():
+    # Two groups with one symbol: each is dumped as <symbol>.bcgrp, so the second
+    # overwrote the first's file. Each holds a wave archive of its own (ids 100 and 101).
+    return build_named_archive(groups=[
+        ("G", [(100, build_bcwar([build_cwav_pcm8(samples=FIRST_SAMPLES)]))]),
+        ("G", [(101, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))]),
+    ])
+
+
+def build_bank_symbol_reserved_device():
+    # Windows reads CON, NUL, COM1 (and the same with any extension) as devices, not as
+    # names a folder or file can have: a bank so named was not written where it is
+    # expected, or not at all.
+    return build_named_archive(banks=["CON", "NUL", "COM1", "aux.x"])
+
+
+def build_bank_symbol_trailing_dot_space():
+    # Windows drops a name's trailing dots and spaces, so "dot." and "dot" would be one
+    # folder there (and two on a file system that keeps them): the banks must come out
+    # as four separate folders on both.
+    return build_named_archive(banks=["dot.", "dot", "space ", "space"])
+
+
+def build_bank_symbol_empty():
+    # Two banks whose symbol is the empty string: a name of nothing made the bank's
+    # folder the archive's own, so both banks wrote the same loose .bcbnk and .sf2.
+    return build_named_archive(banks=["", ""])
 
 
 def build_empty_file():
@@ -2168,7 +2364,49 @@ def check_standalone_cseq_entries(*labels):
         if len(set(notes.values())) != len(labels):
             return "the entries' first notes are not distinct (%s), so they did not convert apart" % ", ".join(
                 "%s=%d" % (label, notes[label]) for label in labels)
+
+def named_input(name, builder):
+    """The `inputs` of a one-archive case: the archive, named for the case so its output
+    folder is out/<case name>/ in the case's own, otherwise empty, output folder."""
+    return lambda: [(name + ".bcsar", builder())]
+
+
+def check_contained(out_dir, stem):
+    """A check that the archive's folder is the only thing the run wrote under -o."""
+    stray = sorted(set(os.listdir(out_dir)) - {stem})
+    return "written outside the archive's folder: " + ", ".join(stray) if stray else None
+
+
+def check_all_in_folders(out_dir, stem):
+    """A check that every .bcbnk and .sf2 of the archive sits in a folder of its own
+    below the archive's, not loose in the archive's folder."""
+    loose = [name for name in os.listdir(os.path.join(out_dir, stem))
+             if name.lower().endswith((".bcbnk", ".sf2"))]
+    return "written loose in the archive's folder: " + ", ".join(loose) if loose else None
+
+
+def check_count(extension, wanted):
+    """A check that the archive's folder holds exactly `wanted` files of one extension."""
+    def check(out_dir, stem):
+        found = []
+        for root, _, names in os.walk(os.path.join(out_dir, stem)):
+            found += [name for name in names if name.lower().endswith(extension)]
+        if len(found) != wanted:
+            return "%d %s file(s) written, %d expected" % (len(found), extension, wanted)
         return None
+    return check
+
+
+
+def check_waves(*samples):
+    """A check that the archive's folder holds a .wav of each of the given PCM8 waves."""
+    def check(out_dir, stem):
+        decoded = set()
+        for root, _, names in os.walk(os.path.join(out_dir, stem)):
+            decoded.update(read_wav_pcm(os.path.join(root, name))[3]
+                           for name in names if name.lower().endswith(".wav"))
+        missing = [one for one in samples if pcm8_decoded(one) not in decoded]
+        return "%d wave(s) missing from the output" % len(missing) if missing else None
     return check
 
 
@@ -2404,6 +2642,47 @@ CASES = [
     Case("kit-program-change-off-the-drum-channel", "a program change to a drum kit from channel 0 reaches the kit's preset, not another instrument",
          build_kit_program_change, 0, r"\S", r"ERROR IN",
          check=check_kit_reachable),
+
+    Case("warc-symbol-dotdot", "a wave archive whose symbol is '..': everything it writes stays in the archive's folder",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_contained, check_count(".bcwar", 1), check_waves(FIRST_SAMPLES)),
+         inputs=named_input("warc-symbol-dotdot", build_warc_symbol_dotdot)),
+    Case("bank-symbol-dotdot", "a bank whose symbol is '..': everything it writes stays in the archive's folder",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_contained, check_count(".bcbnk", 1), check_count(".sf2", 1)),
+         inputs=named_input("bank-symbol-dotdot", build_bank_symbol_dotdot)),
+    Case("group-bank-symbol-dotdot", "a group-resident bank whose INFO symbol is '..': it is written inside the archive's folder",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_contained, check_count(".bcbnk", 1), check_count(".sf2", 1)),
+         inputs=named_input("group-bank-symbol-dotdot", build_group_bank_symbol_dotdot)),
+    Case("warc-symbol-collision", "three wave archives share one symbol: each keeps its folder and its wave",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcwar", 3), check_waves(FIRST_SAMPLES, SECOND_SAMPLES, THIRD_SAMPLES)),
+         inputs=named_input("warc-symbol-collision", build_warc_symbol_collision)),
+    Case("bank-symbol-collision", "three banks share one symbol: each keeps its .bcbnk and .sf2",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcbnk", 3), check_count(".sf2", 3)),
+         inputs=named_input("bank-symbol-collision", build_bank_symbol_collision)),
+    Case("group-bank-symbol-collision", "three group-resident banks share one INFO symbol: each is written under its own name",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcbnk", 3), check_count(".sf2", 3)),
+         inputs=named_input("group-bank-symbol-collision", build_group_bank_symbol_collision)),
+    Case("group-symbol-collision", "two groups share one symbol: each keeps its .bcgrp and its wave archive",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcgrp", 2), check_waves(FIRST_SAMPLES, SECOND_SAMPLES)),
+         inputs=named_input("group-symbol-collision", build_group_symbol_collision)),
+    Case("bank-symbol-reserved-device", "banks named CON, NUL, COM1 and aux.x are written like any other",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_contained, check_count(".bcbnk", 4), check_count(".sf2", 4)),
+         inputs=named_input("bank-symbol-reserved-device", build_bank_symbol_reserved_device)),
+    Case("bank-symbol-trailing-dot-space", "banks named dot., dot, 'space ' and space are four different folders",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_contained, check_count(".bcbnk", 4), check_count(".sf2", 4)),
+         inputs=named_input("bank-symbol-trailing-dot-space", build_bank_symbol_trailing_dot_space)),
+    Case("bank-symbol-empty", "two banks with an empty symbol are two different folders, not the archive's own",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcbnk", 2), check_count(".sf2", 2), check_all_in_folders),
+         inputs=named_input("bank-symbol-empty", build_bank_symbol_empty)),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",

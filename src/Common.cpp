@@ -6,9 +6,11 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace std;
@@ -394,13 +396,56 @@ void ParseContext::RequireOpen(bool streamOk, streamoff length, const string& fi
 	}
 }
 
+// Whether `name` is one Windows reads as a device instead of a file: CON, PRN,
+// AUX, NUL, COM0-9 and LPT0-9 (also with the superscript digits 1-3), CONIN$ and
+// CONOUT$, each with or without an extension ("CON.txt" is the console too) and
+// whatever the case. The part before the first dot decides, trailing spaces
+// dropped.
+static bool IsReservedDeviceName(const string& name)
+{
+	string stem = name.substr(0, name.find('.'));
+
+	while (!stem.empty() && stem.back() == ' ')
+	{
+		stem.pop_back();
+	}
+
+	for (char& c : stem)
+	{
+		c = static_cast<char>(toupper(static_cast<unsigned char>(c)));
+	}
+
+	if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL" || stem == "CONIN$" || stem == "CONOUT$")
+	{
+		return true;
+	}
+
+	if (stem.size() == 4 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0) && isdigit(static_cast<unsigned char>(stem[3])))
+	{
+		return true;
+	}
+
+	// COM or LPT followed by a superscript 1, 2 or 3 (UTF-8: C2 B9, C2 B2, C2 B3).
+	return stem.size() == 5 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0)
+		&& static_cast<unsigned char>(stem[3]) == 0xC2
+		&& (static_cast<unsigned char>(stem[4]) == 0xB9 || static_cast<unsigned char>(stem[4]) == 0xB2 || static_cast<unsigned char>(stem[4]) == 0xB3);
+}
+
 // Normalize an archive-supplied output name. First replace characters that are
 // illegal in file names (the stored name is untrusted, and a path separator
 // could otherwise let extraction escape the output directory). Then, if the
 // name is only digits — an item the archive left unnamed, identified only by
 // its id — give it a type prefix like "BANK_206" so it is recognizable and
-// banks/wave-archives/etc. that share a number don't collide. Names that carry
-// a real symbol from the archive are returned as-is (aside from sanitizing).
+// banks/wave-archives/etc. that share a number don't collide; an empty name is
+// the same (it names nothing), and comes out "BANK_". Names that carry a real
+// symbol from the archive are returned as-is, apart from the two rules that keep
+// them usable as a file or folder name on every platform (the stored name is
+// untrusted: a symbol of ".." made the folder above the archive's own the dump's
+// destination):
+//   - a trailing run of dots and spaces becomes underscores ("." is "_", ".." is
+//     "__", "a." is "a_"): Windows strips them, so the name would not be the one
+//     asked for, and a name that is only dots is the folder itself or its parent;
+//   - a Windows device name (CON, NUL, COM1 ...) gets a leading underscore.
 // Context-free (a pure name transform), so it stays a free function through the
 // fold rather than living on the context.
 string TypedName(const string& name, const string& type)
@@ -416,20 +461,110 @@ string TypedName(const string& name, const string& type)
 		}
 	}
 
-	if (clean.empty())
-	{
-		return clean;
-	}
+	bool digits = true;
 
 	for (unsigned char c : clean)
 	{
 		if (!isdigit(c))
 		{
-			return clean;
+			digits = false;
+
+			break;
 		}
 	}
 
-	return type + "_" + clean;
+	if (digits)
+	{
+		return type + "_" + clean;
+	}
+
+	// The trailing dots and spaces: everything after the last other character.
+	size_t keep = clean.find_last_not_of(". ");
+	keep = (keep == string::npos) ? 0 : keep + 1;
+
+	for (size_t i = keep; i < clean.size(); ++i)
+	{
+		clean[i] = '_';
+	}
+
+	if (IsReservedDeviceName(clean))
+	{
+		clean.insert(0, 1, '_');
+	}
+
+	return clean;
+}
+
+vector<string> UniqueNames(const vector<pair<uint32_t, string>>& records)
+{
+	auto fold = [](string name)
+	{
+		for (char& c : name)
+		{
+			c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+		}
+
+		return name;
+	};
+
+	// The first claimant of a name (folded) owns it; a later record naming another
+	// file is a collision, and one naming the same file is the same file again.
+	map<string, uint32_t> owner;
+	vector<bool> collides(records.size(), false);
+
+	for (size_t i = 0; i < records.size(); ++i)
+	{
+		auto claim = owner.emplace(fold(records[i].second), records[i].first);
+
+		collides[i] = !claim.second && claim.first->second != records[i].first;
+	}
+
+	// Every name any record asks for is taken, so a suffixed name can never be the bare
+	// name another record keeps; the suffixed ones are then handed out in record order.
+	set<string> taken;
+
+	for (const auto& claimed : owner)
+	{
+		taken.insert(claimed.first);
+	}
+
+	map<pair<string, uint32_t>, string> renamed;
+	vector<string> unique;
+
+	for (size_t i = 0; i < records.size(); ++i)
+	{
+		const string& name = records[i].second;
+
+		if (!collides[i])
+		{
+			unique.push_back(name);
+
+			continue;
+		}
+
+		// Records naming one file share the name the first of them was given.
+		auto known = renamed.find({ fold(name), records[i].first });
+
+		if (known != renamed.end())
+		{
+			unique.push_back(known->second);
+
+			continue;
+		}
+
+		string base = name + "_" + to_string(records[i].first);
+		string candidate = base;
+
+		for (unsigned attempt = 2; !taken.insert(fold(candidate)).second; ++attempt)
+		{
+			candidate = base + "_" + to_string(attempt);
+		}
+
+		renamed[{ fold(name), records[i].first }] = candidate;
+		unique.push_back(candidate);
+	}
+
+	return unique;
 }
 
 void ParseContext::Analyse(string tag, uint32_t val)

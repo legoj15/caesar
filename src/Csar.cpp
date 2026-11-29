@@ -23,6 +23,35 @@
 using namespace std;
 using namespace filesystem;
 
+// Make the output names of one kind of INFO record (wave archives, banks or groups)
+// unique, in place, through UniqueNames. A record with no name (a group placeholder)
+// is left out of it. The three kinds are separate: a wave archive and a bank of one
+// name share a folder, which loses nothing because the files each writes there have
+// different names (<name>.bcwar and numbered waves against <name>.bcbnk, .sf2 and
+// the sequences).
+template <class Record>
+static void makeNamesUnique(vector<Record>& records)
+{
+	vector<size_t> at;
+	vector<pair<uint32_t, string>> named;
+
+	for (size_t i = 0; i < records.size(); ++i)
+	{
+		if (!records[i].FileName.empty())
+		{
+			at.push_back(i);
+			named.emplace_back(records[i].Id, records[i].FileName);
+		}
+	}
+
+	vector<string> unique = UniqueNames(named);
+
+	for (size_t k = 0; k < at.size(); ++k)
+	{
+		records[at[k]].FileName = unique[k];
+	}
+}
+
 Csar::Csar(const char* fileName, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Opts(opts)
 {
 	ifstream ifs(FileName, ios::binary | ios::ate);
@@ -366,7 +395,12 @@ bool Csar::Parse()
 			return false;
 		}
 
-		symbol = Strgs[index].String;
+		// An empty symbol names nothing, so the record stays as unnamed as one of an
+		// archive with no string table: it keeps its id as its name.
+		if (!Strgs[index].String.empty())
+		{
+			symbol = Strgs[index].String;
+		}
 
 		return true;
 	};
@@ -409,13 +443,21 @@ bool Csar::Parse()
 
 		cwar.FileName = TypedName(cwarSymbol, "WARC");
 
-		NamesById[cwar.Id] = cwar.FileName;
-
 		CwarRecords.push_back(cwar);
 
 		// A bank's wave-archive index is a position in this record order, so the
 		// table banks resolve through carries each record's file id by position.
 		Cwars.RecordIds.push_back(cwar.Id);
+	}
+
+	// Two records of one symbol would dump into one folder and overwrite each
+	// other's files; a name is final once the kind is complete, and the table a
+	// group names its files from is filled only then.
+	makeNamesUnique(CwarRecords);
+
+	for (const CsarCwar& cwar : CwarRecords)
+	{
+		NamesById[cwar.Id] = cwar.FileName;
 	}
 
 	pos = Data + infoOffset + 8 + infoCbnkOffset;
@@ -457,9 +499,15 @@ bool Csar::Parse()
 
 		cbnk.FileName = TypedName(cbnkSymbol, "BANK");
 
-		NamesById[cbnk.Id] = cbnk.FileName;
-
 		CbnkRecords.push_back(cbnk);
+	}
+
+	// As for the wave archives: a bank's folder is its own.
+	makeNamesUnique(CbnkRecords);
+
+	for (const CsarCbnk& cbnk : CbnkRecords)
+	{
+		NamesById[cbnk.Id] = cbnk.FileName;
 	}
 
 	pos = Data + infoOffset + 8 + infoCseqOffset;
@@ -706,6 +754,10 @@ bool Csar::Parse()
 
 		CgrpRecords.push_back(cgrp);
 	}
+
+	// A group is dumped as <name>.bcgrp beside the archive's other output: two of
+	// one symbol would overwrite one file.
+	makeNamesUnique(CgrpRecords);
 
 	return true;
 }

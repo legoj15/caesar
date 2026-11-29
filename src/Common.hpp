@@ -6,6 +6,7 @@
 #include <iostream>
 #include <map>
 #include <string>
+#include <utility>
 #include <vector>
 
 // One entry on a ParseContext's frame list: the identity its pushing object
@@ -24,8 +25,22 @@ struct Frame
 };
 
 // Normalize an archive-supplied output name (context-free; see the definition
-// in Common.cpp for the rationale).
+// in Common.cpp for the rationale). The result is never empty and is safe as a
+// file or folder name on every platform: it holds no path separator, is not "."
+// or "..", does not end in a dot or space, and is not a Windows device name.
 std::string TypedName(const std::string& name, const std::string& type);
+
+// Give each record of one kind (wave archives, banks or groups) a name no other
+// record of the kind shares. `records` are the kind's records in record order, each
+// as the file id it names and its TypedName; the result is the name each is written
+// under, in the same order. Two records collide when their names are equal
+// ignoring ASCII case (Windows and macOS fold it, and a dump must come out the same
+// on every platform) and they name different files; records naming one file id are
+// one file and never collide (each keeps the name it was given; two spellings of
+// one id differing only in case fold together harmlessly, the bytes being the same). The first claimant keeps its name, later ones get
+// "<name>_<file id>", and a name no other record shares is never changed, so
+// every non-colliding archive extracts exactly as before.
+std::vector<std::string> UniqueNames(const std::vector<std::pair<uint32_t, std::string>>& records);
 
 // The write side of the parse helpers -- exact inverses of ParseContext's
 // ReadFixLen / ReadVarLen, appending onto a growing byte vector. Free functions

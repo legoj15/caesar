@@ -237,6 +237,28 @@ an exit 0 still wrote the rest.
   the last group's copy. `direct-wsd-war-in-later-group` is its counterpart: the archive's own
   wave sound file plays a wave archive that only a later group holds, and still resolves.
 
+Ten fixtures (`*-symbol-*`) use a sixth base, built by `build_named_archive`: an archive
+whose INFO records carry symbols the fixture picks (wave archives of different waves, empty
+banks, a bank record whose file lives in an extra group, groups), each record with its own
+file id. They check the one thing the output names must do whatever the symbols are: every
+record's output is written, inside the archive's folder. The checks count files and decode
+waves; they never look at what a file is called. `warc-symbol-dotdot`,
+`bank-symbol-dotdot` and `group-bank-symbol-dotdot` give a record the symbol `..`, which
+used to make the folder above the archive's own the destination (the case's `-o` folder
+must then hold nothing but the archive's folder; the group-bank one goes through the name
+table a group names its files from). `warc-symbol-collision`, `bank-symbol-collision`,
+`group-bank-symbol-collision` and `group-symbol-collision` give three or two different
+records one symbol (once in another case, which Windows folds onto it): each used to
+overwrite the one before, so only one folder, one `.sf2` or one `.bcgrp` was left.
+`bank-symbol-empty` gives two banks an empty symbol, which used to make the bank's folder
+the archive's own, both banks writing one loose `.bcbnk` and `.sf2`.
+`bank-symbol-reserved-device` (CON, NUL, COM1, aux.x) and `bank-symbol-trailing-dot-space`
+(`dot.` beside `dot`, `space ` beside `space`) are the two Windows name rules: a device
+name is not a file, and a trailing dot or space is dropped, so two banks became one
+folder. On Windows the old build stopped with a stream error on both; on a file system
+that keeps such names they pass whatever the build does, which is why they are the
+weaker pair.
+
 ## The crash check
 
 With `--roundtrip` and `--play` every fixture that was written is also given to

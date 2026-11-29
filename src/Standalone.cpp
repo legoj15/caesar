@@ -349,12 +349,7 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 				// A label is the loose bank's own symbol for its entry, so it names
 				// the .mid as an archive's symbol names a sequence; an empty label
 				// falls back to its index, as a nameless wave sound does.
-				string base = TypedName(label.first, "SEQ");
-
-				if (base.empty())
-				{
-					base = to_string(index);
-				}
+				string base = label.first.empty() ? to_string(index) : TypedName(label.first, "SEQ");
 				string safe = base;
 
 				// Two labels can map to one safe name (a repeated symbol, or two that

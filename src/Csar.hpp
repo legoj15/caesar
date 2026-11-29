@@ -54,7 +54,7 @@ struct CsarCwar
 {
 	uint32_t Offset;             // span-relative INFO record offset
 	uint32_t Id;
-	std::string FileName;
+	std::string FileName;        // the output name: the symbol's TypedName, made unique within its kind (UniqueNames)
 
 	// The record's second word, logged (Analyse "Cwar 0x04") and dropped before
 	// the split; and the has-symbol-name flag that gates the string-table lookup.
@@ -66,7 +66,7 @@ struct CsarCbnk
 {
 	uint32_t Offset;             // span-relative INFO record offset
 	uint32_t Id;
-	std::string FileName;
+	std::string FileName;        // the output name: the symbol's TypedName, made unique within its kind (UniqueNames)
 
 	// The three record words logged (Analyse "Cbnk 0x04/08/0C") and dropped.
 	uint32_t Word04 = 0;
@@ -155,7 +155,7 @@ struct CsarCgrp
 {
 	uint32_t Offset;             // span-relative INFO record offset (external-group warning position)
 	uint32_t Id;
-	std::string FileName;
+	std::string FileName;        // the output name: the symbol's TypedName, made unique within its kind (UniqueNames)
 
 	bool Valid = false;          // false for a 0xFFFFFFFF placeholder entry (skipped at export)
 };

@@ -809,6 +809,26 @@ House rules:
   a channel other than 9, none found a preset before and all do now; the 26 on
   channel 9 still do. `caesar-play` is unaffected. Evidence in
   `docs/HISTORY.md`.
+
+- **Wave-archive, bank and group outputs no longer overwrite each other when
+  their symbols agree, and a symbol can no longer pick where the dump lands
+  (#37).** Two wave archives, banks or groups of one symbol (or two that differ
+  only in ASCII case, which Windows folds into one) used to write into one folder or
+  one `.bcgrp` file, so the later ones destroyed the earlier ones' `.bcwar`,
+  `.wav`, `.bcbnk`, `.sf2` and `.bcgrp`. The first of them keeps its name and a
+  later one is written as `<name>_<file id>` (in a group, too: its files take
+  the name the archive's INFO record got). A symbol of `..` made the folder
+  above the archive's own the destination, and an empty symbol made a bank's
+  files land loose in the archive's folder; a symbol that is a Windows device
+  name (CON, NUL, COM1, with or without an extension) or ends in a dot or a
+  space was not written where it was expected, or at all (the run stopped on a
+  stream error). A trailing dot or space now becomes an underscore (`..` is
+  `__`), a device name gets a leading underscore, and an empty symbol names the
+  record by its file id like an archive with no symbol table does; wave sounds'
+  `.wav` names and sequences follow the same rules. Output impact:
+  output-identical over the 93-archive corpus (no archive holds a collision or
+  an unsafe symbol; the census is in `docs/HISTORY.md`), so only a crafted or
+  future archive changes.
 - **A `0xB6` bank select picks one of the sound's own bank slots, not a bank of
   the archive (#4).** The argument is a slot of the bank list in the sound's
   INFO record, 0 being its primary bank (`docs/NW4C-disasm-handoff.md`,
