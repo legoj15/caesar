@@ -85,8 +85,11 @@ def _bootstrap_n3ds_mcp() -> None:
         candidates.append(Path(env))
     # tools/console-capture/console_capture.py -> repo root is parents[2]; the
     # n3ds-mcp checkout is a sibling of the caesar repo (E:\GitHub\{caesar,3ds-mcp}).
+    # A git worktree sits deeper (caesar\.claude\worktrees\<name>), so look
+    # beside every ancestor of the repo root, nearest first.
     repo_root = Path(__file__).resolve().parents[2]
-    candidates.append(repo_root.parent / "3ds-mcp" / "src")
+    for parent in repo_root.parents:
+        candidates.append(parent / "3ds-mcp" / "src")
     for cand in candidates:
         if (cand / "n3ds_mcp" / "__init__.py").is_file():
             sys.path.insert(0, str(cand))
@@ -619,24 +622,96 @@ class AcceptingVerifier:
         return True, f"frame present at '{label}' (screen identity unchecked -- stub verifier)"
 
 
-class RegionMeanVerifier:
-    """Concrete verifier: checks a region's mean RGB against an expected
-    range from ``expect.hints['mean_rgb']`` = ((rlo,rhi),(glo,ghi),(blo,bhi)).
+#: Where ``hints['template']`` paths resolve when they are not absolute: the
+#: committed reference crops of real console frames (see ``frame_tool.py``).
+REFERENCE_DIR = Path(__file__).resolve().parent / "reference"
 
-    A tolerant mean over a region -- not a per-pixel template -- so JPEG noise and
-    small layout shifts don't cause false negatives. Falls back to AcceptingVerifier
-    behaviour when no ``mean_rgb`` hint is present on the step. This is also the
-    eye navigate() evaluates a CLOSED-LOOP step's predicate through (the
-    ``repeat_until_max`` loop needs a real predicate whatever verifier the
-    caller passed -- see :class:`NavStep`).
+
+def has_real_predicate(expect: Optional["ExpectScreen"]) -> bool:
+    """True when an expectation carries a predicate :class:`RegionMeanVerifier`
+    evaluates (a ``mean_rgb`` range or a ``template`` crop) -- not just the
+    frame-is-present fallback."""
+    return expect is not None and ("mean_rgb" in expect.hints
+                                   or "template" in expect.hints)
+
+
+def screens_from_image(img) -> dict:
+    """Split a saved frame into the harness's per-screen images.
+
+    The n3ds MCP's ``get_screen`` saves ``both`` as ONE 400x480 image (top
+    screen above, the 320x240 bottom screen centred under it), and one screen
+    alone as 400x240 / 320x240. Returns ``{"top": ..., "bottom": ...}`` with
+    whichever screens the image carries, in the per-screen coordinates every
+    region constant here uses.
     """
+    img = img.convert("RGB")
+    w, h = img.size
+    if (w, h) == (400, 480):
+        return {"top": img.crop((0, 0, 400, 240)),
+                "bottom": img.crop((40, 240, 360, 480))}
+    if (w, h) == (400, 240):
+        return {"top": img}
+    if (w, h) == (320, 240):
+        return {"bottom": img}
+    raise ValueError(f"not a 3DS frame: {w}x{h} (expected 400x480, 400x240 or 320x240)")
+
+
+class RegionMeanVerifier:
+    """Concrete verifier: checks a region of the frame against ``expect.hints``.
+
+    Two predicates, either or both on one expectation:
+
+    * ``mean_rgb`` = ((rlo,rhi),(glo,ghi),(blo,bhi)) -- the region's mean colour
+      lies in the range. A tolerant mean, so JPEG noise and small layout shifts
+      don't cause false negatives.
+    * ``template`` = a PNG (path relative to :data:`REFERENCE_DIR`, or absolute)
+      the same size as the region, with ``max_mean_abs_diff`` (default 8.0) the
+      largest mean per-channel absolute difference that still counts as the same
+      picture. This is how a row of TEXT is told from its neighbours (the track
+      list's highlighted title), which no colour mean can do.
+
+    Falls back to AcceptingVerifier behaviour when neither hint is present on
+    the step. This is also the eye navigate() evaluates a CLOSED-LOOP step's
+    predicate through (the ``repeat_until_max`` loop needs a real predicate
+    whatever verifier the caller passed -- see :class:`NavStep`).
+    """
+
+    DEFAULT_MAX_MEAN_ABS_DIFF = 8.0
 
     def __init__(self, fallback: Optional[ScreenVerifier] = None) -> None:
         self._fallback = fallback or AcceptingVerifier()
+        self._templates: dict[str, object] = {}
+
+    def _template(self, ref: str):
+        path = Path(ref)
+        if not path.is_absolute():
+            path = REFERENCE_DIR / path
+        key = str(path)
+        if key not in self._templates:
+            from PIL import Image
+            img = Image.open(path)
+            img.load()
+            self._templates[key] = img.convert("RGB")
+        return self._templates[key]
+
+    def _verify_template(self, exp: "ExpectScreen", img) -> tuple[bool, str]:
+        from PIL import ImageChops, ImageStat
+
+        ref = self._template(exp.hints["template"])
+        if ref.size != img.size:
+            return False, (f"'{exp.label}' template is {ref.size[0]}x{ref.size[1]} "
+                           f"but the region is {img.size[0]}x{img.size[1]}")
+        diff = ImageChops.difference(img, ref)
+        mad = sum(ImageStat.Stat(diff).mean) / 3.0
+        limit = float(exp.hints.get("max_mean_abs_diff", self.DEFAULT_MAX_MEAN_ABS_DIFF))
+        if mad > limit:
+            return False, (f"'{exp.label}' region differs from its reference picture "
+                           f"(mean abs diff {mad:.1f} > {limit:g})")
+        return True, f"'{exp.label}' region matches its reference picture (mean abs diff {mad:.1f})"
 
     def verify(self, step: NavStep, frame) -> tuple[bool, str]:
         exp = step.expect
-        if exp is None or "mean_rgb" not in exp.hints:
+        if exp is None or not has_real_predicate(exp):
             return self._fallback.verify(step, frame)
         if frame is None:
             return False, f"no frame at checkpoint '{exp.label}'"
@@ -644,6 +719,12 @@ class RegionMeanVerifier:
         if exp.region:
             x, y, w, h = exp.region
             img = img.crop((x, y, x + w, y + h))
+        notes: list[str] = []
+        if "template" in exp.hints:
+            ok, note = self._verify_template(exp, img)
+            if not ok or "mean_rgb" not in exp.hints:
+                return ok, note
+            notes.append(note)
         px = list(img.getdata())
         if not px:
             return False, f"empty region at '{exp.label}'"
@@ -660,7 +741,8 @@ class RegionMeanVerifier:
                 return False, (
                     f"'{exp.label}' region mean {ch}={means[i]:.0f} outside [{lo},{hi}]"
                 )
-        return True, f"'{exp.label}' region mean RGB {tuple(round(m) for m in means)} in range"
+        notes.append(f"'{exp.label}' region mean RGB {tuple(round(m) for m in means)} in range")
+        return True, "; ".join(notes)
 
 
 # =========================================================================== #
@@ -1101,16 +1183,53 @@ class RosalinaScreenshotSource:
 # =========================================================================== #
 
 # Music-player track order in the plaza: Entrance, Main Theme 1 (= battery A),
-# Main Theme 2, ... The value is the number of DDOWN presses from the top of
-# the list to that track. Battery B displays as "Find Mii - Dark Room", well
-# below the Main Themes -- its DDOWN count has not been walked yet. The counts
-# below were read with session eyes on the track list, NOT verified by tooling;
-# fill battery B's in the same way (ideally with a screen checkpoint on the
-# highlighted row) the next time it is captured.
+# Main Theme 2-6, ???, Salesbunny, StreetPass Birthdays, VIP Room, Puzzle Swap
+# (Title, Collected Pieces, Panel Complete, All Panels Complete), then the Find
+# Mii tracks (Title, Palace Theme, Kidnapped!, Captive Mii, Venture Forth, To
+# Battle Heroes!, Current Results, Fight On Heroes!, Dark Room, Armored Fiend,
+# Ultimate Ghost, ...). The value is the number of DDOWN presses from the top
+# of the list (the cursor starts on Entrance) to that track.
+#
+# "Find Mii - Dark Room" = capture-cartridge battery B (BGM_DEN_EMPTY_LANDSCAPE)
+# is 23. Walked and READ on the console 2026-11-28: a 22-press burst at the
+# harness's own timing (80 ms hold, 300 ms wait) landed on "Fight On, Heroes!",
+# 23 on "Dark Room", twice from a freshly opened list. The July count of 22 was
+# wrong, and a count is never proof anyway: that day two short walks (one in
+# this list, one in the Rosalina menu) moved two rows further than the presses
+# sent, cause unknown (doubled presses are the suspect), and a whole capture of
+# the wrong track was made once by counting. So the Dark Room entry also carries
+# a checkpoint on the highlighted row's title (:data:`PLAZA_TRACK_CHECKS`),
+# which fails the path before the A that plays. Main Theme 1/2 and Entrance sit
+# in the first screen of the list, where the highlight is not on that row; they
+# keep the count only.
 PLAZA_TRACKS: dict[str, int] = {
     "Entrance": 0,
     "Main Theme 1": 1,   # = capture-cartridge battery A (BGM_MAIN_Mii_Only_One)
     "Main Theme 2": 2,
+    "Find Mii - Dark Room": 23,  # = capture-cartridge battery B (BGM_DEN_EMPTY_LANDSCAPE)
+}
+
+# The highlighted row of the track list (top screen, 400x240): once the list has
+# scrolled (every track past the third) the highlight sits at the same place, a
+# light-green bar with the two-line title ("Find Mii" / "Dark Room") in it. The
+# region is the title block. Measured 2026-11-28 on four real frames: the same
+# track twice differs by 0.0, two different tracks by 17-23 (mean per-channel
+# absolute difference over this region), so the 6.0 limit has room both ways for
+# JPEG noise from the NTR stream.
+PLAZA_TRACK_ROW_REGION: tuple[int, int, int, int] = (70, 96, 190, 50)
+PLAZA_TRACK_ROW_MAX_DIFF = 6.0
+
+PLAZA_TRACK_CHECKS: dict[str, ExpectScreen] = {
+    "Find Mii - Dark Room": ExpectScreen(
+        "track-find-mii-dark-room", "top",
+        region=PLAZA_TRACK_ROW_REGION,
+        hints={
+            "template": "track_find_mii_dark_room.png",
+            "max_mean_abs_diff": PLAZA_TRACK_ROW_MAX_DIFF,
+            "note": "the highlighted row reads 'Find Mii / Dark Room' (crop of a "
+                    "real frame, reference/track_find_mii_dark_room.png)",
+        },
+    ),
 }
 
 # The HOME-menu -> plaza-tile prefix. The HOME layout is USER-MUTABLE (it
@@ -1243,22 +1362,21 @@ HOME_READY_EXPECT = ExpectScreen(
 )
 
 
-def plaza_music_player_path(
-    ddown_count: int,
+def plaza_entry_steps(
     *,
     launch_taps: Sequence[Tap] = DEFAULT_HOME_TO_PLAZA_TAPS,
     modal_clear_a_presses: Optional[int] = None,
     music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY,
 ) -> list[NavStep]:
-    """Build the data-driven navigation path to a plaza music-player track.
+    """The plaza's steps from the HOME menu to the open track list.
 
     Flow (live-verified 2026-07-18 with fixed presses; the closed-loop steps
-    below have run only against measured frames): HOME -> select the plaza tile
-    (banner checkpoint) -> A launches (splash + "Please wait", ~11 s) -> clear
-    whatever stands before the plaza -> make sure the plaza is in its quick
-    view -> Y switches the bottom grid to FEATURES -> touch selects Music
-    Player (top screen names it) -> A opens the track list (cursor on Entrance)
-    -> DDOWN * n -> A plays ("A: Stop" appears).
+    below have run only against measured frames): HOME -> select the
+    plaza tile (banner checkpoint) -> A launches (splash + "Please wait",
+    ~11 s) -> clear whatever stands before the plaza -> make sure the plaza is
+    in its quick view -> Y switches the bottom grid to FEATURES -> touch selects
+    Music Player (top screen names it) -> A opens the track list (cursor on
+    Entrance). Selecting and playing a track follow (:func:`track_steps`).
 
     The clear is CLOSED-LOOP by default (``modal_clear_a_presses=None``). What
     stands before the plaza varies per launch: a "Careful!" modal, a title
@@ -1369,22 +1487,65 @@ def plaza_music_player_path(
                      hints={"note": "track list visible, cursor on Entrance"}),
         settle_ms=800,
     ))
-    if ddown_count > 0:
+    return steps
+
+
+# The tap that moves the track-list cursor one row, and the one that plays the
+# highlighted track ("A plays, A stops" -- plaza laws, see SoundTestProfile).
+NEXT_TRACK_TAP = Tap(("DDOWN",), wait_ms=300)
+PLAZA_PLAY_TAPS: tuple[Tap, ...] = (Tap(("A",), wait_ms=500),)
+PLAZA_PLAYING_EXPECT = ExpectScreen(
+    "playing", "bottom",
+    hints={"note": "bottom bar shows 'A: Stop' (playing state)"},
+)
+
+
+def track_steps(
+    count: int,
+    *,
+    next_track_tap: Tap = NEXT_TRACK_TAP,
+    track_check: Optional[ExpectScreen] = None,
+    play_taps: Sequence[Tap] = PLAZA_PLAY_TAPS,
+    playing_expect: ExpectScreen = PLAZA_PLAYING_EXPECT,
+) -> list[NavStep]:
+    """Select a track in the open list, then play it.
+
+    ``count`` presses of ``next_track_tap`` (none for the top row), then a
+    checkpoint, then the play taps. ``track_check`` is the checkpoint's
+    expectation: a real predicate on the highlighted row's title where one is
+    known (the press count alone is not proof, see :data:`PLAZA_TRACKS`), and
+    prose only otherwise. The check is verified BEFORE the play taps, so a
+    wrong row stops the path with the track unplayed.
+    """
+    steps: list[NavStep] = []
+    if count > 0:
         steps.append(NavStep(
             "select-track",
-            tuple(Tap(("DDOWN",), wait_ms=300) for _ in range(ddown_count)),
-            ExpectScreen("track-highlighted", "top",
-                         hints={"note": f"track {ddown_count} down highlighted"}),
+            tuple(next_track_tap for _ in range(count)),
+            track_check or ExpectScreen(
+                "track-highlighted", "top",
+                hints={"note": f"track {count} down highlighted"}),
             settle_ms=400,
         ))
-    steps.append(NavStep(
-        "play",
-        (Tap(("A",), wait_ms=500),),
-        ExpectScreen("playing", "bottom",
-                     hints={"note": "bottom bar shows 'A: Stop' (playing state)"}),
-        settle_ms=600,
-    ))
+    steps.append(NavStep("play", tuple(play_taps), playing_expect, settle_ms=600))
     return steps
+
+
+def plaza_music_player_path(
+    ddown_count: int,
+    *,
+    launch_taps: Sequence[Tap] = DEFAULT_HOME_TO_PLAZA_TAPS,
+    modal_clear_a_presses: Optional[int] = None,
+    music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY,
+    track_check: Optional[ExpectScreen] = None,
+) -> list[NavStep]:
+    """The whole plaza path to a music-player track: :func:`plaza_entry_steps`,
+    then ``ddown_count`` presses to the track and the play (:func:`track_steps`)."""
+    return plaza_entry_steps(
+        launch_taps=launch_taps,
+        modal_clear_a_presses=modal_clear_a_presses,
+        music_player_touch=music_player_touch,
+    ) + track_steps(ddown_count, track_check=track_check)
 
 
 def plaza_path_for_track(track_name: str, **kwargs) -> list[NavStep]:
@@ -1393,6 +1554,7 @@ def plaza_path_for_track(track_name: str, **kwargs) -> list[NavStep]:
         raise KeyError(
             f"unknown plaza track {track_name!r}; known: {sorted(PLAZA_TRACKS)}"
         )
+    kwargs.setdefault("track_check", PLAZA_TRACK_CHECKS.get(track_name))
     return plaza_music_player_path(PLAZA_TRACKS[track_name], **kwargs)
 
 
@@ -1405,19 +1567,47 @@ STOP_PLAYBACK_TAP = Tap(("A",), wait_ms=300)
 # Sound-test profile -- the per-title navigation contract
 # =========================================================================== #
 
+def plaza_profile_entry(profile: "SoundTestProfile", **overrides) -> list[NavStep]:
+    """The plaza's entry steps (:func:`plaza_entry_steps`) with the profile's own
+    prefix / touch / modal-clear settings, each overridable per call."""
+    return plaza_entry_steps(
+        launch_taps=overrides.pop("launch_taps", profile.home_to_target_taps),
+        modal_clear_a_presses=overrides.pop("modal_clear_a_presses",
+                                            profile.modal_clear_a_presses),
+        music_player_touch=overrides.pop("music_player_touch",
+                                         profile.music_player_touch),
+        **overrides,
+    )
+
+
 @dataclass
 class SoundTestProfile:
-    """A single title's sound-test navigation contract.
+    """A title's sound-test navigation contract: everything the harness needs to
+    reach a track and play it, as data.
 
-    Everything that is true of the StreetPass Mii Plaza music player but NOT of
-    sound tests in general lives here rather than hard-coded in the harness:
-    the track->DDOWN map, the HOME->target tap prefix, the tap that stops
-    playback ("A stops" is a plaza law -- another title might use B, START, or
-    have no single-tap stop at all), and the per-battery loop lengths. The
-    :data:`PLAZA_PROFILE` below is the ONLY profile that exists and reproduces
-    today's behavior exactly; the dataclass is just the seam so a future title
-    can drop in without editing navigation code. (Do not speculatively add other
-    titles' profiles -- fill one in only when its walk is actually verified.)
+    A path is three parts, and the profile supplies each:
+
+    * ``entry_steps`` -- from the start state to the track list showing. Either
+      a plain sequence of :class:`NavStep` (a title whose way in is fixed) or a
+      callable ``(profile, **overrides) -> steps`` (the plaza's, which depends
+      on the launch prefix and the modal-clear settings; see
+      :func:`plaza_profile_entry`). ``home_to_target_taps`` is the HOME ->
+      launch prefix such a callable reads.
+    * the track select -- ``tracks`` maps a track name to the number of
+      ``next_track_tap`` presses from the top of the list, and ``track_checks``
+      optionally gives a track a REAL checkpoint on the highlighted row
+      (:class:`RegionMeanVerifier`'s ``template`` predicate), because a press
+      count is not proof the cursor is where it should be.
+    * the play -- ``play_taps`` with the ``playing_expect`` checkpoint, and
+      ``stop_playback_tap`` for afterwards ("A stops" is a plaza law; another
+      title might use B or START, or have no single-tap stop: None).
+
+    ``seconds_per_pass`` is the loop length per battery letter. A new title is
+    one more instance of this class registered in :data:`PROFILES` -- the CLI
+    picks it by ``--profile``. :data:`PLAZA_PROFILE` is the only real one and
+    reproduces today's behavior exactly. (Do not speculatively add other
+    titles' profiles -- fill one in only when its walk is actually verified on
+    hardware.)
     """
 
     name: str
@@ -1429,30 +1619,43 @@ class SoundTestProfile:
     stop_playback_tap: Optional[Tap] = field(default_factory=lambda: STOP_PLAYBACK_TAP)
     music_player_touch: tuple[int, int] = MUSIC_PLAYER_TOUCH_XY
     # None (the default) builds the closed-loop clear-modals step -- repeat the
-    # A until the walkable plaza verifies, at most 8 times (see
-    # :func:`plaza_music_player_path`). An integer keeps the fixed-count press
-    # list, for a caller with no usable eye.
+    # A until the walkable plaza verifies, at most 9 times (see
+    # :func:`plaza_entry_steps`). An integer keeps the fixed-count press list,
+    # for a caller with no usable eye.
     modal_clear_a_presses: Optional[int] = None
+    track_checks: dict[str, ExpectScreen] = field(default_factory=dict)
+    entry_steps: object = plaza_profile_entry  # Sequence[NavStep] | Callable
+    next_track_tap: Tap = field(default_factory=lambda: NEXT_TRACK_TAP)
+    play_taps: tuple[Tap, ...] = PLAZA_PLAY_TAPS
+    playing_expect: ExpectScreen = field(default_factory=lambda: PLAZA_PLAYING_EXPECT)
 
-    def path_for_track(self, track_name: str, **kwargs) -> list[NavStep]:
-        """Navigation path to ``track_name`` for this profile's layout.
+    def path_for_track(self, track_name: str, **overrides) -> list[NavStep]:
+        """Navigation path to ``track_name``: the entry steps, the track select
+        (with this track's check, if it has one), the play.
 
-        Delegates to :func:`plaza_music_player_path` with the profile's own
-        prefix/touch/modal constants, so the plaza profile yields byte-for-byte
-        the same steps :func:`plaza_path_for_track` always did.
+        ``overrides`` go to a callable ``entry_steps`` (the plaza's launch
+        prefix, modal-clear count, music-player touch); a fixed ``entry_steps``
+        takes none. For the plaza profile the result is exactly what
+        :func:`plaza_path_for_track` always built.
         """
         if track_name not in self.tracks:
             raise KeyError(
                 f"unknown track {track_name!r} for profile {self.name!r}; "
                 f"known: {sorted(self.tracks)}")
-        return plaza_music_player_path(
+        if callable(self.entry_steps):
+            entry = list(self.entry_steps(self, **overrides))
+        else:
+            if overrides:
+                raise TypeError(
+                    f"profile {self.name!r} has fixed entry steps and takes no "
+                    f"overrides (got {sorted(overrides)})")
+            entry = list(self.entry_steps)
+        return entry + track_steps(
             self.tracks[track_name],
-            launch_taps=kwargs.pop("launch_taps", self.home_to_target_taps),
-            modal_clear_a_presses=kwargs.pop("modal_clear_a_presses",
-                                             self.modal_clear_a_presses),
-            music_player_touch=kwargs.pop("music_player_touch",
-                                          self.music_player_touch),
-            **kwargs,
+            next_track_tap=self.next_track_tap,
+            track_check=self.track_checks.get(track_name),
+            play_taps=self.play_taps,
+            playing_expect=self.playing_expect,
         )
 
 
@@ -1467,7 +1670,13 @@ PLAZA_PROFILE = SoundTestProfile(
     stop_playback_tap=STOP_PLAYBACK_TAP,
     music_player_touch=MUSIC_PLAYER_TOUCH_XY,
     modal_clear_a_presses=None,  # closed-loop card clear (see the field above)
+    track_checks=PLAZA_TRACK_CHECKS,
+    entry_steps=plaza_profile_entry,
 )
+
+# Every profile the CLI can drive, by name (`--profile`). A new title is one
+# more entry; nothing in the navigation code changes.
+PROFILES: dict[str, SoundTestProfile] = {PLAZA_PROFILE.name: PLAZA_PROFILE}
 
 
 # =========================================================================== #
@@ -1889,15 +2098,13 @@ class ConsoleCaptureSession:
         raised before the path drives anything.
         """
         for i, step in enumerate(path):
-            if step.repeat_until_max > 0 and (
-                step.expect is None or "mean_rgb" not in step.expect.hints
-            ):
+            if step.repeat_until_max > 0 and not has_real_predicate(step.expect):
                 raise ValueError(
                     f"closed-loop step '{step.name}' (#{i}) needs a mean_rgb hint "
                     "on its ExpectScreen: without a region predicate the loop "
                     "would pass the frame-is-present check and press nothing. "
-                    "Add hints={'mean_rgb': ...} (see RegionMeanVerifier) or set "
-                    "repeat_until_max=0.")
+                    "Add hints={'mean_rgb': ...} (or a 'template'; see "
+                    "RegionMeanVerifier) or set repeat_until_max=0.")
 
     def navigate(self, path: Sequence[NavStep], *,
                  verifier: Optional[ScreenVerifier] = None) -> StageResult:
@@ -2136,6 +2343,8 @@ def _build_cli():
     )
     ap.add_argument("--ip", help="Console IP (overrides N3DS_IP).")
     ap.add_argument("--captures-dir", help="Host directory for captured WAVs.")
+    ap.add_argument("--profile", default=PLAZA_PROFILE.name, choices=sorted(PROFILES),
+                    help="Sound-test profile (the title's navigation contract).")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("preflight", help="File-service + NTR health and volume re-apply.")
@@ -2143,16 +2352,20 @@ def _build_cli():
     d = sub.add_parser("deploy", help="Push a cartridge .bcsar and hash-verify it.")
     d.add_argument("bcsar")
 
-    n = sub.add_parser("navigate", help="Navigate to a sound-test track (frame-liveness-verified; screen identity checked where a step carries a mean_rgb hint).")
-    n.add_argument("--track", default="Main Theme 1", choices=sorted(PLAZA_PROFILE.tracks))
+    n = sub.add_parser("navigate", help="Navigate to a sound-test track (frame-liveness-verified; screen identity checked where a step carries a predicate).")
+    # The track names belong to the chosen --profile, so main() validates them.
+    n.add_argument("--track", default="Main Theme 1",
+                   help="Track name in the profile's list, e.g. "
+                        + ", ".join(repr(t) for t in sorted(PLAZA_PROFILE.tracks)) + ".")
 
     r = sub.add_parser("record", help="Record N passes and level-check.")
     r.add_argument("out")
     r.add_argument("--passes", type=int, default=2)
     r.add_argument("--seconds-per-pass", type=float, default=None)
-    r.add_argument("--battery", choices=sorted(PLAZA_PROFILE.seconds_per_pass),
-                   help="Battery-v2 track letter; sets the pass length from the "
-                        "profile's seconds_per_pass unless --seconds-per-pass is given.")
+    r.add_argument("--battery", default=None,
+                   help="Battery-v2 track letter (A or B for the plaza); sets the "
+                        "pass length from the profile's seconds_per_pass unless "
+                        "--seconds-per-pass is given.")
 
     v = sub.add_parser("verdict", help="console-tolerance verdict of a capture vs a render.")
     v.add_argument("capture")
@@ -2168,10 +2381,18 @@ def main(argv: Optional[list[str]] = None) -> int:
     args = ap.parse_args(argv)
 
     cfg = CaptureConfig()
+    cfg.profile = PROFILES[args.profile]
     if args.ip:
         cfg.n3ds.ip = args.ip
     if args.captures_dir:
         cfg.captures_dir = Path(args.captures_dir)
+    if args.cmd == "navigate" and args.track not in cfg.profile.tracks:
+        ap.error(f"unknown track {args.track!r} for profile {cfg.profile.name!r}; "
+                 f"known: {sorted(cfg.profile.tracks)}")
+    if args.cmd == "record" and args.battery is not None \
+            and args.battery not in cfg.profile.seconds_per_pass:
+        ap.error(f"unknown battery {args.battery!r} for profile {cfg.profile.name!r}; "
+                 f"known: {sorted(cfg.profile.seconds_per_pass)}")
 
     with ConsoleCaptureSession(cfg) as sess:
         if args.cmd == "preflight":

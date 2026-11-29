@@ -983,6 +983,225 @@ def test_engine_default_verifier_checks_mean_rgb_open_loop(tmp_path):
 
 
 # =========================================================================== #
+# The plaza predicates on REAL console frames
+# =========================================================================== #
+# tests/fixtures/real holds crops of real frames at exactly the regions the
+# predicates read (cut with frame_tool.py from frames the n3ds MCP saved on
+# 2026-11-26 and 2026-11-28; the whole frames stay out of the tree, they show the
+# owner's HOME screen). A test frame is a blank screen with the real crop pasted
+# at its region, so the predicate sees real pixels, JPEG noise included, where it
+# looks and nothing anywhere else.
+_REAL = Path(__file__).parent / "fixtures" / "real"
+
+
+def _real_frame(screen: str, region, fixture: str):
+    from PIL import Image
+
+    size = (400, 240) if screen == "top" else (320, 240)
+    img = Image.new("RGB", size, (12, 12, 12))
+    x, y = region[0], region[1]
+    img.paste(Image.open(_REAL / fixture).convert("RGB"), (x, y))
+    return img
+
+
+def _track_row(name: str):
+    return _real_frame("top", cc.PLAZA_TRACK_ROW_REGION, f"track_row__{name}.png")
+
+
+def _dark_room_row():
+    """The highlighted Dark Room row: the reference crop itself, pasted."""
+    from PIL import Image
+
+    img = Image.new("RGB", (400, 240), (12, 12, 12))
+    img.paste(Image.open(cc.REFERENCE_DIR / "track_find_mii_dark_room.png").convert("RGB"),
+              cc.PLAZA_TRACK_ROW_REGION[:2])
+    return img
+
+
+# --- the track list: a count is not proof, the highlighted title is ------------
+def test_the_dark_room_track_is_in_the_plaza_list_at_23():
+    assert cc.PLAZA_TRACKS["Find Mii - Dark Room"] == 23
+    path = plaza_path_for_track("Find Mii - Dark Room")
+    select = next(s for s in path if s.name == "select-track")
+    assert [t.buttons for t in select.taps] == [("DDOWN",)] * 23
+    assert select.expect is cc.PLAZA_TRACK_CHECKS["Find Mii - Dark Room"]
+    # the check comes before the A that plays
+    names = [s.name for s in path]
+    assert names.index("select-track") + 1 == names.index("play")
+    # the profile builds the very same path
+    prof = cc.PLAZA_PROFILE.path_for_track("Find Mii - Dark Room")
+    assert [(s.name, s.taps, s.expect) for s in prof] == [(s.name, s.taps, s.expect) for s in path]
+    # tracks without a known row keep the prose-only expectation
+    entrance = plaza_path_for_track("Main Theme 1")
+    assert "template" not in next(s for s in entrance if s.name == "select-track").expect.hints
+
+
+def test_navigate_accepts_the_dark_room_track_on_the_command_line(monkeypatch, tmp_path):
+    seen = {}
+
+    def fake_navigate(self, path, **kw):
+        seen["path"] = path
+        return cc.StageResult("navigate", True, "ok", {"checkpoints": []})
+
+    monkeypatch.setattr(cc.ConsoleCaptureSession, "navigate", fake_navigate)
+    code = cc.main(["--ip", "127.0.0.1", "navigate", "--track", "Find Mii - Dark Room"])
+    assert code == 0
+    select = next(s for s in seen["path"] if s.name == "select-track")
+    assert len(select.taps) == 23
+    with pytest.raises(SystemExit):   # an unknown track is refused, naming the known ones
+        cc.main(["--ip", "127.0.0.1", "navigate", "--track", "Nope"])
+
+
+def test_track_row_predicate_tells_dark_room_from_its_neighbours():
+    verifier = cc.RegionMeanVerifier()
+    step = NavStep("look", (), cc.PLAZA_TRACK_CHECKS["Find Mii - Dark Room"])
+    ok, note = verifier.verify(step, _dark_room_row())
+    assert ok, note
+    for neighbour in ("fight_on_heroes", "armored_fiend"):
+        ok, note = verifier.verify(step, _track_row(neighbour))
+        assert not ok and "differs from its reference picture" in note, neighbour
+    # a screen that is not the track list at all
+    from PIL import Image
+    ok, note = verifier.verify(step, Image.new("RGB", (400, 240), (255, 255, 255)))
+    assert not ok
+
+
+def test_a_wrong_row_stops_the_path_before_the_play(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    path = plaza_path_for_track("Find Mii - Dark Room")
+    tail = [s for s in path if s.name in ("select-track", "play")]
+    # one row short (the cursor is on "Fight On, Heroes!"): 23 DDOWN went out, the
+    # checkpoint fails, and the A that plays is never sent
+    sess, eye, sink = _eye_sess(tmp_path, [_track_row("fight_on_heroes")])
+    res = sess.navigate(tail)
+    assert not res.ok and res.data["failed_step"] == "select-track"
+    assert sink.press_log == [("DDOWN",)] * 23
+    assert ("A",) not in sink.press_log
+    # on the right row it goes on to play
+    sess, eye, sink = _eye_sess(tmp_path, [_dark_room_row(), _plaza_bottom_frame("quick")])
+    res = sess.navigate(tail)
+    assert res.ok, res.message
+    assert sink.press_log == [("DDOWN",)] * 23 + [("A",)]
+
+
+def test_template_predicate_reports_a_size_mismatch_and_honours_the_limit(tmp_path):
+    from PIL import Image
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (4, 4), (100, 100, 100)).save(ref)
+    exp = ExpectScreen("t", "top", region=(0, 0, 4, 4),
+                       hints={"template": str(ref), "max_mean_abs_diff": 10.0})
+    step = NavStep("look", (), exp)
+    v = cc.RegionMeanVerifier()
+    assert v.verify(step, Image.new("RGB", (8, 8), (105, 105, 105)))[0]       # diff 5 <= 10
+    ok, note = v.verify(step, Image.new("RGB", (8, 8), (120, 120, 120)))      # diff 20 > 10
+    assert not ok and "20.0 > 10" in note
+    small = ExpectScreen("t", "top", region=(0, 0, 2, 2), hints={"template": str(ref)})
+    ok, note = v.verify(NavStep("look", (), small), Image.new("RGB", (8, 8)))
+    assert not ok and "4x4" in note and "2x2" in note
+    # a closed-loop step may rest on a template alone
+    sess = ConsoleCaptureSession(_cfg(tmp_path))
+    sess._require_closed_loop_predicates(
+        [NavStep("loop", (Tap(("A",),),), exp, repeat_until_max=2)])
+
+
+# --- a frame from the MCP's get_screen ---------------------------------------
+def test_screens_from_image_splits_the_composite_the_mcp_saves():
+    from PIL import Image
+    both = Image.new("RGB", (400, 480), (0, 0, 0))
+    both.paste((255, 0, 0), (0, 0, 400, 240))        # top screen
+    both.paste((0, 0, 255), (40, 240, 360, 480))     # bottom screen, centred
+    shots = cc.screens_from_image(both)
+    assert shots["top"].size == (400, 240) and shots["bottom"].size == (320, 240)
+    assert shots["top"].getpixel((0, 0)) == (255, 0, 0)
+    assert shots["bottom"].getpixel((0, 0)) == (0, 0, 255)
+    assert shots["bottom"].getpixel((319, 239)) == (0, 0, 255)
+    assert set(cc.screens_from_image(Image.new("RGB", (400, 240)))) == {"top"}
+    assert set(cc.screens_from_image(Image.new("RGB", (320, 240)))) == {"bottom"}
+    with pytest.raises(ValueError, match="not a 3DS frame"):
+        cc.screens_from_image(Image.new("RGB", (123, 45)))
+
+
+# =========================================================================== #
+# A new title is a data entry: SoundTestProfile with its own entry steps
+# =========================================================================== #
+def _toy_profile(**kw):
+    entry = (NavStep("boot-toy", (Tap(("A",),),), ExpectScreen("toy-menu", "top"),
+                     settle_ms=0),
+             NavStep("open-sound-test", (Tap(("START",),),),
+                     ExpectScreen("toy-list", "top"), settle_ms=0))
+    return cc.SoundTestProfile(
+        name="toy", tracks={"First": 0, "Third": 2},
+        home_to_target_taps=(), seconds_per_pass={"A": 10.0},
+        entry_steps=entry, next_track_tap=Tap(("DRIGHT",), wait_ms=10),
+        play_taps=(Tap(("B",),), Tap(("A",),)),
+        stop_playback_tap=Tap(("B",),), **kw)
+
+
+def test_a_profile_with_fixed_entry_steps_builds_its_whole_path_from_data():
+    prof = _toy_profile()
+    path = prof.path_for_track("Third")
+    assert [s.name for s in path] == ["boot-toy", "open-sound-test", "select-track", "play"]
+    assert [t.buttons for t in path[2].taps] == [("DRIGHT",), ("DRIGHT",)]
+    assert [t.buttons for t in path[3].taps] == [("B",), ("A",)]
+    # the top row needs no select step
+    assert [s.name for s in prof.path_for_track("First")] == [
+        "boot-toy", "open-sound-test", "play"]
+    with pytest.raises(TypeError, match="fixed entry steps"):
+        prof.path_for_track("Third", launch_taps=())
+    with pytest.raises(KeyError):
+        prof.path_for_track("Fifth")
+
+
+def test_a_profile_track_check_becomes_the_select_checkpoint():
+    check = ExpectScreen("third-row", "top", region=(0, 0, 4, 4),
+                         hints={"mean_rgb": ((0, 255),) * 3})
+    prof = _toy_profile(track_checks={"Third": check})
+    assert next(s for s in prof.path_for_track("Third") if s.name == "select-track").expect is check
+    assert next(s for s in prof.path_for_track("First") if s.name == "play")
+
+
+def test_a_profile_with_callable_entry_gets_the_overrides():
+    seen = {}
+
+    def entry(profile, **overrides):
+        seen.update(overrides)
+        return [NavStep("go", (Tap(("A",),),), settle_ms=0)]
+
+    prof = cc.SoundTestProfile(name="called", tracks={"x": 0}, home_to_target_taps=(),
+                               seconds_per_pass={}, entry_steps=entry)
+    assert [s.name for s in prof.path_for_track("x", flavour=3)] == ["go", "play"]
+    assert seen == {"flavour": 3}
+
+
+def test_a_toy_profile_navigates_end_to_end(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    prof = _toy_profile()
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
+    res = sess.navigate(prof.path_for_track("Third"))
+    assert res.ok, res.message
+    assert sink.press_log == [("A",), ("START",), ("DRIGHT",), ("DRIGHT",), ("B",), ("A",)]
+
+
+def test_a_registered_profile_is_selectable_by_name_on_the_command_line(tmp_path, monkeypatch):
+    assert cc.PROFILES[cc.PLAZA_PROFILE.name] is cc.PLAZA_PROFILE   # the default
+    monkeypatch.setitem(cc.PROFILES, "toy", _toy_profile())
+    seen = {}
+
+    def fake_navigate(self, path, **kw):
+        seen["path"] = path
+        return cc.StageResult("navigate", True, "ok", {"checkpoints": []})
+
+    monkeypatch.setattr(cc.ConsoleCaptureSession, "navigate", fake_navigate)
+    argv = ["--ip", "127.0.0.1"]
+    assert cc.main(argv + ["--profile", "toy", "navigate", "--track", "Third"]) == 0
+    assert [s.name for s in seen["path"]] == ["boot-toy", "open-sound-test",
+                                               "select-track", "play"]
+    # the track names belong to the profile: the plaza's are not the toy's
+    with pytest.raises(SystemExit):
+        cc.main(argv + ["--profile", "toy", "navigate", "--track", "Main Theme 1"])
+
+
+# =========================================================================== #
 # Stage 4: record (level assertion inline)
 # =========================================================================== #
 def test_record_good_passes_and_uses_correct_seconds(tmp_path):

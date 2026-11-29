@@ -61,7 +61,9 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   The HOME layout is **user-mutable** (tiles move as software is added/removed),
   so the DRIGHT count is best-effort — the top-screen **plaza-banner checkpoint
   is the real guard**, and a wrong count fails there loudly rather than
-  launching the wrong tile. The checkpoint fires *before* the launching A. Fresh
+  launching the wrong tile. The checkpoint fires *before* the launching A.
+  (Today that checkpoint is prose-only — it proves a frame arrived, not that
+  the banner is the plaza's; see the follow-ups.) Fresh
   launch: splash + "Please wait" (~11 s) → "Careful!" modal ("Play"
   preselected) → a **title card**, then the **announcement cards** (ONE `A`
   each; the count varies per launch, so no fixed press list can know it — an
@@ -101,9 +103,26 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
 - **Music Player**: press `Y` ("Switch Icons") to swap the bottom grid from
   StreetPass GAMES to plaza FEATURES — the games grid never contains it —
   then touch (52, 172) (row 3 col 1, the music note): touching a tile selects
-  + names it on the top screen *without* launching; `A` opens it. Track list:
-  Entrance / **Main Theme 1 = battery A** (1× DDOWN) / ...; battery B shows as
-  "Find Mii - Dark Room" (DDOWN count not yet walked).
+  + names it on the top screen *without* launching; `A` opens it.
+- **Track list and the DDOWN counts** (walked and read on the console
+  2026-11-28; the cursor starts on Entrance; `PLAZA_TRACKS`): Entrance 0,
+  **Main Theme 1 = battery A** 1, Main Theme 2 2, … Main Theme 6, ???,
+  Salesbunny, StreetPass Birthdays, VIP Room, Puzzle Swap ×4, then the Find Mii
+  tracks (Title, Palace Theme, Kidnapped!, Captive Mii, Venture Forth, To
+  Battle Heroes!, Current Results, Fight On Heroes!), and **"Find Mii - Dark
+  Room" = battery B at 23**, then Armored Fiend, Ultimate Ghost. At the
+  harness's own timing (80 ms hold, 300 ms wait) 22 presses landed on "Fight On,
+  Heroes!" and 23 on "Dark Room", twice. The July count of 22 was wrong, and
+  no count is proof (two short walks that day moved two rows further than the
+  presses sent), so `PLAZA_TRACK_CHECKS` gives Dark Room a **real checkpoint on
+  the highlighted row** — `RegionMeanVerifier`'s `template` predicate against
+  `reference/track_find_mii_dark_room.png`, a crop of a real frame — verified
+  BEFORE the A that plays: one row off stops the path with the track unplayed.
+  Measured on four real frames, the same row twice differs by 0.0 and two
+  different rows by 17–23 (mean per-channel absolute difference), against a
+  limit of 6. The first three rows sit in the first screen of the list, where
+  the highlight is elsewhere; they keep the count only.
+  `navigate --track "Find Mii - Dark Room"` takes it.
 - **Start-state contract (v0)**: HOME menu with **no suspended software**.
   Close suspended software with HOME → `X` → `A`. Resuming a suspended plaza
   skips the splash/modals, which the encoded path does not model.
@@ -164,13 +183,26 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   there are unverified), so a step must set **`menu_leak_safe=True`** before this
   eye may run at its position; (c) it drives the *shared* 4951 reader, so it
   relocates the single-bind exclusivity off NTR rather than removing it.
-- **Sound-test profile (`SoundTestProfile`)**: everything true of the plaza but
-  not of sound tests in general — the track→DDOWN map, the HOME→target tap
-  prefix, the stop tap (`A` stops is a *plaza* law), the per-battery loop
-  lengths — lives in `cfg.profile`. `PLAZA_PROFILE` is the default and the only
-  profile that exists; it reproduces the pre-profile behavior exactly. Don't add
-  other titles' profiles speculatively — fill one in only when its walk is
-  actually verified on hardware.
+- **Sound-test profile (`SoundTestProfile`)**: everything true of one title's
+  sound test lives in a profile, as data, so a new title is one more instance
+  and no change to the navigation code. A path is three parts and the profile
+  supplies each: `entry_steps` (start state → the track list showing: a plain
+  list of `NavStep`s for a title whose way in is fixed, or a callable for one
+  that depends on settings — the plaza's, `plaza_profile_entry`, reads the
+  HOME→launch prefix, the modal-clear mode and the music-player touch), the
+  track select (`tracks` name → presses of `next_track_tap`, plus optional
+  `track_checks` giving a track a real checkpoint on its highlighted row), and
+  the play (`play_taps`, `playing_expect`). `stop_playback_tap` (`A` stops is
+  a *plaza* law; None = no single-tap stop) and `seconds_per_pass` complete it.
+  Register it in `PROFILES` and select it with `--profile NAME` (the track and
+  battery names are validated against the chosen profile). `cfg.profile` is
+  what `stop_playback()` and the CLI read. `PLAZA_PROFILE` is the default and
+  the only real one; it builds exactly the steps the pre-profile code did. The
+  plaza-specific steps (the card clear, the view toggle, the grid switch) are
+  the plaza's `entry_steps`, not part of the generic path. Don't add other
+  titles' profiles speculatively — fill one in only when its walk is actually
+  verified on hardware. `frame_tool.py` measures and crops real frames for the
+  predicates a new profile needs.
 
 ## The exact ffmpeg command
 
@@ -211,6 +243,7 @@ Thin CLI:
 python console_capture.py --ip 192.168.0.71 preflight
 python console_capture.py deploy path\to\MeetSound.bcsar
 python console_capture.py navigate --track "Main Theme 1"
+python console_capture.py navigate --track "Find Mii - Dark Room"        # battery B
 python console_capture.py record BATTERY_A.wav --passes 2 --seconds-per-pass 36.1
 python console_capture.py verdict capture.wav render.wav
 python console_capture.py ab --passes 1
@@ -245,24 +278,34 @@ NTR default, per-step opt-in, unknown-source error), the **`SoundTestProfile`**
 (plaza path reproduced byte-for-byte, constant composition, config default,
 stop-tap send, no-stop-tap no-op), the volume walk (happy / arbitrary start /
 close-on-failure / step law / screen parse), the verdict exit-code mapping, and
-the NTR on/off perturbation A/B. **59 tests.**
+the NTR on/off perturbation A/B. Added with #23: the **title checkpoint** on the Dark Room row (a neighbouring
+row stops the path before the play), the `template` predicate,
+`screens_from_image`, and `SoundTestProfile` as data (a toy title with fixed
+entry steps, selected by `--profile`). `N3DS_MCP_ROOT` is no longer needed
+under a git worktree.
+**73 tests.**
 
 ## Open follow-ups
 
 - **Screen-verification predicates — reference data.** The engine default
   verifier (`RegionMeanVerifier` wrapping `AcceptingVerifier`) asserts a frame
   arrived at each checkpoint and identity-checks the steps that carry a
-  `mean_rgb` hint. `plaza-main` is the first (measured 2026-11-26; see the
-  closed-loop card clear above) — it is what made the variable card boundary
-  navigable closed-loop. The remaining plaza `ExpectScreen`s still carry
-  prose-only `note`s, no `mean_rgb`. **Needs console** to capture reference
-  frames for them (e.g. the features grid, the track list, the playing state).
+  `mean_rgb` or `template` hint. `plaza-main` (measured 2026-11-26; see the
+  closed-loop card clear above) made the variable card boundary navigable
+  closed-loop; the Dark Room row is the first `template` predicate. The
+  remaining plaza `ExpectScreen`s still carry prose-only `note`s. **Needs
+  console** to capture reference frames for them (e.g. the features grid, the
+  playing state), cut with `frame_tool.py`.
   The `"rosalina-screenshot"` eye and the offline `ScreenSource` seam
   prerequisite are **done**.
-- **Battery B's DDOWN count** in the plaza track list. The existing counts were
-  read with session eyes, not verified by tooling; fill B's in the same way on
-  its next capture, ideally with a screen checkpoint on the highlighted row.
-  **Needs console.**
+- **The `select-plaza-tile` checkpoint is prose-only** (it proves a frame
+  arrived, not that the top screen shows the plaza's banner), although the
+  notes above call it the real guard against a wrong DRIGHT count. The banner
+  is the tile's own art, so a `template` predicate on a crop of it (taken with
+  `frame_tool.py`) would make the claim true.
+- **The other track rows.** Main Theme 1 and 2 and Entrance keep the count
+  only (the highlight is not on the fixed row there); the rest of the list has
+  no row references. Only battery B has a title checkpoint.
 
 ## Notes
 

@@ -10,7 +10,8 @@ Makes three trees importable without installing anything:
 Run these tests with the n3ds-mcp venv Python (pytest + Pillow + mcp + n3ds_mcp),
 e.g.  E:\\GitHub\\3ds-mcp\\.venv\\Scripts\\python.exe -m pytest tools/console-capture/tests
 The n3ds-mcp checkout is found via N3DS_MCP_ROOT or the conventional sibling
-``../3ds-mcp`` next to this repo.
+``3ds-mcp`` next to this repo (or next to any ancestor of it, so a worktree
+under ``caesar\\.claude\\worktrees`` finds it too).
 """
 
 from __future__ import annotations
@@ -28,7 +29,15 @@ def _n3ds_root() -> Path:
     env = os.environ.get("N3DS_MCP_ROOT")
     if env:
         return Path(env)
-    return _REPO_ROOT.parent / "3ds-mcp"            # E:\GitHub\3ds-mcp
+    # The conventional sibling checkout (E:\GitHub\3ds-mcp next to
+    # E:\GitHub\caesar). A git worktree lives deeper
+    # (caesar\.claude\worktrees\<name>), so look beside every ancestor, nearest
+    # first, rather than only beside the repo root.
+    for parent in _REPO_ROOT.parents:
+        cand = parent / "3ds-mcp"
+        if (cand / "src").is_dir():
+            return cand
+    return _REPO_ROOT.parent / "3ds-mcp"
 
 
 _N3DS = _n3ds_root()
