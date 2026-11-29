@@ -172,8 +172,21 @@ namespace
 				return;
 			}
 
+			// A wave lies inside the wave archive's FILE payload. Cwar lifts each
+			// record in 32 bits, so a damaged offset word can wrap back into the
+			// archive's own header (even onto its own, already-seen offset); a record
+			// outside the payload is reported as damage, never dedup'd or skipped.
+			uint64_t payloadStart = static_cast<uint64_t>(war.FileSpanOffset) + 8;
+			uint64_t payloadEnd   = min<uint64_t>(static_cast<uint64_t>(war.FileSpanOffset) + war.FileSpanLength, length);
+
 			for (const CwarCwav& record : war.CwavRecords)
 			{
+				if (record.Offset < payloadStart || static_cast<uint64_t>(record.Offset) + record.Length > payloadEnd)
+				{
+					out.push_back({ "BCWAV", "CWAR:" + to_string(archiveOffset), csar.Data + csar.Length, record.Length ? record.Length : 1, archiveOffset });
+					continue;
+				}
+
 				uint64_t waveOffset = static_cast<uint64_t>(archiveOffset) + record.Offset;
 
 				// A sum past 32 bits is a damaged record: keep it (it reports DAMAGED) rather
@@ -269,20 +282,23 @@ namespace
 						continue;
 					}
 
-					// gf.Offset is relative to the group blob; lift it to an
-					// archive offset so the dedup collapses it against the same
-					// file's top-level FILE entry.
-					uint64_t archOff64 = static_cast<uint64_t>(file.Offset) + gf.Offset;
+					// The record's offset is relative to the group's FILE body; lift
+					// it to an archive offset so the dedup collapses it against the
+					// same file's top-level FILE entry. Summed here in 64 bits from
+					// the raw word (gf.Offset is Cgrp's own 32-bit sum, which wraps).
+					uint64_t inGroup   = static_cast<uint64_t>(group.FileOffset) + 8 + gf.RawOffset;
+					uint64_t archOff64 = static_cast<uint64_t>(file.Offset) + inGroup;
 					uint64_t at = min<uint64_t>(archOff64, static_cast<uint64_t>(csar.Length));
 
-					// A record whose file header is not inside the archive (a sum
-					// past 32 bits, or fewer than a header's 16 bytes left) is a
-					// damaged group: report it as a BCGRP unit that cannot be read,
-					// so it holds the exit, instead of dedup'ing a wrapped key or
-					// letting the header read throw away the group's other files.
-					if (archOff64 > UINT32_MAX || csar.Length - at < 16)
+					// A record whose file does not lie inside its own group, or whose
+					// header is not inside the archive, is a damaged group. It is
+					// reported as a BCGRP unit with no readable bytes (a span at the
+					// archive's end), so it holds the exit, instead of dedup'ing a
+					// wrapped key, verifying some other child in its place, or letting
+					// the header read throw away the group's other files.
+					if (inGroup + gf.Length > len || archOff64 > UINT32_MAX || csar.Length - at < 16)
 					{
-						out.push_back({ "BCGRP", "CGRP:" + to_string(gf.Id), csar.Data + at, 16, static_cast<uint32_t>(at) });
+						out.push_back({ "BCGRP", "CGRP:" + to_string(gf.Id), csar.Data + csar.Length, 16, static_cast<uint32_t>(at) });
 						continue;
 					}
 
@@ -491,6 +507,7 @@ namespace
 		}
 
 		map<string, FormatTally> tallies;
+		int damaged = 0; // spans past the archive, of any format: they hold the exit
 
 		// Verify one unit: copy the source span out (the compare is ALWAYS against
 		// this copy, never the live buffer), have the serialiser rebuild it with its
@@ -506,6 +523,7 @@ namespace
 			if (!spanInArchive(csar, data, length))
 			{
 				++t.skipped;
+				++damaged;
 
 				cout << "DAMAGED\t" << archivePath << "\t" << format
 					<< "\toffset=0x" << hex << (data - csar.Data) << dec
@@ -627,7 +645,7 @@ namespace
 		{
 			return ExitMismatch;
 		}
-		if (deepSkipped > 0)
+		if (deepSkipped > 0 || damaged > 0)
 		{
 			cout << "HARNESS\t" << archivePath << "\tpartial: " << deepSkipped
 				<< " deep child(ren) SKIPPED (a deep format failed to re-serialise)\n";

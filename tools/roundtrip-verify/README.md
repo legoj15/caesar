@@ -18,8 +18,9 @@ Every deep format serialises byte-identically over the whole corpus, each unit
 compared after its source buffer was poisoned (see "Poisoning" below); the
 counts are in docs/HISTORY.md (#16). The one opaque child is BCWSD (CWSD is not
 parsed yet, issue #6); it reports SKIPPED **informationally** and does not hold
-an archive short of a pass. A child of unknown magic, or a group record whose
-file header lies outside the archive, is damage and does (exit 2). Regions the models do not name are written as zero,
+an archive short of a pass. A child of unknown magic, a group or wave record
+that points outside its own container, or any span past the archive (BCWSD
+included) is damage and does (exit 2). Regions the models do not name are written as zero,
 which holds over the corpus; a nonzero one shows as a MISMATCH, never a pass.
 
 The wave formats never re-encode: CWAV's DSP-ADPCM and IMA-ADPCM payloads (and
@@ -42,7 +43,7 @@ the archive buffer itself, so it is verified last. The converter never calls
 
 Each `VERIFY` line carries `poisoned=<n>`; `n` must equal matched + mismatched
 for every format, and this script refuses a verdict (exit 2, "NOT PROVEN") where
-it does not (exit 1 instead when the archive also mismatches), so a harness regression that silently skipped the poison cannot
+it does not (exit 1 instead when the run also has a mismatch), so a harness regression that silently skipped the poison cannot
 read as a pass. `-SelfTest` also runs a control serialiser that returns its
 input: it must match unpoisoned and must not once poisoned.
 
