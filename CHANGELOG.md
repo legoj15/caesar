@@ -47,13 +47,14 @@ House rules:
   input file, if an earlier input already wrote there, or if any input of the run
   lies anywhere inside it, even one no output name could collide with: the
   folder of a loose wave archive or group, and an archive's whole output folder,
-  which is claimed before it is extracted (the archive itself may lie directly in
-  that folder, since it writes only its `.log` and sub-folders beside itself;
-  an archive's files are not claimed one by one, only its folder and its `.log`,
+  which is claimed before it is extracted (a `.bcsar` may itself lie directly in
+  that folder: nothing it writes directly there is a `.bcsar` (its `.log`, its
+  groups' `.bcgrp` dumps and their sequences, a nameless child's dump); an archive's files are not claimed one by one, only its folder and its `.log`,
   so a hard link planted inside an archive's folder is not detected). A refused input fails with one `MESSAGE` line naming
   the path (`refusing to write ...`), the first input's output stays, later
   inputs still run, and the exit code is 1 at the end. So no loose file's output
-  lands on an input, no archive is extracted into a folder that holds one, and no
+  lands on an input, no archive is extracted into a folder that holds another
+  input, and no
   input's output replaces another's.
   Output impact for archives: every run of one archive is output-identical,
   console included (also when it is re-extracted into the folder it lies in);

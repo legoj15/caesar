@@ -175,8 +175,9 @@ int main(int argc, char* argv[])
 					// written over), or an earlier input already wrote there; and a later
 					// loose input that would write into it is refused in turn.
 					// The archive itself may lie directly in that folder (re-extracted
-					// where it sits): it never writes a file of its own name there, only
-					// its .log, which is claimed as a file.
+					// where it sits) when it is a .bcsar: nothing it writes directly in
+					// the folder is one (its .log, claimed here as a file; its groups'
+					// .bcgrp dumps and their .bcseq/.mid; a nameless child's dump).
 					std::filesystem::path archiveFile(argv[i]);
 					std::filesystem::path archiveDir = Csar::OutputFolder(argv[i], outputDir);
 					claims.ClaimFolder(archiveDir, &archiveFile);

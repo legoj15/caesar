@@ -92,7 +92,8 @@ written out as it is and reported, not converted.
 
 caesar checks the files you give it against each other. It will not write a
 loose file's output over one of them (or over a second name for one), and will
-not extract an archive into a folder that holds one of them. If two of them
+not extract an archive into a folder that holds another of them (an archive
+already sitting in its own output folder is fine). If two of them
 would write to the same place, such as two files of one name with `-o`, the
 second is skipped with a message and the exit code is 1; the first one's output
 stays.

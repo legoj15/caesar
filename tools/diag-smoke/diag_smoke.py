@@ -1366,8 +1366,21 @@ def inputs_a_loose_input_in_an_archives_folder_then_the_archive():
 
 def inputs_archive_in_its_own_folder():
     # game.bcsar already lies in out/game/, the folder it extracts into: it writes
-    # only its .log and sub-folders beside itself, so the run must go ahead.
+    # nothing that is a .bcsar beside itself, so the run must go ahead.
     return [("out/game/game.bcsar", build_archive(direct_war=True)[0])]
+
+
+def inputs_archive_in_its_own_folder_with_another_input():
+    # The archive's own exemption covers the archive only: a second input in the
+    # same folder still refuses the extraction.
+    return [("out/game/game.bcsar", build_archive(direct_war=True)[0]),
+            ("out/game/other.bcwav", build_cwav_pcm8(PCM8_B))]
+
+
+def inputs_non_bcsar_archive_in_its_own_folder():
+    # An archive named game.bcgrp in out/game/: its group dumps land directly in
+    # that folder under .bcgrp names, so only a .bcsar is exempt and this refuses.
+    return [("out/game/game.bcgrp", build_archive(direct_war=True)[0])]
 
 
 def check_both(*checks):
@@ -1623,6 +1636,15 @@ CASES = [
          check=check_both(check_unchanged("game/game.bcsar", build_archive(direct_war=True)[0]),
                           check_has_types(".bcwar", ".bcwav", ".log")),
          inputs=inputs_archive_in_its_own_folder),
+    Case("standalone-archive-in-its-own-folder-beside-another-input", "an archive in its own folder beside a second input: refused, both intact",
+         None, 1, r"refusing to write into", None,
+         check=check_both(check_unchanged("game/game.bcsar", build_archive(direct_war=True)[0]),
+                          check_unchanged("game/other.bcwav", build_cwav_pcm8(PCM8_B))),
+         inputs=inputs_archive_in_its_own_folder_with_another_input),
+    Case("standalone-non-bcsar-archive-in-its-own-folder", "an archive not named .bcsar in its own folder: refused, archive intact",
+         None, 1, r"refusing to write into", None,
+         check=check_unchanged("game/game.bcgrp", build_archive(direct_war=True)[0]),
+         inputs=inputs_non_bcsar_archive_in_its_own_folder),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",

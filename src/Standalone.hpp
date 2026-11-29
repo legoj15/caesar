@@ -39,7 +39,8 @@ enum class ChildKind
 //
 // An archive claims its output folder as a whole, from main, before it is
 // extracted (ClaimFolder); its files are not claimed one by one. So an archive
-// is refused when an input of the run lies anywhere in its folder, and a loose
+// is refused when an input of the run lies anywhere in its folder (other than a
+// .bcsar archive lying directly in its own folder, see ClaimFolder), and a loose
 // input is refused when it would write into a folder an archive (or another
 // loose input) already claimed; what an archive writes inside its own folder is
 // otherwise unchecked.
@@ -62,12 +63,14 @@ public:
 	// into a/, where a.bcwar's folder is a/a), because a folder that holds one of
 	// the run's inputs is not one the run should be writing into.
 	//
-	// `owner` is the input whose folder this is, when that input may sit directly
-	// in it: an archive re-extracted where it lies (`caesar -o out out/game/game.bcsar`)
-	// writes only its .log and sub-folders beside itself, never a file of its own
-	// name, so it does not count against its own folder (the caller claims the .log
-	// with ClaimFile). A loose wave archive or group passes no owner: its waves and
-	// copies take names an input can carry.
+	// `owner` is the archive whose folder this is: an archive re-extracted where it
+	// lies (`caesar -o out out/game/game.bcsar`) does not count against its own
+	// folder, provided its canonical path lies directly in the folder and ends in
+	// .bcsar. Nothing an archive writes directly in its folder is a .bcsar: its
+	// .log (the caller claims it with ClaimFile), its groups' .bcgrp dumps and
+	// their .bcseq/.mid, and a nameless child's .bcwar/.bcbnk dump. A loose
+	// wave archive or group passes no owner: its waves and copies take names an
+	// input can carry.
 	void ClaimFolder(const std::filesystem::path& folder, const std::filesystem::path* owner = nullptr);
 
 private:
@@ -78,6 +81,9 @@ private:
 	bool IsInputByIdentity(const std::filesystem::path& path) const;
 
 	std::set<std::string> InputFiles;
+	// The first path registered under each key, to tell a repeated input from a
+	// different file whose key folds to the same one.
+	std::map<std::string, std::filesystem::path> FirstInputByKey;
 	// How many distinct inputs lie (at any depth) inside each folder.
 	std::map<std::string, std::size_t> InputFolders;
 	std::set<std::string> Written;

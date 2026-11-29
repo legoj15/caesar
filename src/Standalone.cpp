@@ -97,11 +97,7 @@ void OutputClaims::AddInput(const string& fileName)
 	path file(fileName);
 	string key = KeyOf(file);
 
-	// An input named twice is one input: it is sized and its folders counted once.
-	if (!InputFiles.insert(key).second)
-	{
-		return;
-	}
+	auto first = FirstInputByKey.emplace(key, file);
 
 	// What IsInputByIdentity compares by, taken now, before any output is written.
 	// An input that cannot be sized (it does not exist) has no identity to match.
@@ -115,6 +111,22 @@ void OutputClaims::AddInput(const string& fileName)
 		if (!ec)
 		{
 			InputsByStamp[make_pair(size, time)].push_back(file);
+		}
+	}
+
+	InputFiles.insert(key);
+
+	// An input named twice is one input, its folders counted once. A second name
+	// with the same key that is NOT the same file (two names differing only in
+	// case, in a case-sensitive folder of a case-folding platform) is another
+	// input and is counted.
+	if (!first.second)
+	{
+		ec.clear();
+
+		if (equivalent(file, first.first->second, ec) || ec)
+		{
+			return;
 		}
 	}
 
@@ -196,7 +208,29 @@ void OutputClaims::ClaimFolder(const path& folder, const path* owner)
 	}
 
 	auto inside = InputFolders.find(key);
-	size_t allowed = (owner != nullptr && KeyOf(owner->parent_path()) == key) ? 1 : 0;
+	// The owner is exempt only when its own (canonical) key lies directly in the
+	// folder, so the input counted there is the owner itself and not another one
+	// reached through a link, and only when it is a .bcsar: nothing an archive
+	// writes directly into its folder carries that extension (its .log, its
+	// groups' .bcgrp dumps and their sequences, a nameless child's dump).
+	size_t allowed = 0;
+
+	if (owner != nullptr)
+	{
+		string ownerKey = KeyOf(*owner);
+		size_t cut = ownerKey.rfind('/');
+		string extension = owner->extension().string();
+
+		for (char& c : extension)
+		{
+			c = static_cast<char>(tolower(static_cast<unsigned char>(c)));
+		}
+
+		if (cut != string::npos && ownerKey.compare(0, cut, key) == 0 && cut == key.size() && extension == ".bcsar")
+		{
+			allowed = 1;
+		}
+	}
 
 	if (inside != InputFolders.end() && inside->second > allowed)
 	{
