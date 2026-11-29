@@ -314,8 +314,14 @@ IMA_EXPECTED_PCM = bytes.fromhex(
 CSEQ_CLEAN = bytes([0x3C, 0x64, 0x18, 0x3E, 0x64, 0x18, 0x80, 0x18, 0xFF])
 CSEQ_WITH_HOLD = bytes([0x3C, 0x64, 0x18, 0x3E, 0x64, 0x18, 0xB1, 0x00, 0xFF])
 
+# A two-entry shared bank: the first entry (offset 0) plays key 60 and ends at
+# its Fin, the second (offset 4, where its label points) plays key 65 and ends
+# at its own. Nine bytes, so the DATA block's zero padding parses as whole
+# three-byte phantom notes.
+CSEQ_TWO_ENTRIES = bytes([0x3C, 0x64, 0x18, 0xFF, 0x41, 0x64, 0x18, 0xFF, 0xFF])
 
-def build_cseq(commands=CSEQ_CLEAN, labl_length=None, label_entries=1):
+
+def build_cseq(commands=CSEQ_CLEAN, labl_length=None, label_entries=1, labels=None):
     # Cseq::Parse: a 0x40-byte header (magic, BOM, header length, version, the
     # whole-file length Assert'ed against the span, block count 2, the 0x5000
     # DATA and 0x5001 LABL placements), the DATA section, then the LABL section.
@@ -324,7 +330,9 @@ def build_cseq(commands=CSEQ_CLEAN, labl_length=None, label_entries=1):
     # in the section's own word, so the two agree and the Assert holds: the bytes
     # on disk stay the real ones, only what the file claims about them changes.
     # `label_entries` is the number of entries in the label table; they all point
-    # at the one record.
+    # at the one record. `labels` (when given) replaces that shape: a list of
+    # (name, target) pairs, one record and one entry each, the target a
+    # DATA+8-relative command offset.
     if len(commands) % 3 != 0:
         raise HarnessError("a sequence's command list must be a multiple of three bytes")
 
@@ -345,12 +353,34 @@ def build_cseq(commands=CSEQ_CLEAN, labl_length=None, label_entries=1):
     # to DATA + 8, the name length, the name and zero fill to a 4-byte boundary).
     labl = bytearray(b"LABL")
     labl += u32(0)  # block length, patched after padding
-    labl += u32(label_entries)
 
-    for _ in range(label_entries):
-        labl += u32(0x5100) + u32(4 + 8 * label_entries)
+    if labels is None:
+        # The shared-record shape: every entry points at the one "main" record.
+        labl += u32(label_entries)
 
-    labl += u32(0x1F00) + u32(0) + u32(4) + b"main" + b"\0" * 4
+        for _ in range(label_entries):
+            labl += u32(0x5100) + u32(4 + 8 * label_entries)
+
+        labl += u32(0x1F00) + u32(0) + u32(4) + b"main" + b"\0" * 4
+    else:
+        labl += u32(len(labels))
+
+        # The records first, so each entry's offset is known: the count word,
+        # then eight bytes of entry, then the records in the order listed.
+        records = bytearray()
+        record_at = []
+
+        for name, target in labels:
+            name = name.encode("ascii") if isinstance(name, str) else bytes(name)
+            record_at.append(4 + 8 * len(labels) + len(records))
+            records += u32(0x1F00) + u32(target) + u32(len(name)) + name
+            records += b"\0" * (4 - len(name) % 4)
+
+        for offset in record_at:
+            labl += u32(0x5100) + u32(offset)
+
+        labl += records
+
     pad32(labl)
     labl_real = len(labl)
     labl[4:8] = u32(labl_real if labl_length is None else labl_length)
@@ -1607,8 +1637,26 @@ def build_standalone_cwar():
 
 
 def build_standalone_cseq():
-    # ExtractChild -> Cseq::Parse/Export from the top of the data, no bank.
+    # ExtractChild -> Cseq::Parse once, Export per label: this bank's one label
+    # names offset 0, so the one .mid goes under the folder named for the input
+    # and is named for the label.
     return build_cseq()
+
+
+def build_standalone_cseq_no_labels():
+    # The same single-entry sequence with an empty label table: no label names an
+    # entry point, so the file keeps the one <stem>.mid from the top of the data.
+    # An empty `labels` (rather than label_entries=0) leaves the section zero
+    # filled past its count word, which is what Cseq::Serialize writes back.
+    return build_cseq(labels=[])
+
+
+def build_standalone_cseq_two_entries():
+    # A shared bank of two entries, its two labels naming two offsets that play
+    # different notes (key 60 at offset 0, key 65 at offset 4). Each entry
+    # converts from its own label's offset into its own .mid, named for the
+    # label, under the folder named for the input.
+    return build_cseq(CSEQ_TWO_ENTRIES, labels=[("first", 0), ("second", 4)])
 
 
 def build_standalone_cbnk_empty():
@@ -1767,6 +1815,70 @@ def read_wav_pcm(path):
                 handle.readframes(handle.getnframes()))
 
 
+def read_first_midi_note(path):
+    """The key of the first note-on in a .mid, or None when it holds no note.
+
+    Walks the MTrk chunks of a standard MIDI file, delta times and running
+    status included, so no third-party reader is needed: enough of the format to
+    tell whether two .mid files start on different notes.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+
+    if len(data) < 14 or data[:4] != b"MThd":
+        return None
+
+    def varlen(at, end):
+        value = 0
+        while at < end:
+            byte = data[at]
+            at += 1
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                break
+        return value, at
+
+    pos = 14   # the header chunk is always six bytes of content
+
+    while pos + 8 <= len(data) and data[pos:pos + 4] == b"MTrk":
+        length = int.from_bytes(data[pos + 4:pos + 8], "big")
+        at, end = pos + 8, min(pos + 8 + length, len(data))
+        running = 0
+
+        while at < end:
+            _, at = varlen(at, end)                       # the delta time
+            if at >= end:
+                break
+
+            status = data[at]
+            if status < 0x80:
+                if running == 0:
+                    break                                  # no status to reuse
+                status = running
+            else:
+                at += 1
+                if status < 0xF0:
+                    running = status
+
+            if status in (0xFF, 0xF0, 0xF7):              # meta and sysex
+                if status == 0xFF:
+                    at += 1                                # the meta type byte
+                payload, at = varlen(at, end)
+                at += payload
+                continue
+
+            size = 1 if (status & 0xF0) in (0xC0, 0xD0) else 2
+
+            if (status & 0xF0) == 0x90 and at + 1 < end and data[at + 1] > 0:
+                return data[at]
+
+            at += size
+
+        pos = end
+
+    return None
+
+
 def check_ima_pcm(out_dir, stem):
     wav = os.path.join(out_dir, stem + ".wav")
     if not os.path.isfile(wav):
@@ -1839,6 +1951,30 @@ def check_wave_pcm(relative, samples, then=None):
         if pcm != pcm8_decoded(samples):
             return "%s holds the wrong wave (a later input replaced the first)" % relative
         return check_written(*(then or ()))(out_dir, stem) if then else None
+    return check
+
+
+def check_standalone_cseq_entries(*labels):
+    """A check that a loose multi-entry .bcseq wrote one .mid per label under the
+    folder named for the input, and that the entries converted apart: each label
+    names its own entry point, so each .mid starts on its own note."""
+    def check(out_dir, stem):
+        missing = [label for label in labels
+                   if not os.path.isfile(os.path.join(out_dir, stem, label + ".mid"))]
+        if missing:
+            return "not written under %s/: %s" % (stem, ", ".join(m + ".mid" for m in missing))
+
+        notes = {}
+        for label in labels:
+            note = read_first_midi_note(os.path.join(out_dir, stem, label + ".mid"))
+            if note is None:
+                return "%s/%s.mid holds no note" % (stem, label)
+            notes[label] = note
+
+        if len(set(notes.values())) != len(labels):
+            return "the entries' first notes are not distinct (%s), so they did not convert apart" % ", ".join(
+                "%s=%d" % (label, notes[label]) for label in labels)
+        return None
     return check
 
 
@@ -1946,9 +2082,15 @@ CASES = [
     Case("standalone-cwar", "a loose .bcwar's waves are written into a folder named for it",
          build_standalone_cwar, 0, r"\S", r"ERROR IN",
          ext=".bcwar", check=check_has_types(".bcwav", ".wav")),
-    Case("standalone-cseq", "a loose .bcseq converts to a .mid under -o",
+    Case("standalone-cseq", "a loose one-label .bcseq converts to the .mid its label names, under a folder named for it",
          build_standalone_cseq, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_written("{stem}/main.mid")),
+    Case("standalone-cseq-no-labels", "a loose .bcseq with no labels keeps the one .mid beside it, from the top of the data",
+         build_standalone_cseq_no_labels, 0, r"\S", r"ERROR IN",
          ext=".bcseq", check=check_written("{stem}.mid")),
+    Case("standalone-cseq-two-entries", "a loose two-entry .bcseq writes one .mid per label, each entry starting on its own note",
+         build_standalone_cseq_two_entries, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_standalone_cseq_entries("first", "second")),
     Case("standalone-cbnk-empty", "a loose .bcbnk that names no sample converts to a .sf2",
          build_standalone_cbnk_empty, 0, r"\S", r"ERROR IN",
          ext=".bcbnk", check=check_written("{stem}.sf2")),

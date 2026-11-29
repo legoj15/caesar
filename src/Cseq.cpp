@@ -2767,7 +2767,7 @@ namespace
 	}
 }
 
-bool Cseq::Export(uint32_t startOffset, uint32_t allocMask, const SeqVoiceBinding* voices)
+bool Cseq::Export(uint32_t startOffset, uint32_t allocMask, const SeqVoiceBinding* voices, const string* outPath)
 {
 	// Nothing here reads through the context; the scope keeps a read added later
 	// held to this sequence's own buffer.
@@ -2915,7 +2915,10 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask, const SeqVoiceBindin
 		sink.openGone(pos);
 	}
 
-	sink.write(FileName.substr(0, FileName.length() - 5).append("mid"));
+	// The .mid goes beside FileName (the .bcseq path, minus "bcseq" plus "mid")
+	// unless this entry's own path was handed in: a loose multi-entry bank writes
+	// one .mid per label, each named for the label and not for the file.
+	sink.write((outPath != nullptr) ? *outPath : FileName.substr(0, FileName.length() - 5).append("mid"));
 
 	return true;
 }

@@ -106,9 +106,15 @@ ChildKind SniffChild(const std::string& fileName);
 // Where the outputs land: outputDir is the folder they go in, or the input's own
 // folder when empty (the -o rule, applied to a file instead of an archive).
 //   CWAV  <dir>/<name>.wav
-//   CSEQ  <dir>/<name>.mid, from the top of the sequence data with no bank
+//   CSEQ  <dir>/<name>.mid from the top of the sequence data with no bank
 //         binding (the same as a group-resident sequence: a note of length 0
-//         is told nothing about its bank, see Cgrp::Export).
+//         is told nothing about its bank, see Cgrp::Export), for a file whose
+//         LABL section names no entry point. A file with labels is a shared
+//         sequence bank: one <dir>/<name>/<label>.mid per distinct label
+//         target, each converted from that offset, the label made safe as an
+//         archive names a sequence (TypedName "SEQ"; the first label in file
+//         order names a shared target, and labels mapping to one safe name are
+//         suffixed _2, _3, ...).
 //   CBNK  <dir>/<name>.sf2, but only for a bank that names no sample; a bank
 //         with samples is refused (see below).
 //   CWAR  <dir>/<name>/<n>.bcwav and <n>.wav, one pair per wave.

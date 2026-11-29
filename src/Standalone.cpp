@@ -13,6 +13,7 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -310,9 +311,65 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 				return false;
 			}
 
-			claims.ClaimFile(dir / (name + ".mid"));
+			// The file's own LABL section names this bank's entry points, as the
+			// DATA+8-relative offsets an archive's INFO record carries for the same
+			// bytes. A file with none is one plain sequence and keeps the single
+			// <stem>.mid from the top of the data, exactly as before; a file with
+			// them is a shared bank, and each entry converts from its own label's
+			// offset into a folder of its own, laid out as a wave archive's is.
+			if (seq.Labels.empty())
+			{
+				claims.ClaimFile(dir / (name + ".mid"));
 
-			return seq.Export(0, 0xFFFF, voices);
+				return seq.Export(0, 0xFFFF, voices);
+			}
+
+			path seqDir = dir / name;
+
+			// Every .mid goes under the folder, so the folder is what is claimed, as
+			// a wave archive's is: an input lying anywhere inside it would be
+			// written over by the first .mid.
+			claims.ClaimFolder(seqDir);
+			create_directories(seqDir);
+
+			// The first label in file order names an entry point: two labels naming
+			// one offset are two symbols for one sound, not two sounds.
+			set<uint32_t> targets;
+			set<string> named;
+
+			for (const auto& label : seq.Labels)
+			{
+				if (!targets.insert(label.second).second)
+				{
+					continue;
+				}
+
+				// A label is the loose bank's own symbol for its entry, so it names
+				// the .mid as an archive's symbol names a sequence.
+				string base = TypedName(label.first, "SEQ");
+				string safe = base;
+
+				// Two labels can map to one safe name (a repeated symbol); the later
+				// ones are suffixed apart rather than overwrite the earlier .mid.
+				for (size_t n = 2; named.count(safe) != 0; ++n)
+				{
+					safe = base + "_" + to_string(n);
+				}
+
+				named.insert(safe);
+
+				path mid = seqDir / (safe + ".mid");
+				string midPath = mid.string();
+
+				claims.ClaimFile(mid);
+
+				if (!seq.Export(label.second, 0xFFFF, voices, &midPath))
+				{
+					return false;
+				}
+			}
+
+			return true;
 		}
 
 		case ChildKind::Cbnk:

@@ -139,7 +139,14 @@ adjustment by one, or the nibble order, the predictor clamp, the `step/8` term o
 the starting step index, fails it (the mutation run is in docs/HISTORY.md, #59).
 To change the codes or the rate, regenerate the literal the same way: build the
 file, decode it with vgmstream, cross-check against a reference, paste the hex.
-`standalone-cwar`, `-cseq` and `-cbnk-empty` check that each format converts;
+`standalone-cwar`, `-cbnk-empty` and the sequence fixtures check that each format
+converts; a loose `.bcseq` carries labels, so `-cseq` (one label) expects the
+`.mid` the label names under the folder named for the input, `-cseq-no-labels`
+(an empty label table) keeps the single `.mid` beside the file, and
+`-cseq-two-entries` writes one `.mid` per label with each entry starting on its
+own note (`read_first_midi_note` walks enough SMF -- delta times, running
+status, meta and sysex -- to tell two first notes apart without a third-party
+reader);
 `-cbnk-samples` that a bank naming samples is refused (nonzero exit, no `.sf2`);
 `-cgrp` that a loose group extracts its waves and sequence, converts a bank that
 names no sample, and writes a bank that names one out unconverted and says so in

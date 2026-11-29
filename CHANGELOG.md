@@ -533,6 +533,20 @@ House rules:
 
 ### Changed
 
+- **A loose multi-entry `.bcseq` writes one `.mid` per label (#67).** Most loose
+  `.bcseq` files are shared sequence banks: every sound starts at its own offset
+  into the data, which an archive's INFO record names for an embedded copy and
+  the file's own LABL section names here. A loose `.bcseq` that carries labels
+  now writes one `.mid` per distinct label target, into a folder named for the
+  input (`<stem>/<label>.mid`, the label made safe the way an archive names a
+  sequence; the first label in file order names a target two labels share, and
+  labels that map to one safe name are suffixed `_2`, `_3`, ...), each entry
+  converted from its own offset as an archive's entry is. A file with no labels
+  keeps the one `<stem>.mid` from the top of the data, exactly as before.
+  `tools/diag-smoke` gains fixtures for both (a two-entry bank whose entries
+  play different notes, and a label-less file). Output impact: only loose
+  `.bcseq` inputs change; archive output is identical.
+
 - **A wave whose sample rate would wrap the WAV byte rate is refused.** The shared
   RIFF writer (`WriteWav`, used for a wave's own `.wav` and for wave sounds) now
   throws when the sample rate times the channel count times 2 does not fit 32

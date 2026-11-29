@@ -159,5 +159,10 @@ struct Cseq
 	// the voice models that measure a note of length 0 (VoiceModel.hpp); with
 	// none, or none for this sequence's bank, such a note is written with length
 	// 0 and a notice. Call only after a successful Parse().
-	bool Export(uint32_t startOffset = 0, uint32_t allocMask = 0xFFFF, const SeqVoiceBinding* voices = nullptr);
+	// outPath, when non-null, is the .mid's whole path, replacing the one derived
+	// from FileName (FileName minus "bcseq" plus "mid"): a loose multi-entry bank
+	// writes one .mid per label, each named for its label rather than for the
+	// file. Null derives it from FileName exactly as before, so no other caller
+	// changes. Export reads only model state, so one Parse can feed many calls.
+	bool Export(uint32_t startOffset = 0, uint32_t allocMask = 0xFFFF, const SeqVoiceBinding* voices = nullptr, const std::string* outPath = nullptr);
 };
