@@ -146,7 +146,9 @@ converts; a loose `.bcseq` carries labels, so `-cseq` (one label) expects the
 `-cseq-two-entries` writes one `.mid` per label with each entry starting on its
 own note (`read_first_midi_note` walks enough SMF -- delta times, running
 status, meta and sysex -- to tell two first notes apart without a third-party
-reader);
+reader), `-cseq-case-collision` (labels differing only in case) writes both
+entries with the later one suffixed, and `-cseq-label-refused` (a label too long
+for a file name) fails the input instead of reporting success;
 `-cbnk-samples` that a bank naming samples is refused (nonzero exit, no `.sf2`);
 `-cgrp` that a loose group extracts its waves and sequence, converts a bank that
 names no sample, and writes a bank that names one out unconverted and says so in

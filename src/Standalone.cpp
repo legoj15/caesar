@@ -337,16 +337,24 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 			set<uint32_t> targets;
 			set<string> named;
 
-			for (const auto& label : seq.Labels)
+			for (size_t index = 0; index < seq.Labels.size(); ++index)
 			{
+				const auto& label = seq.Labels[index];
+
 				if (!targets.insert(label.second).second)
 				{
 					continue;
 				}
 
 				// A label is the loose bank's own symbol for its entry, so it names
-				// the .mid as an archive's symbol names a sequence.
+				// the .mid as an archive's symbol names a sequence; an empty label
+				// falls back to its index, as a nameless wave sound does.
 				string base = TypedName(label.first, "SEQ");
+
+				if (base.empty())
+				{
+					base = to_string(index);
+				}
 				string safe = base;
 
 				// Two labels can map to one safe name (a repeated symbol, or two that
