@@ -84,9 +84,11 @@ bool Cwav::Parse()
 	uint32_t dataOffset = Ctx.ReadFixLen(pos, 4);
 	uint32_t dataLength = Ctx.ReadFixLen(pos, 4);
 
-	// Record the raw DATA-section payload as an offset+length window into Data
-	// (no bytes copied; the parent buffer backs it). Stage 1's buffer drop must
-	// decide here whether to copy or keep these bytes.
+	// Record the DATA section's placement as an offset+length window into Data (no
+	// bytes copied here; RetainSpans takes the owned copy Serialize reads), and
+	// the INFO placement the header names, for Serialize.
+	InfoOffset = infoOffset;
+	InfoLength = infoLength;
 	DataSpanOffset = dataOffset;
 	DataSpanLength = dataLength;
 
@@ -142,6 +144,8 @@ bool Cwav::Parse()
 		ChannelInfo[i].SampOffset = dataOffset + 8 + Ctx.ReadFixLen(pos, 4);
 		ChannelInfo[i].AdpcmType = Ctx.ReadFixLen(pos, 4);
 		uint32_t adpcmOffset = Ctx.ReadFixLen(pos, 4);
+
+		ChannelInfo[i].AdpcmRefWord = adpcmOffset;
 
 		vector<int16_t>& pcm = Channels[i];
 
@@ -273,18 +277,18 @@ bool Cwav::Parse()
 
 				// The channel's starting context, then the one at the loop point:
 				// a predictor, a step index and a padding byte each. The padding is
-				// read past but not asserted: a wave whose pad byte is not zero
-				// still decodes, where an Assert here would end the whole wave
-				// archive's conversion.
+				// kept but not asserted: a wave whose pad byte is not zero still
+				// decodes, where an Assert here would end the whole wave archive's
+				// conversion.
 				ImaContext imaCntx{};
 				imaCntx.Predictor = Ctx.ReadFixLen(pos, 2, true, true);
 				imaCntx.StepIndex = Ctx.ReadFixLen(pos, 1);
-				Ctx.ReadFixLen(pos, 1);
+				imaCntx.Pad = Ctx.ReadFixLen(pos, 1);
 
 				ImaContext imaLoopCntx{};
 				imaLoopCntx.Predictor = Ctx.ReadFixLen(pos, 2, true, true);
 				imaLoopCntx.StepIndex = Ctx.ReadFixLen(pos, 1);
-				Ctx.ReadFixLen(pos, 1);
+				imaLoopCntx.Pad = Ctx.ReadFixLen(pos, 1);
 
 				ChannelInfo[i].ImaCntx = imaCntx;
 				ChannelInfo[i].ImaLoopCntx = imaLoopCntx;
@@ -353,6 +357,134 @@ bool Cwav::Parse()
 	Converted = true;
 
 	return true;
+}
+
+bool Cwav::RetainSpans()
+{
+	RawData.clear();
+
+	// The DATA section is an 8-byte header ('DATA' + its length) and then the
+	// payload; only the payload is opaque, the header is rebuilt.
+	if (DataSpanLength < 8)
+	{
+		return false;
+	}
+
+	uint64_t start = static_cast<uint64_t>(DataSpanOffset) + 8;
+	uint64_t length = DataSpanLength - 8;
+
+	if (start + length > static_cast<uint64_t>(Length))
+	{
+		return false;
+	}
+
+	RawData.assign(Data + start, Data + start + length);
+
+	return true;
+}
+
+vector<uint8_t> Cwav::Serialize() const
+{
+	if (RawData.size() + 8 != DataSpanLength)
+	{
+		throw logic_error("Cwav::Serialize needs RetainSpans() after Parse()");
+	}
+
+	vector<uint8_t> out(static_cast<size_t>(Length), 0);
+
+	// Write the low `bytes` bytes of `value` at absolute offset `off` (little-endian
+	// by default, big-endian for the ASCII magics). Held to the file's own length:
+	// every offset came off the parsed file, so a write outside it means the model
+	// was not a wave Parse accepted.
+	auto put = [&](size_t off, uint32_t value, size_t bytes, bool littleEndian = true)
+	{
+		if (off + bytes > out.size())
+		{
+			throw out_of_range("Cwav::Serialize: a field lies outside the file");
+		}
+
+		for (size_t i = 0; i < bytes; ++i)
+		{
+			out[off + i] = static_cast<uint8_t>(value >> ((littleEndian ? i : bytes - i - 1) * 8));
+		}
+	};
+
+	// CWAV header (0x40; the bytes after the DATA reference stay zero).
+	put(0x00, 0x43574156, 4, false);   // 'CWAV'
+	put(0x04, 0xFEFF, 2);
+	put(0x06, 0x40, 2);
+	put(0x08, Version, 4);
+	put(0x0C, static_cast<uint32_t>(Length), 4);
+	put(0x10, 0x2, 4);                 // block count (INFO + DATA)
+	put(0x14, 0x7000, 4); put(0x18, InfoOffset, 4); put(0x1C, InfoLength, 4);
+	put(0x20, 0x7001, 4); put(0x24, DataSpanOffset, 4); put(0x28, DataSpanLength, 4);
+
+	// INFO: the codec words and loop points, then the channel reference table. The
+	// table's offsets are measured from the channel-count word (InfoOffset + 28).
+	size_t io = InfoOffset;
+	put(io + 0, 0x494E464F, 4, false);   // 'INFO'
+	put(io + 4, InfoLength, 4);
+	put(io + 8, Codec, 1);
+	put(io + 9, SampleMode, 1);
+	put(io + 12, SampleRate, 4);
+	put(io + 16, LoopStart, 4);
+	put(io + 20, LoopEnd, 4);
+	put(io + 24, UnalignedLoopStart, 4);
+	put(io + 28, ChanCount, 2);
+
+	for (size_t i = 0; i < ChannelInfo.size(); ++i)
+	{
+		put(io + 32 + i * 8, 0x7100, 4);
+		put(io + 32 + i * 8 + 4, ChannelInfo[i].InfoOffset - static_cast<uint32_t>(io + 28), 4);
+	}
+
+	// Each channel's record, and (DSP- and IMA-ADPCM) its ADPCM info block. The
+	// sample reference is relative to the first byte after the DATA header.
+	for (const CwavChan& chan : ChannelInfo)
+	{
+		size_t cp = chan.InfoOffset;
+		put(cp + 0, 0x1F00, 4);
+		put(cp + 4, chan.SampOffset - (DataSpanOffset + 8), 4);
+		put(cp + 8, chan.AdpcmType, 4);
+		put(cp + 12, chan.AdpcmRefWord, 4);
+
+		if (Codec == 2)
+		{
+			size_t ap = chan.AdpcmOffset;
+
+			for (size_t j = 0; j < 16; ++j)
+			{
+				put(ap + j * 2, static_cast<uint16_t>(chan.DspCoeffs[j]), 2);
+			}
+
+			put(ap + 32, chan.DspCntx.PredScal, 1);
+			put(ap + 34, static_cast<uint16_t>(chan.DspCntx.SampHist1), 2);
+			put(ap + 36, static_cast<uint16_t>(chan.DspCntx.SampHist2), 2);
+			put(ap + 38, chan.DspLoopCntx.PredScal, 1);
+			put(ap + 40, static_cast<uint16_t>(chan.DspLoopCntx.SampHist1), 2);
+			put(ap + 42, static_cast<uint16_t>(chan.DspLoopCntx.SampHist2), 2);
+		}
+		else if (Codec == 3)
+		{
+			size_t ap = chan.AdpcmOffset;
+
+			put(ap + 0, static_cast<uint16_t>(chan.ImaCntx.Predictor), 2);
+			put(ap + 2, chan.ImaCntx.StepIndex, 1);
+			put(ap + 3, chan.ImaCntx.Pad, 1);
+			put(ap + 4, static_cast<uint16_t>(chan.ImaLoopCntx.Predictor), 2);
+			put(ap + 6, chan.ImaLoopCntx.StepIndex, 1);
+			put(ap + 7, chan.ImaLoopCntx.Pad, 1);
+		}
+	}
+
+	// DATA: its header, then the retained payload as it was (never re-encoded from
+	// the decoded PCM).
+	put(DataSpanOffset + 0, 0x44415441, 4, false);   // 'DATA'
+	put(DataSpanOffset + 4, DataSpanLength, 4);
+
+	copy(RawData.begin(), RawData.end(), out.begin() + DataSpanOffset + 8);
+
+	return out;
 }
 
 void Cwav::ExportWav()

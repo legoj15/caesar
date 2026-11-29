@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -76,6 +77,9 @@ bool Cwar::Parse()
 	uint32_t infoOffset = Ctx.ReadFixLen(pos, 4);
 	uint32_t infoLength = Ctx.ReadFixLen(pos, 4);
 
+	InfoOffset = infoOffset;
+	InfoLength = infoLength;
+
 	if (!Ctx.Assert(pos, 0x6801, Ctx.ReadFixLen(pos, 4))) { return false; }
 
 	FileSpanOffset = Ctx.ReadFixLen(pos, 4);
@@ -106,6 +110,90 @@ bool Cwar::Parse()
 	if (!Ctx.Assert<uint32_t>(pos, FileSpanLength, Ctx.ReadFixLen(pos, 4))) { return false; }
 
 	return true;
+}
+
+bool Cwar::RetainSpans()
+{
+	RawFile.clear();
+
+	// The FILE section is an 8-byte header ('FILE' + its length) and then the
+	// payload; only the payload is opaque, the header is rebuilt.
+	if (FileSpanLength < 8)
+	{
+		return false;
+	}
+
+	uint64_t start = static_cast<uint64_t>(FileSpanOffset) + 8;
+	uint64_t length = FileSpanLength - 8;
+
+	if (start + length > static_cast<uint64_t>(Length))
+	{
+		return false;
+	}
+
+	RawFile.assign(Data + start, Data + start + length);
+
+	return true;
+}
+
+vector<uint8_t> Cwar::Serialize() const
+{
+	if (RawFile.size() + 8 != FileSpanLength)
+	{
+		throw logic_error("Cwar::Serialize needs RetainSpans() after Parse()");
+	}
+
+	vector<uint8_t> out(static_cast<size_t>(Length), 0);
+
+	// Write the low `bytes` bytes of `value` at absolute offset `off` (little-endian
+	// by default, big-endian for the ASCII magics). Held to the file's own length:
+	// every offset came off the parsed file, so a write outside it means the model
+	// was not a wave archive Parse accepted.
+	auto put = [&](size_t off, uint32_t value, size_t bytes, bool littleEndian = true)
+	{
+		if (off + bytes > out.size())
+		{
+			throw out_of_range("Cwar::Serialize: a field lies outside the file");
+		}
+
+		for (size_t i = 0; i < bytes; ++i)
+		{
+			out[off + i] = static_cast<uint8_t>(value >> ((littleEndian ? i : bytes - i - 1) * 8));
+		}
+	};
+
+	// CWAR header (0x40; the bytes after the FILE reference stay zero).
+	put(0x00, 0x43574152, 4, false);   // 'CWAR'
+	put(0x04, 0xFEFF, 2);
+	put(0x06, 0x40, 2);
+	put(0x08, Version, 4);
+	put(0x0C, static_cast<uint32_t>(Length), 4);
+	put(0x10, 0x2, 4);                 // block count (INFO + FILE)
+	put(0x14, 0x6800, 4); put(0x18, InfoOffset, 4); put(0x1C, InfoLength, 4);
+	put(0x20, 0x6801, 4); put(0x24, FileSpanOffset, 4); put(0x28, FileSpanLength, 4);
+
+	// INFO: the wave count, then one (0x1F00, offset, length) record per wave. The
+	// offset is stored relative to the first byte after the FILE header.
+	size_t io = InfoOffset;
+	put(io + 0, 0x494E464F, 4, false);   // 'INFO'
+	put(io + 4, InfoLength, 4);
+	put(io + 8, static_cast<uint32_t>(CwavRecords.size()), 4);
+
+	for (size_t i = 0; i < CwavRecords.size(); ++i)
+	{
+		put(io + 12 + i * 12 + 0, 0x1F00, 4);
+		put(io + 12 + i * 12 + 4, CwavRecords[i].Offset - (FileSpanOffset + 8), 4);
+		put(io + 12 + i * 12 + 8, CwavRecords[i].Length, 4);
+	}
+
+	// FILE: its header, then the retained payload (the wave files and the padding
+	// between them).
+	put(FileSpanOffset + 0, 0x46494C45, 4, false);   // 'FILE'
+	put(FileSpanOffset + 4, FileSpanLength, 4);
+
+	copy(RawFile.begin(), RawFile.end(), out.begin() + FileSpanOffset + 8);
+
+	return out;
 }
 
 bool Cwar::Export()

@@ -3,14 +3,17 @@
 // caesar_core's first external consumer. Two jobs, both for the stage-1
 // byte-identical round-trip milestone (docs/HISTORY.md, "Suite stage 1"):
 //
-//   1. The round-trip VERIFY scaffold (default mode). Parses a .bcsar, walks
-//      every embedded child (BCSEQ/BCBNK deep; BCWAR/BCWAV/BCGRP opaque) plus
-//      the container itself, COPIES each source span out (so the future
-//      buffer-drop honesty guard is structural — the compare is always against
-//      a saved copy, never the live buffer), and — once a Serialize() lands —
-//      re-serialises and compares. With zero serializers today every format is
-//      SKIPPED and the run exits 2 ("nothing verifiable"): the harness can
-//      never produce a false pass before the serializers exist. Exit contract
+//   1. The round-trip VERIFY (default mode). Parses a .bcsar, walks every embedded
+//      child (BCSEQ, BCBNK, BCWAR, BCWAV -- the waves inside each wave archive
+//      included -- and BCGRP) plus the container itself, COPIES each source span
+//      out, and re-serialises it from the parsed model. The compare is always
+//      against that saved copy, and the re-serialisation is made honest by
+//      POISONING: the child is parsed over a private copy of its bytes, the model
+//      takes the owned spans its Serialize needs, the copy is then overwritten with
+//      its own complement, and only then does Serialize run. A Serialize that
+//      secretly reads the buffer it was parsed from gets the poison and mismatches.
+//      The BCSAR container is the archive buffer itself, so it is verified last.
+//      BCWSD alone stays SKIPPED (CWSD is not parsed at all, #6). Exit contract
 //      mirrors ab-verify: 0 all-match, 1 mismatch, 2 harness error.
 //
 //   2. Two one-time corpus SCANS that gate stage-1 commits 1 and 4:
@@ -30,6 +33,7 @@
 #include "Cseq.hpp"
 #include "Csar.hpp"
 #include "Cwar.hpp"
+#include "Cwav.hpp"
 #include "Options.hpp"
 
 #include <algorithm>
@@ -39,6 +43,7 @@
 #include <optional>
 #include <set>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -142,6 +147,51 @@ namespace
 		uint32_t archiveOffset;
 	};
 
+	// The waves inside one wave archive: each CWAV file its INFO table names, located
+	// as a span into the archive buffer (the wave archive's own archive offset plus
+	// the record's span-relative one) and de-duplicated by archive offset like every
+	// other child. Length is the table record's, which is exactly what Cwar::Export
+	// dumps as the wave's own file. A wave whose record runs past the archive is still
+	// listed, so verifying it reports it as damaged rather than silently leaving it
+	// out. A wave archive that does not parse leaves its waves unenumerated: the
+	// archive itself is reported when it is verified.
+	void collectWaves(Csar& csar, vector<Embedded>& out, set<uint32_t>& seen, uint8_t* blob, uint32_t length, uint32_t archiveOffset)
+	{
+		if (!spanInArchive(csar, blob, length))
+		{
+			return;
+		}
+
+		try
+		{
+			CoutSilencer hush;
+			Cwar war("<scan-war>", blob, length, false, csar.Ctx);
+
+			if (!war.Parse())
+			{
+				return;
+			}
+
+			for (const CwarCwav& record : war.CwavRecords)
+			{
+				uint64_t waveOffset = static_cast<uint64_t>(archiveOffset) + record.Offset;
+
+				if (!seen.insert(static_cast<uint32_t>(waveOffset)).second)
+				{
+					continue;
+				}
+
+				uint64_t at = min<uint64_t>(waveOffset, static_cast<uint64_t>(csar.Length));
+
+				out.push_back({ "BCWAV", "CWAR:" + to_string(archiveOffset), csar.Data + at, record.Length, static_cast<uint32_t>(waveOffset) });
+			}
+		}
+		catch (const exception&)
+		{
+			// A damaged wave archive: its waves stay unenumerated.
+		}
+	}
+
 	// Enumerate every embedded child, de-duplicated by archive offset: the CSAR
 	// FILE-section internal blobs, and (recursively) the files inside every
 	// embedded CGRP. Length is the blob's self-declared header length at +0x0C —
@@ -175,6 +225,11 @@ namespace
 			uint32_t len   = readU32(base, end, blob + 12, false);
 
 			out.push_back({ formatForMagic(magic), "CSAR", blob, len, file.Offset });
+
+			if (magic == MagicCwar)
+			{
+				collectWaves(csar, out, seen, blob, len, file.Offset);
+			}
 
 			if (magic != MagicCgrp)
 			{
@@ -226,6 +281,11 @@ namespace
 					uint32_t glen   = readU32(base, end, gblob + 12, false);
 
 					out.push_back({ formatForMagic(gmagic), "CGRP:" + to_string(gf.Id), gblob, glen, archOff });
+
+					if (gmagic == MagicCwar)
+					{
+						collectWaves(csar, out, seen, gblob, glen, archOff);
+					}
 				}
 			}
 			catch (const HarnessError&)
@@ -242,28 +302,58 @@ namespace
 	// VERIFY (default mode)
 	// -----------------------------------------------------------------------
 
-	// The serializer seam. Returns the re-serialised bytes for a format that has a
-	// Serialize(), else nullopt (SKIPPED). Stage-1 commit 1 wired BCSEQ; commit 3
-	// wires BCBNK, commit 4 BCSAR — each an additive edit flipping that format from
-	// SKIPPED to verified. The permanently-opaque formats (BCWAR/BCWAV/BCWSD/BCGRP)
-	// never re-encode (CWAV cannot round-trip its DSP-ADPCM), so they stay nullopt.
-	//
-	// The ctor/Parse borrow the span read-only and never mutate it (the caller has
-	// already copied the source bytes out for the compare regardless); the cast
-	// hands the borrowed buffer to the reader, which types Data as mutable. Parse's
-	// name echo is hushed. A parse failure is a genuine SKIP: caesar itself could
-	// not read the file, so there is nothing faithful to re-serialise. Cbnk::Parse
-	// touches neither its Cwars map nor Opts (those are Export-only), so a scratch
-	// empty map + default Options suffice for the round-trip.
-	// The three stage-1 deep formats: each re-serialises from its parsed model, and
-	// exit 0 requires every one PRESENT to match (opaque children never block it).
-	bool isDeepFormat(const string& format)
+	// Overwrite a buffer with its own bitwise complement. Every byte then differs from
+	// the original, so a Serialize that reads the buffer its object was parsed from,
+	// instead of the model, cannot reproduce the source: there is no position where a
+	// read could still land on the right byte.
+	void poisonBuffer(uint8_t* data, size_t length)
 	{
-		return format == "BCSEQ" || format == "BCBNK" || format == "BCSAR";
+		for (size_t i = 0; i < length; ++i)
+		{
+			data[i] = static_cast<uint8_t>(~data[i]);
+		}
 	}
 
-	optional<vector<uint8_t>> trySerialize(const string& format, uint8_t* data, uint32_t length, ParseContext& ctx, Csar* container = nullptr)
+	// The formats whose every present child must match for exit 0: each re-serialises
+	// from its parsed model. Only an opaque child (BCWSD) can be skipped without
+	// holding an archive short of a pass.
+	bool isDeepFormat(const string& format)
 	{
+		return format == "BCSEQ" || format == "BCBNK" || format == "BCSAR"
+			|| format == "BCWAR" || format == "BCWAV" || format == "BCGRP";
+	}
+
+	// The serializer seam. Returns the re-serialised bytes for a format that has a
+	// Serialize(), else nullopt (SKIPPED). Every format but BCWSD (CWSD is not parsed
+	// at all yet, #6) serialises; a new format flips from SKIPPED to verified by one
+	// more branch here.
+	//
+	// Order inside every branch is the proof: parse the model, take the owned spans
+	// its Serialize reads (RetainSpans), POISON the buffer it was parsed from, and only
+	// then Serialize. `data` is overwritten in place, so the caller hands a private copy
+	// for every child, and the BCSAR container -- whose buffer is the archive's own --
+	// is verified last. `poison` off is the control the self-test uses; `poisoned` says
+	// whether the overwrite happened.
+	//
+	// The ctor/Parse read the span and never mutate it; the cast hands the buffer to
+	// the reader, which types Data as mutable. Parse's name echo is hushed. A parse
+	// failure is a genuine SKIP: caesar itself could not read the file, so there is
+	// nothing faithful to re-serialise. Cbnk::Parse touches neither its Cwars map nor
+	// Opts (those are Export-only), so a scratch empty map + default Options suffice.
+	optional<vector<uint8_t>> trySerialize(const string& format, uint8_t* data, uint32_t length, ParseContext& ctx, Csar* container, bool poison, bool& poisoned)
+	{
+		poisoned = false;
+
+		// Drop the source: from here on nothing may be read out of the buffer.
+		auto dropSource = [&]()
+		{
+			if (poison)
+			{
+				poisonBuffer(data, length);
+				poisoned = true;
+			}
+		};
+
 		if (format == "BCSEQ")
 		{
 			CoutSilencer hush;
@@ -272,6 +362,7 @@ namespace
 			{
 				return nullopt;
 			}
+			dropSource();
 			return seq.Serialize();
 		}
 
@@ -285,19 +376,72 @@ namespace
 			{
 				return nullopt;
 			}
+			dropSource();
 			return bank.Serialize();
+		}
+
+		if (format == "BCWAV")
+		{
+			CoutSilencer hush;
+			Cwav wave("<roundtrip-wav>", data, length, ctx);
+			if (!wave.Parse() || !wave.RetainSpans())
+			{
+				return nullopt;
+			}
+			dropSource();
+			return wave.Serialize();
+		}
+
+		if (format == "BCWAR")
+		{
+			CoutSilencer hush;
+			Cwar waves("<roundtrip-war>", data, length, false, ctx);
+			if (!waves.Parse() || !waves.RetainSpans())
+			{
+				return nullopt;
+			}
+			dropSource();
+			return waves.Serialize();
+		}
+
+		if (format == "BCGRP")
+		{
+			CoutSilencer hush;
+			map<int, Cwar*> noCwars;
+			map<int, bool> noSeqs;
+			map<int, string> noNames;
+			Options opts;
+			Cgrp group("<roundtrip-grp>", data, length, &noCwars, noSeqs, noNames, opts, ctx);
+			if (!group.Parse() || !group.RetainSpans())
+			{
+				return nullopt;
+			}
+			dropSource();
+			return group.Serialize();
 		}
 
 		if (format == "BCSAR")
 		{
 			// The container is already parsed (main parsed it once); re-serialise
-			// that model directly. Unlike the deep children it is not re-constructed
-			// from a span -- there is no span ctor, and re-parsing would be redundant.
+			// that model directly. Unlike the children it is not re-constructed from a
+			// span -- there is no span ctor, and re-parsing would be redundant. `data`
+			// is the archive buffer itself (csar.Data).
 			if (container == nullptr)
 			{
 				return nullopt;
 			}
+			container->RetainSpans();
+			dropSource();
 			return container->Serialize();
+		}
+
+		if (format == "LEAK")
+		{
+			// The self-test's control: a "serialiser" that returns the buffer it was
+			// handed. Unpoisoned it reproduces the source; poisoned it must not, which
+			// is what shows the poison would catch a real Serialize that reads its input.
+			dropSource();
+			return vector<uint8_t>(data, data + length);
 		}
 
 		return nullopt;
@@ -308,6 +452,7 @@ namespace
 		int matched = 0;
 		int mismatched = 0;
 		int skipped = 0;
+		int poisoned = 0;   // units whose Serialize ran after the source buffer was overwritten
 	};
 
 	int runVerify(Csar& csar, const string& archivePath)
@@ -325,10 +470,12 @@ namespace
 
 		map<string, FormatTally> tallies;
 
-		// Verify one unit: copy the source span out (the structural honesty
-		// guard — the compare is ALWAYS against this copy, never the live
-		// buffer), then compare a re-serialisation against it.
-		auto verifyOne = [&](const string& format, uint8_t* data, uint32_t length)
+		// Verify one unit: copy the source span out (the compare is ALWAYS against
+		// this copy, never the live buffer), have the serialiser rebuild it with its
+		// source poisoned, then compare. A child is built over a private copy, so the
+		// poison leaves the archive's own bytes intact for the units still to come;
+		// the container IS the archive buffer, so it is verified last.
+		auto verifyOne = [&](const string& format, uint8_t* data, uint32_t length, bool isContainer)
 		{
 			FormatTally& t = tallies[format];
 
@@ -347,7 +494,40 @@ namespace
 			}
 
 			vector<uint8_t> saved(data, data + length);
-			optional<vector<uint8_t>> produced = trySerialize(format, data, length, csar.Ctx, &csar);
+
+			vector<uint8_t> scratch;
+			uint8_t* input = data;
+			if (!isContainer)
+			{
+				scratch = saved;
+				input = scratch.data();
+			}
+
+			optional<vector<uint8_t>> produced;
+			bool poisoned = false;
+
+			// A child that throws (a damaged one tripping a bounds check, a model whose
+			// Serialize refuses it) is one unit not verified, reported by name, rather
+			// than the whole archive's run.
+			try
+			{
+				produced = trySerialize(format, input, length, csar.Ctx, &csar, true, poisoned);
+			}
+			catch (const exception& e)
+			{
+				++t.skipped;
+
+				cout << "ERROR\t" << archivePath << "\t" << format
+					<< "\toffset=0x" << hex << (data - csar.Data) << dec
+					<< "\t" << e.what() << "\n";
+
+				return;
+			}
+
+			if (poisoned)
+			{
+				++t.poisoned;
+			}
 
 			if (!produced.has_value())
 			{
@@ -383,13 +563,14 @@ namespace
 			}
 		};
 
-		// The container itself is a verify target (stage-1 commit 4).
-		verifyOne("BCSAR", csar.Data, static_cast<uint32_t>(csar.Length));
-
 		for (const Embedded& child : children)
 		{
-			verifyOne(child.format, child.data, child.length);
+			verifyOne(child.format, child.data, child.length, false);
 		}
+
+		// The container itself is a verify target, and last: its poison overwrites
+		// the archive buffer every child span above points into.
+		verifyOne("BCSAR", csar.Data, static_cast<uint32_t>(csar.Length), true);
 
 		int matched = 0, mismatched = 0, deepSkipped = 0, opaqueSkipped = 0;
 		for (const auto& kv : tallies)
@@ -402,7 +583,8 @@ namespace
 			cout << "VERIFY\t" << archivePath << "\t" << kv.first
 				<< "\tmatched=" << t.matched
 				<< "\tmismatched=" << t.mismatched
-				<< "\tskipped=" << t.skipped << "\n";
+				<< "\tskipped=" << t.skipped
+				<< "\tpoisoned=" << t.poisoned << "\n";
 		}
 
 		cout << "SUMMARY\t" << archivePath
@@ -411,14 +593,12 @@ namespace
 			<< "\tdeep_skipped=" << deepSkipped
 			<< "\topaque_skipped=" << opaqueSkipped << "\n";
 
-		// Exit contract (per archive), in its final stage-1 form now that BCSEQ, BCBNK
-		// AND the BCSAR container all serialise:
-		//   1  any child mismatched — a real regression, the loudest signal.
-		//   0  every DEEP format present (BCSEQ/BCBNK/BCSAR) re-serialised AND matched
-		//      (deep_skipped == 0). The permanently-opaque BCWAR/BCWAV/BCWSD/BCGRP
-		//      children can never re-encode (CWAV's DSP-ADPCM does not round-trip), so
-		//      their skips are informational and do NOT hold the archive short of a
-		//      pass — that is the whole point of the stage-1 milestone.
+		// Exit contract (per archive):
+		//   1  any child mismatched -- a real regression, the loudest signal.
+		//   0  every DEEP format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCGRP and the BCSAR
+		//      container) re-serialised AND matched (deep_skipped == 0). An opaque child
+		//      (BCWSD, not parsed yet) is informational and does not hold the archive
+		//      short of a pass.
 		//   2  a deep format could not be re-serialised (a parse failure on a child),
 		//      or nothing verifiable at all: still never a false pass.
 		if (mismatched > 0)
@@ -442,15 +622,45 @@ namespace
 	}
 
 	// -----------------------------------------------------------------------
-	// SELF-TEST: the byte-flip proof (scheduled by commit 0)
+	// SELF-TEST: the byte-flip proof and the poison proof
 	// -----------------------------------------------------------------------
 
-	// Prove, on the first serialisable child of EACH deep format present (BCSEQ,
-	// BCBNK), BOTH halves of the round-trip contract: (a) Serialize() reproduces the
-	// source span byte-for-byte, and (b) a single planted byte-flip in the output is
-	// DETECTED by the compare — a harness that cannot catch a planted diff must never
-	// be trusted with a clean verdict. Prints one SELFTEST line per proven format and
-	// returns 0 only when every one holds both halves. If the archive carries no
+	// The poison's own proof, on a synthetic buffer: the LEAK control (a "serialiser"
+	// that returns the buffer it was handed) reproduces its source when nothing is
+	// poisoned -- so the pipeline can produce a match -- and does NOT once the
+	// source is poisoned, i.e. a Serialize that reads its input would be caught.
+	// Prints one SELFTEST POISON line and returns whether both halves hold.
+	bool proveLeakCaught(const string& archivePath, ParseContext& ctx)
+	{
+		vector<uint8_t> source(256);
+		for (size_t i = 0; i < source.size(); ++i)
+		{
+			source[i] = static_cast<uint8_t>(i);
+		}
+
+		bool poisoned = false;
+		vector<uint8_t> controlInput = source;
+		optional<vector<uint8_t>> control = trySerialize("LEAK", controlInput.data(), static_cast<uint32_t>(controlInput.size()), ctx, nullptr, false, poisoned);
+		bool controlMatches = control.has_value() && (control.value() == source) && !poisoned;
+
+		vector<uint8_t> leakInput = source;
+		optional<vector<uint8_t>> leak = trySerialize("LEAK", leakInput.data(), static_cast<uint32_t>(leakInput.size()), ctx, nullptr, true, poisoned);
+		bool leakCaught = leak.has_value() && (leak.value() != source) && poisoned;
+
+		cout << "SELFTEST\t" << archivePath << "\tPOISON"
+			<< "\tcontrol_roundtrip=" << (controlMatches ? 1 : 0)
+			<< "\tleak_caught=" << (leakCaught ? 1 : 0) << "\n";
+
+		return controlMatches && leakCaught;
+	}
+
+	// Prove, on the first serialisable child of EACH deep format present, BOTH halves
+	// of the round-trip contract: (a) Serialize() -- run after the source buffer was
+	// poisoned -- reproduces the source span byte-for-byte, and (b) a single planted
+	// byte-flip in the output is DETECTED by the compare -- a harness that cannot
+	// catch a planted diff must never be trusted with a clean verdict. Also proves
+	// the poison itself (proveLeakCaught). Prints one SELFTEST line per proven format
+	// and returns 0 only when every one holds both halves. If the archive carries no
 	// serialisable deep child, returns 2 so the wrapper moves on.
 	int runSelfTest(Csar& csar, const string& archivePath)
 	{
@@ -466,13 +676,13 @@ namespace
 		}
 
 		size_t proven = 0;
-		bool allOk = true;
+		bool allOk = proveLeakCaught(archivePath, csar.Ctx);
 
-		// The two halves of the round-trip contract, on one saved source span: (a)
-		// Serialize reproduces it byte-for-byte, and (b) a single planted byte-flip in
-		// the output is DETECTED by the compare. Prints one SELFTEST line and folds
-		// its result into proven/allOk.
-		auto proveOne = [&](const string& format, uint8_t* data, uint32_t length)
+		// The two halves of the round-trip contract, on one saved source span. Prints
+		// one SELFTEST line and folds its result into proven/allOk. A child is built
+		// over a private copy (the poison must not reach the archive's buffer); the
+		// container is the archive buffer itself, so it is proven last.
+		auto proveOne = [&](const string& format, uint8_t* data, uint32_t length, bool isContainer)
 		{
 			if (!spanInArchive(csar, data, length))
 			{
@@ -480,7 +690,26 @@ namespace
 			}
 
 			vector<uint8_t> saved(data, data + length);
-			optional<vector<uint8_t>> produced = trySerialize(format, data, length, csar.Ctx, &csar);
+
+			vector<uint8_t> scratch;
+			uint8_t* input = data;
+			if (!isContainer)
+			{
+				scratch = saved;
+				input = scratch.data();
+			}
+
+			optional<vector<uint8_t>> produced;
+			bool poisoned = false;
+			try
+			{
+				produced = trySerialize(format, input, length, csar.Ctx, &csar, true, poisoned);
+			}
+			catch (const exception&)
+			{
+				return; // would not serialise: try the next candidate of this format
+			}
+
 			if (!produced.has_value())
 			{
 				return; // would not parse: try the next candidate of this format
@@ -502,21 +731,18 @@ namespace
 			cout << "SELFTEST\t" << archivePath << "\t" << format
 				<< "\tlen=" << saved.size()
 				<< "\troundtrip=" << (roundtrip ? 1 : 0)
-				<< "\tbyteflip_caught=" << (caught ? 1 : 0) << "\n";
+				<< "\tbyteflip_caught=" << (caught ? 1 : 0)
+				<< "\tpoisoned=" << (poisoned ? 1 : 0) << "\n";
 
 			++proven;
-			if (!(roundtrip && caught))
+			if (!(roundtrip && caught && poisoned))
 			{
 				allOk = false;
 			}
 		};
 
-		// The container itself is a deep format (stage-1 commit 4): prove it on this
-		// archive's own bytes.
-		proveOne("BCSAR", csar.Data, static_cast<uint32_t>(csar.Length));
-
-		// ...and the first serialisable embedded child of each deep child format.
-		const char* deepFormats[] = { "BCSEQ", "BCBNK" };
+		// The first serialisable embedded child of each deep child format...
+		const char* deepFormats[] = { "BCSEQ", "BCBNK", "BCWAR", "BCWAV", "BCGRP" };
 		for (const char* fmt : deepFormats)
 		{
 			for (const Embedded& child : children)
@@ -527,13 +753,17 @@ namespace
 				}
 
 				size_t before = proven;
-				proveOne(child.format, child.data, child.length);
+				proveOne(child.format, child.data, child.length, false);
 				if (proven != before)
 				{
 					break; // only the first serialisable child of this format
 				}
 			}
 		}
+
+		// ...and the container itself, last: it is the archive buffer, which the poison
+		// overwrites.
+		proveOne("BCSAR", csar.Data, static_cast<uint32_t>(csar.Length), true);
 
 		if (proven == 0)
 		{

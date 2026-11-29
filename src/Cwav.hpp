@@ -20,6 +20,10 @@ struct ImaContext
 {
 	int16_t Predictor;
 	uint8_t StepIndex;
+
+	// The padding byte after the step index. Decode ignores it and no wave needs
+	// it to be zero, so it is kept as read for Serialize rather than assumed.
+	uint8_t Pad = 0;
 };
 
 struct CwavChan
@@ -32,6 +36,12 @@ struct CwavChan
 
 	uint32_t AdpcmType;
 	uint32_t AdpcmOffset;  // ADPCM info block, INFO section; 0 unless DSP- or IMA-ADPCM
+
+	// The channel record's ADPCM-reference offset word exactly as stored
+	// (relative to the channel record, 0xFFFFFFFF when the codec has no ADPCM
+	// info). AdpcmOffset above is only resolved for DSP- and IMA-ADPCM, so
+	// Serialize needs the stored word to write the other codecs' records back.
+	uint32_t AdpcmRefWord = 0;
 
 	int16_t DspCoeffs[16];
 	DspContext DspCntx;
@@ -58,14 +68,18 @@ struct Cwav
 	// Header words parsed off the CWAV/INFO headers, retained for round-trip.
 	uint32_t Version = 0;              // cwavVersion (0x40-block version word)
 	uint32_t UnalignedLoopStart = 0;  // INFO loop start before block alignment
+	uint32_t InfoOffset = 0;           // the 0x7000 INFO block placement
+	uint32_t InfoLength = 0;
 
-	// Raw DATA-section payload as an offset+length window into Data. Borrowed,
-	// never copied: Data is the parent Cwar's buffer, freed after this child, so
-	// the span outlives the object. A stage-1 buffer drop must make an explicit
-	// copy-or-keep decision here (offset+length alone no longer resolves once the
-	// backing buffer is gone).
+	// The DATA section: its placement as an offset+length window into Data, and
+	// (once RetainSpans has run) its payload as an owned copy. The window is
+	// borrowed -- Data is the parent Cwar's buffer, freed after this child -- so
+	// it stops resolving the moment that buffer is dropped; RawData is the copy
+	// Serialize reads instead, and the samples are never re-encoded from the
+	// decoded PCM (DSP- and IMA-ADPCM payloads stay the bytes they were).
 	uint32_t DataSpanOffset = 0;
-	uint32_t DataSpanLength = 0;       // == the 0x7001 dataLength header word
+	uint32_t DataSpanLength = 0;       // == the 0x7001 dataLength header word (8-byte DATA header included)
+	std::vector<uint8_t> RawData;
 
 	uint8_t Codec = 0;
 	uint8_t SampleMode = 0;
@@ -99,4 +113,19 @@ struct Cwav
 	// Write the .wav beside FileName purely from the decoded model. Throws on a
 	// failed or incomplete write. Call only after a successful Parse().
 	void ExportWav();
+
+	// Copy the DATA payload out of the buffer into RawData, so Serialize no longer
+	// depends on it. Not done by Parse: the converter never serializes, and the
+	// copy would sit in memory beside every decoded wave. False when the DATA
+	// section runs past the file (RawData is then left empty). Call only after a
+	// successful Parse().
+	bool RetainSpans();
+
+	// Re-serialize the parsed model back to the exact source .bcwav bytes: the
+	// inverse of Parse. The header and INFO section (the codec words, loop points,
+	// channel table, each channel's record and its ADPCM info block) are rebuilt
+	// from the typed fields at their retained offsets; the DATA payload is copied
+	// from RawData. Reads only model state, never Data. Call only after a
+	// successful Parse() and RetainSpans().
+	std::vector<uint8_t> Serialize() const;
 };

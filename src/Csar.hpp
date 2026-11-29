@@ -149,6 +149,13 @@ struct Csar
 	std::map<int, Cwar*> Cwars;
 	Options Opts;
 
+	// An owned copy of the archive's bytes, taken by RetainSpans (never by Parse:
+	// the converter does not serialize, and the copy would sit beside the whole
+	// archive for its run). Serialize copies its opaque regions from this -- the
+	// STRG lookup tree, each sub-table's record tails, the 0x220B block, the child
+	// blobs -- so it no longer depends on Data, the buffer Parse read.
+	std::vector<uint8_t> Source;
+
 	// --- Retained parse model (the persistent archive record tree) ---
 	//
 	// Header words read and discarded before the split, retained for the stage-1
@@ -255,9 +262,13 @@ struct Csar
 	// are copied through as spans (the deep BCSEQ/BCBNK re-embed is the optional
 	// commit-5 capstone, not this), and a FILE entry whose data lies inside a CGRP
 	// container blob is re-pointed into that copied container rather than emitted
-	// twice. The only reads of Data are copy-through span reads (opaque record tails,
-	// the STRG lookup tree, the 0x220B block, the child blobs); the round-trip
-	// harness compares the result against a saved copy of the source. Call only after
-	// a successful Parse.
+	// twice. The only reads of the file's bytes are copy-through span reads (opaque
+	// record tails, the STRG lookup tree, the 0x220B block, the child blobs), and they
+	// come from Source, not Data; the round-trip harness compares the result against
+	// a saved copy of the source. Call only after a successful Parse and RetainSpans.
 	std::vector<uint8_t> Serialize();
+
+	// Take the owned copy of the archive's bytes Serialize reads (Source). Call only
+	// after a successful Parse.
+	void RetainSpans();
 };

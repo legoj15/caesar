@@ -4,10 +4,12 @@
 #include "Cseq.hpp"
 #include "Cwar.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -79,6 +81,8 @@ bool Cgrp::Parse()
 	{
 		uint32_t chunkId = Ctx.ReadFixLen(pos, 4);
 
+		ChunkIds.push_back(chunkId);
+
 		switch (chunkId)
 		{
 			case 0x7800:
@@ -108,6 +112,10 @@ bool Cgrp::Parse()
 		}
 	}
 
+	InfoOffset = infoOffset;
+	InfoLength = infoLength;
+	FileOffset = fileOffset;
+
 	pos = Data + infoOffset;
 
 	if (!Ctx.Assert(pos, 0x494E464F, Ctx.ReadFixLen(pos, 4, false))) { return false; }
@@ -135,9 +143,11 @@ bool Cgrp::Parse()
 		// every following record was parsed from the wrong position. A group holding
 		// an external or absent file (marker != 0x1F00) misparsed everything after it.
 		CgrpFile file{};
+		file.RecordOffset = fileOffsets[i];
 		file.Id = Ctx.ReadFixLen(pos, 4);
 		file.Marker = Ctx.ReadFixLen(pos, 4);
 		uint32_t offset = Ctx.ReadFixLen(pos, 4);
+		file.RawOffset = offset;
 		file.Present = file.Marker == 0x1F00;
 		file.Offset = file.Present ? fileOffset + 8 + offset : 0;
 		file.Length = Ctx.ReadFixLen(pos, 4);
@@ -146,6 +156,134 @@ bool Cgrp::Parse()
 	}
 
 	return true;
+}
+
+bool Cgrp::RetainSpans()
+{
+	RawFile.clear();
+	RawInfx.clear();
+
+	auto has = [&](uint32_t id) { return find(ChunkIds.begin(), ChunkIds.end(), id) != ChunkIds.end(); };
+
+	// The FILE section is an 8-byte header ('FILE' + its length) and then the
+	// payload; only the payload is opaque, the header is rebuilt.
+	if (has(0x7801))
+	{
+		uint64_t start = static_cast<uint64_t>(FileOffset) + 8;
+
+		if ((FileLength < 8) || (start + (FileLength - 8) > static_cast<uint64_t>(Length)))
+		{
+			return false;
+		}
+
+		RawFile.assign(Data + start, Data + start + (FileLength - 8));
+	}
+
+	if (has(0x7802))
+	{
+		if (static_cast<uint64_t>(InfxOffset) + InfxLength > static_cast<uint64_t>(Length))
+		{
+			RawFile.clear();
+
+			return false;
+		}
+
+		RawInfx.assign(Data + InfxOffset, Data + InfxOffset + InfxLength);
+	}
+
+	return true;
+}
+
+vector<uint8_t> Cgrp::Serialize() const
+{
+	auto has = [&](uint32_t id) { return find(ChunkIds.begin(), ChunkIds.end(), id) != ChunkIds.end(); };
+
+	if ((has(0x7801) && (RawFile.size() + 8 != FileLength)) || (has(0x7802) && (RawInfx.size() != InfxLength)))
+	{
+		throw logic_error("Cgrp::Serialize needs RetainSpans() after Parse()");
+	}
+
+	vector<uint8_t> out(static_cast<size_t>(Length), 0);
+
+	// Write the low `bytes` bytes of `value` at absolute offset `off` (little-endian
+	// by default, big-endian for the ASCII magics). Held to the file's own length:
+	// every offset came off the parsed file, so a write outside it means the model
+	// was not a group Parse accepted.
+	auto put = [&](size_t off, uint32_t value, size_t bytes, bool littleEndian = true)
+	{
+		if (off + bytes > out.size())
+		{
+			throw out_of_range("Cgrp::Serialize: a field lies outside the file");
+		}
+
+		for (size_t i = 0; i < bytes; ++i)
+		{
+			out[off + i] = static_cast<uint8_t>(value >> ((littleEndian ? i : bytes - i - 1) * 8));
+		}
+	};
+
+	// CGRP header, then the chunk table in the order the file listed it.
+	put(0x00, 0x43475250, 4, false);   // 'CGRP'
+	put(0x04, 0xFEFF, 2);
+	put(0x06, 0x40, 2);
+	put(0x08, Version, 4);
+	put(0x0C, static_cast<uint32_t>(Length), 4);
+	put(0x10, static_cast<uint32_t>(ChunkIds.size()), 4);
+
+	for (size_t i = 0; i < ChunkIds.size(); ++i)
+	{
+		uint32_t offset = 0;
+		uint32_t length = 0;
+
+		switch (ChunkIds[i])
+		{
+			case 0x7800: offset = InfoOffset; length = InfoLength; break;
+			case 0x7801: offset = FileOffset; length = FileLength; break;
+			case 0x7802: offset = InfxOffset; length = InfxLength; break;
+		}
+
+		put(0x14 + i * 12 + 0, ChunkIds[i], 4);
+		put(0x14 + i * 12 + 4, offset, 4);
+		put(0x14 + i * 12 + 8, length, 4);
+	}
+
+	// INFO: the file count, one (0x7900, offset) entry per file -- the offset is
+	// relative to the first byte after the INFO header -- and then each file's
+	// 16-byte record where its entry points.
+	size_t io = InfoOffset;
+	put(io + 0, 0x494E464F, 4, false);   // 'INFO'
+	put(io + 4, InfoLength, 4);
+	put(io + 8, static_cast<uint32_t>(Files.size()), 4);
+
+	for (size_t i = 0; i < Files.size(); ++i)
+	{
+		put(io + 12 + i * 8 + 0, 0x7900, 4);
+		put(io + 12 + i * 8 + 4, Files[i].RecordOffset - (InfoOffset + 8), 4);
+
+		size_t rp = Files[i].RecordOffset;
+		put(rp + 0, Files[i].Id, 4);
+		put(rp + 4, Files[i].Marker, 4);
+		put(rp + 8, Files[i].RawOffset, 4);
+		put(rp + 12, Files[i].Length, 4);
+	}
+
+	// FILE: its header, then the retained payload (the embedded files and the
+	// padding between them).
+	if (has(0x7801))
+	{
+		put(FileOffset + 0, 0x46494C45, 4, false);   // 'FILE'
+		put(FileOffset + 4, FileLength, 4);
+
+		copy(RawFile.begin(), RawFile.end(), out.begin() + FileOffset + 8);
+	}
+
+	// INFX: the settled opaque span, verbatim.
+	if (has(0x7802))
+	{
+		copy(RawInfx.begin(), RawInfx.end(), out.begin() + InfxOffset);
+	}
+
+	return out;
 }
 
 bool Cgrp::Export()

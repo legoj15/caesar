@@ -29,6 +29,12 @@ House rules:
 - **Render goldens pin the portamento duration and pitch-LFO depth laws.**
   `tools/play-goldens` gains `porta-deamon` and `lfo-magic`; reverting either
   law now fails its golden and no other. Tooling only; output-identical.
+- **`caesar-roundtrip` round-trips wave archives, waves and groups, and
+  compares only after destroying the source buffer.** `Cwav`, `Cwar` and `Cgrp`
+  gain a `Serialize` that rebuilds framing from typed fields and copies only the
+  payload (never re-encoding samples); every unit is serialized after its source
+  bytes are overwritten, so a serializer that reads the live buffer fails. Only
+  BCWSD stays opaque. Tooling only; converter output-identical.
 
 - `tools/capture-cartridge/build_cartridge_v6.py`: a third OpenTrack battery,
   for what a re-opened track keeps (tie mode, note-wait, a pending sweep, a

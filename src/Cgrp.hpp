@@ -26,6 +26,13 @@ struct CgrpFile
 	uint32_t Length = 0;
 
 	uint32_t Marker = 0;   // retained presence marker (0x1F00 for an embedded file)
+
+	// The record's own place in the INFO section (absolute, against Cgrp::Data), and
+	// its offset word as stored (relative to the FILE section's first payload byte;
+	// Offset above is zero for a file that is not Present, so the stored word is
+	// kept here for Serialize).
+	uint32_t RecordOffset = 0;
+	uint32_t RawOffset = 0;
 };
 
 struct Cgrp
@@ -58,13 +65,26 @@ struct Cgrp
 	// --- Retained parse model ---
 	//
 	// Header words read and discarded before the split, retained for the stage-1
-	// round-trip: Version (cgrpVersion), FileLength (the 0x7801 FILE-chunk length),
-	// and the INFX (0x7802) chunk kept as an opaque offset+length span (both come
-	// straight from the chunk table, so this one is a true offset+length span).
+	// round-trip: Version (cgrpVersion), the chunk table in the order the file lists
+	// it (ChunkIds) with each chunk's placement, FileLength (the 0x7801 FILE-chunk
+	// length), and the INFX (0x7802) chunk kept as an opaque offset+length span (both
+	// come straight from the chunk table, so this one is a true offset+length span).
 	uint32_t Version = 0;
+	std::vector<uint32_t> ChunkIds;
+	uint32_t InfoOffset = 0;
+	uint32_t InfoLength = 0;
+	uint32_t FileOffset = 0;
 	uint32_t FileLength = 0;
 	uint32_t InfxOffset = 0;
 	uint32_t InfxLength = 0;
+
+	// What Serialize copies rather than rebuilds, once RetainSpans has run: the FILE
+	// section's payload (the embedded files and the padding between them -- each file
+	// is its own model) and the INFX chunk (a settled opaque span, see docs/HISTORY.md
+	// "#9: INFX"; its offsets are relative to the chunk, so a verbatim copy stays valid
+	// wherever it lands).
+	std::vector<uint8_t> RawFile;
+	std::vector<uint8_t> RawInfx;
 
 	// The INFO file table (persistent), built by Parse and walked by Export.
 	std::vector<CgrpFile> Files;
@@ -92,4 +112,18 @@ struct Cgrp
 	// diagnostics of every group child at their historical points in the output
 	// streams, so it is preserved exactly. Call only after a successful Parse.
 	bool Export();
+
+	// Copy the FILE payload and the INFX chunk out of the buffer into RawFile and
+	// RawInfx, so Serialize no longer depends on it. Not done by Parse: the
+	// converter never serializes. False when either runs past the file (both are
+	// then left empty). Call only after a successful Parse().
+	bool RetainSpans();
+
+	// Re-serialize the parsed model back to the exact source .bcgrp bytes: the
+	// inverse of Parse. The header and its chunk table, the INFO file table (every
+	// record's offset words recomputed against the sections) and the FILE header are
+	// rebuilt from the typed fields; the FILE payload and the INFX chunk are copied
+	// from RawFile / RawInfx. Reads only model state, never Data. Call only after a
+	// successful Parse() and RetainSpans().
+	std::vector<uint8_t> Serialize() const;
 };

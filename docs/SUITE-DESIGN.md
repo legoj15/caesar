@@ -212,6 +212,24 @@ exist: the model→bytes writer itself (every offset/size table must be recomput
 and the inter-record alignment padding, which is modeled nowhere and must be reproduced by rule or
 captured as opaque gap-spans. Those are stage 1._
 
+_Status (2026-11-28, #16): stage 1's proof covers the wave children and is honest about the buffer
+drop._ The wave children are not permanently opaque: `Cwav`, `Cwar` and `Cgrp` each have a `Serialize`
+that rebuilds the header, INFO tables and offsets from typed fields and copies only the payload it
+cannot know (a wave's DATA payload, a wave archive's or group's FILE payload, a group's INFX chunk)
+from a span the model owns, taken by an explicit `RetainSpans()`. PCM is never re-encoded: DSP- and
+IMA-ADPCM payloads stay the bytes they were, which is why "CWAV cannot round-trip its DSP-ADPCM" was
+never a reason, it only applied to re-encoding from decoded PCM. `Parse` takes no copy, so the converter's
+memory is unchanged. Honesty guard (a) above is now enforced rather than assumed: `caesar-roundtrip`
+parses each unit over a private copy, lets the model take its owned spans, overwrites the copy with its
+complement and only then serializes, so a `Serialize` that reads the buffer it was parsed from fails.
+`Csar` took the same shape (`RetainSpans()` copies the archive's bytes into `Source`, and `Serialize`'s
+copy-through reads only that), so BCSAR is poisoned too; BCSEQ and BCBNK already read model state only and
+survive it. Corpus (93 archives): BCSEQ 22,420, BCBNK 11,277, BCWAR 10,708, BCWAV 75,840 (every wave in
+every wave archive), BCGRP 1,259, BCSAR 93, all byte-identical over a poisoned source. The one opaque
+format left is BCWSD (CWSD is not parsed yet, #6). Still open: the deep re-layout. `Csar::Serialize`
+copies each child blob through at its original offset, so the archive cannot yet move or resize a child,
+and honesty guard (b), editing after parse, is untested._
+
 **The safety net does not cover audio.** The byte-identical A/B guards only the current export
 path; the player's output is invisible to it. A second net is required — deterministic golden-hash
 renders (fixed rate, seeded randomness, pinned reverb) plus tolerance-band comparison against the
@@ -226,7 +244,7 @@ tracked in GitHub Issues.)
 | # | Stage | Effort | Proof it works |
 |---|---|---|---|
 | 0 | Library-core refactor (context object, kill disk round-trip, split parser/exporter, `caesar_core`) | several sessions | existing A/B stays byte-identical; parser runs reentrant |
-| 1 | Raw-backed model + **byte-identical round-trip** of BCSEQ/BCBNK/BCSAR | several sessions | parse → drop buffer → re-serialize → `sha256` matches, corpus-wide |
+| 1 | Raw-backed model + **byte-identical round-trip** of BCSAR and its children (BCSEQ/BCBNK/BCWAR/BCWAV/BCGRP) | several sessions | parse → drop buffer → re-serialize → `sha256` matches, corpus-wide |
 | 2 | **Dry player**: in-memory voices at native rate, console interpolation, solved envelope, priority voice stealing, tie/portamento, gain + aux mix, tempo clock, single final upsample | ~7–10 sessions (~3–4 for "mostly right") | rendered sequence matches a console capture within tolerance, *except* the reverb tail |
 | 3 | **Reverb + delay** (delay is codeable now from its known transfer function; reverb via offline `teakra` impulse capture → comb/allpass fit → hardware validation) | its own milestone | `EMPTY_LANDSCAPE` sounds right; tail matches console |
 | 4 | Exact variables/conditionals/random + the `mod2/3/4` LFO curves | moderate + one capstone dig | `[If]`/random sequences take the same branch as console |

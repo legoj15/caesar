@@ -12,14 +12,39 @@ This is the companion to ab-verify, not a replacement:
 - **roundtrip-verify** proves the *serializer* (model -> bytes) reproduces the
   original archive bytes. It is the stage-1 milestone's proof net.
 
-## Status (stage-1 complete)
+## Status (stage-1 complete, wave children included)
 
-All three deep formats serialise byte-identically over the whole corpus: **BCSEQ
-20,791 / 20,791, BCBNK 11,136 / 11,136, BCSAR 82 / 82** (the container). The
-permanently-opaque children (BCWAR / BCWAV / BCWSD / BCGRP) can never re-encode -
-CWAV's DSP-ADPCM does not round-trip - so they report SKIPPED **informationally**,
-and their skips do not hold an archive short of a pass. The whole corpus now
-aggregates to **exit 0** - the stage-1 byte-identical round-trip milestone.
+Every deep format serialises byte-identically over the whole corpus, each unit
+compared after its source buffer was poisoned (see "Poisoning" below): **BCSEQ
+22,420, BCBNK 11,277, BCWAR 10,708, BCWAV 75,840 (every wave inside every wave
+archive), BCGRP 1,259 and BCSAR 93 (the container)**, none mismatched, none skipped.
+The one opaque child is BCWSD (CWSD is not parsed yet, issue #6); it reports
+SKIPPED **informationally** and does not hold an archive short of a pass. The
+whole corpus aggregates to **exit 0**.
+
+The wave formats never re-encode: CWAV's DSP-ADPCM and IMA-ADPCM payloads (and
+the wave and group archives' FILE payloads, and the group's INFX chunk) are
+copied from a span the model owns, while the headers, INFO tables and offsets
+are rebuilt from typed fields. The earlier claim that waves "cannot round-trip"
+only ever applied to re-encoding from decoded PCM.
+
+## Poisoning
+
+A serializer that copies through "bytes it did not change" makes any unmodified
+file round-trip trivially. So for every unit the exe parses the model over a
+private copy of the child's bytes, lets the model take the owned spans its
+`Serialize` reads (`RetainSpans`), overwrites that copy with its own bitwise
+complement (every byte then differs from the original), and only then calls
+`Serialize`. The compare is against the saved original. A `Serialize` that reads
+the buffer it was parsed from gets the poison and fails. The BCSAR container is
+the archive buffer itself, so it is verified last. The converter never calls
+`RetainSpans` (it does not serialize), so its memory use is unchanged.
+
+Each `VERIFY` line carries `poisoned=<n>`; `n` must equal matched + mismatched
+for every format, and this script refuses a verdict (exit 2, "NOT PROVEN") where
+it does not, so a harness regression that silently skipped the poison cannot
+read as a pass. `-SelfTest` also runs a control serialiser that returns its
+input: it must match unpoisoned and must not once poisoned.
 
 ## Usage
 
@@ -46,21 +71,20 @@ lets through).
 
 | code | meaning |
 |------|---------|
-| 0 | every DEEP format present (BCSEQ/BCBNK/BCSAR) re-serialised byte-identically; opaque skips do not block it |
+| 0 | every DEEP format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCGRP/BCSAR) re-serialised byte-identically over a poisoned source; opaque (BCWSD) skips do not block it |
 | 1 | at least one child mismatched (see `mismatches.tsv`) |
-| 2 | a deep format failed to re-serialise, or nothing was verifiable - **never read as a pass** |
+| 2 | a deep format failed to re-serialise, a compared unit escaped the poison, or nothing was verifiable - **never read as a pass** |
 
 ## What the exe does per archive
 
 `caesar-roundtrip --verify <archive>` parses the archive (read-only: no output
-files, no directories), enumerates every embedded child - BCSEQ / BCBNK (deep
-targets), BCWAR / BCWAV / BCWSD / BCGRP (opaque), plus the BCSAR container itself,
-recursing into embedded groups and de-duplicating by archive offset. For each it
-**copies the source span out** and compares a re-serialisation against that copy
-(never the live buffer - the buffer-drop honesty guard is structural). An opaque
-format reports SKIPPED. Its own exit is `0` (every deep format matched, opaque
-skips informational) / `1` mismatch / `2` a deep format failed or nothing
-verifiable.
+files, no directories), enumerates every embedded child - BCSEQ / BCBNK / BCWAR /
+BCWAV / BCGRP, the waves inside every wave archive, and BCWSD (opaque), plus the
+BCSAR container itself, recursing into embedded groups and de-duplicating by
+archive offset. For each it **copies the source span out**, re-serialises the
+child over a poisoned source, and compares against that copy. BCWSD reports
+SKIPPED. Its own exit is `0` (every deep format matched, opaque skips
+informational) / `1` mismatch / `2` a deep format failed or nothing verifiable.
 
 The exe also carries the two one-time stage-1 gate scans, run per archive:
 
@@ -84,9 +108,10 @@ whose corpus verdicts are recorded in `docs/HISTORY.md` (stage-1 commit 0).
   and a "0 mismatches" verdict is meaningless.
 - `-SelfTest`: checks that a real archive exits 0 (deep formats matched, opaque
   skips do not block it), that a missing archive is a harness error, and that the
-  verdict aggregation maps 0/1/2 (and a vacuous "0 walked" run -> 2) exactly. It
-  also carries the **byte-flip proof**: the exe's `--selftest` re-serialises the
-  BCSAR container plus the first serialisable BCSEQ and BCBNK child, asserts each
-  reproduces the source span, then flips one output byte and requires the compare
-  to catch it - a harness that has never caught a planted diff must not be trusted
-  with a clean verdict.
+  verdict aggregation maps 0/1/2 (and a vacuous "0 walked" run, or a unit that
+  escaped the poison, -> 2) exactly. It also carries the **byte-flip proof**: the
+  exe's `--selftest` re-serialises the first serialisable BCSEQ, BCBNK, BCWAR,
+  BCWAV and BCGRP child plus the BCSAR container (each over a poisoned source),
+  asserts each reproduces the source span, then flips one output byte and requires
+  the compare to catch it - a harness that has never caught a planted diff must not
+  be trusted with a clean verdict - and the **poison proof** described above.

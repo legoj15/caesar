@@ -35,13 +35,18 @@ struct Cwar
 
 	// Header word parsed off the CWAR/0x40 block, retained for round-trip.
 	uint32_t Version = 0;              // cwarVersion
+	uint32_t InfoOffset = 0;           // the 0x6800 INFO block placement
+	uint32_t InfoLength = 0;
 
-	// The FILE section as an offset+length window into Data (borrowed, never
-	// copied: Data outlives this Cwar). A stage-1 buffer drop must make an
-	// explicit copy-or-keep decision here, as the per-record Offsets below all
-	// resolve against this same span.
+	// The FILE section: its placement as an offset+length window into Data (the
+	// per-record Offsets below all resolve against it), and -- once RetainSpans
+	// has run -- the bytes after its 8-byte header as an owned copy. The wave
+	// files and the padding between them are an opaque span to the archive (each
+	// wave is its own model, Cwav), so Serialize copies this and rebuilds
+	// everything around it.
 	uint32_t FileSpanOffset = 0;
-	uint32_t FileSpanLength = 0;
+	uint32_t FileSpanLength = 0;       // the FILE-section length word (header included)
+	std::vector<uint8_t> RawFile;
 
 	// The INFO cwav table: one offset+length record per sub-file, built by
 	// Parse and consumed by Export. Retained so the model survives past the walk.
@@ -66,4 +71,17 @@ struct Cwar
 	// child Cwavs (construct -> Parse -> ExportWav), per file. Call only after a
 	// successful Parse().
 	bool Export();
+
+	// Copy the FILE section's payload out of the buffer into RawFile, so Serialize
+	// no longer depends on it. Not done by Parse: the converter never serializes.
+	// False when the section runs past the file (RawFile is then left empty). Call
+	// only after a successful Parse().
+	bool RetainSpans();
+
+	// Re-serialize the parsed model back to the exact source .bcwar bytes: the
+	// inverse of Parse. The header, the INFO wave table (each record's offset
+	// recomputed against the FILE section) and the FILE header are rebuilt from the
+	// typed fields; the FILE payload is copied from RawFile. Reads only model
+	// state, never Data. Call only after a successful Parse() and RetainSpans().
+	std::vector<uint8_t> Serialize() const;
 };

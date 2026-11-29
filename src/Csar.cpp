@@ -12,6 +12,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -964,15 +965,26 @@ bool Csar::Export(const string& archiveDir)
 	return true;
 }
 
+void Csar::RetainSpans()
+{
+	Source.assign(Data, Data + Length);
+}
+
 // Reconstruct the exact source .bcsar bytes from the parsed model, the inverse of
 // Parse. Positional reconstruction into a Length-sized zero buffer (the Cbnk
 // pattern): the header, STRG, INFO and FILE sections are each written at their
 // retained placement, every offset/length is recomputed from the laid-out content,
 // and the genuinely opaque regions (the STRG lookup tree, each sub-table's record
-// tails, the 0x220B block, the child blobs) are copied through as spans of Data.
-// The only reads of Data are those copy-throughs -- no field is re-read.
+// tails, the 0x220B block, the child blobs) are copied through as spans of Source,
+// the owned copy RetainSpans took -- never of Data, the buffer Parse read. Those
+// copy-throughs are the only reads of the archive's bytes; no field is re-read.
 vector<uint8_t> Csar::Serialize()
 {
+	if (Source.size() != static_cast<size_t>(Length))
+	{
+		throw logic_error("Csar::Serialize needs RetainSpans() after Parse()");
+	}
+
 	vector<uint8_t> out(static_cast<size_t>(Length), 0);
 
 	// Write the low `bytes` bytes of `value` at absolute offset `off` (little-endian
@@ -986,16 +998,16 @@ vector<uint8_t> Csar::Serialize()
 		}
 	};
 
-	// Copy a span of the source buffer straight through (an opaque region: a record
-	// tail, the STRG lookup tree, the 0x220B block, a child blob). Clamped to the
-	// physical buffer so a length that runs past the archive's own end -- the FILE
-	// section of an archive with external content declares exactly that -- copies
-	// only the in-file remainder rather than overrunning.
+	// Copy a span of the owned source copy straight through (an opaque region: a
+	// record tail, the STRG lookup tree, the 0x220B block, a child blob). Clamped to
+	// the physical buffer so a length that runs past the archive's own end -- the
+	// FILE section of an archive with external content declares exactly that --
+	// copies only the in-file remainder rather than overrunning.
 	auto copyThrough = [&](size_t dstOff, size_t srcOff, size_t len)
 	{
 		if (srcOff >= static_cast<size_t>(Length)) { return; }
 		size_t n = min(len, static_cast<size_t>(Length) - srcOff);
-		memcpy(out.data() + dstOff, Data + srcOff, n);
+		memcpy(out.data() + dstOff, Source.data() + srcOff, n);
 	};
 
 	// --- CSAR header (0x40; the trailing 0x38..0x3F stay zero) ---

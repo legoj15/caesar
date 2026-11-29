@@ -11,19 +11,21 @@
     match/mismatch/skip tallies plus a mismatches.tsv.
 
     The exe re-serialises each child from the parsed model and compares against a
-    copy of the source span (never the live buffer). A format with no Serialize()
-    reports SKIPPED. The three stage-1 DEEP formats — BCSEQ, BCBNK and the BCSAR
-    container — all re-serialise (their matched counts are the proof); BCWAR/BCWAV/
-    BCWSD/BCGRP are permanently opaque (DSP-ADPCM can never round-trip), so they stay
-    SKIPPED, informationally.
+    copy of the source span (never the live buffer). Every serialisation runs after
+    the buffer the model was parsed from has been POISONED (overwritten with its own
+    complement), so a Serialize that secretly reads that buffer fails the compare;
+    the exe reports how many units were poisoned (poisoned=) and this script refuses
+    a verdict in which any matched or mismatched unit was not. The deep formats -
+    BCSEQ, BCBNK, BCWAR, BCWAV (the waves inside every wave archive), BCGRP and the
+    BCSAR container - all re-serialise (their matched counts are the proof); BCWSD
+    is the one opaque format (CWSD is not parsed yet), so it stays SKIPPED,
+    informationally.
 
     Exit rule (the never-a-false-pass floor): an archive exits 0 when every DEEP
     format present re-serialised AND matched; the opaque children's skips are
-    informational and never hold it short of a pass. With BCSEQ, BCBNK and the BCSAR
-    container all serialising, the whole corpus aggregates to exit 0 — the stage-1
-    byte-identical round-trip milestone. A deep format that fails to re-serialise, or
-    an archive with nothing verifiable, is exit 2; a single mismatch anywhere is
-    exit 1.
+    informational and never hold it short of a pass. A deep format that fails to
+    re-serialise, an archive with nothing verifiable, or a verdict with a unit that
+    escaped the poison, is exit 2; a single mismatch anywhere is exit 1.
 
     Discipline mirrored from tools/ab-verify (see that script's notes): a single
     Stop-harness funnel, a trap so no unhandled error is mistaken for a clean run,
@@ -170,6 +172,7 @@ function ConvertTo-RtRecord { param([string] $Key, [int] $Exit, [string[]] $Line
             Matched    = (& $get 'matched')
             Mismatched = (& $get 'mismatched')
             Skipped    = (& $get 'skipped')
+            Poisoned   = (& $get 'poisoned')
         })
     }
     [pscustomobject]@{ Key = $Key; Exit = $Exit; Formats = $formats; Lines = $Lines }
@@ -183,21 +186,27 @@ function ConvertTo-RtRecord { param([string] $Key, [int] $Exit, [string[]] $Line
 function Get-RtVerdict { param([object[]] $Records)
     $perFormat = [System.Collections.Generic.Dictionary[string, object]]::new()
     $matched = 0; $mismatched = 0; $skipped = 0
+    $poisonShort = 0
     $exitCounts = @{ 0 = 0; 1 = 0; 2 = 0 }
 
     foreach ($r in $Records) {
         if ($exitCounts.ContainsKey([int] $r.Exit)) { $exitCounts[[int] $r.Exit]++ } else { $exitCounts[2]++ }
         foreach ($fmt in $r.Formats) {
             if (-not $perFormat.ContainsKey($fmt.Format)) {
-                $perFormat[$fmt.Format] = [pscustomobject]@{ Format = $fmt.Format; Matched = 0; Mismatched = 0; Skipped = 0 }
+                $perFormat[$fmt.Format] = [pscustomobject]@{ Format = $fmt.Format; Matched = 0; Mismatched = 0; Skipped = 0; Poisoned = 0 }
             }
             $pf = $perFormat[$fmt.Format]
             $pf.Matched    += $fmt.Matched
             $pf.Mismatched += $fmt.Mismatched
             $pf.Skipped    += $fmt.Skipped
+            $pf.Poisoned   += $fmt.Poisoned
             $matched       += $fmt.Matched
             $mismatched    += $fmt.Mismatched
             $skipped       += $fmt.Skipped
+            # Every unit that was compared must have been compared after its source was
+            # poisoned. A shortfall means the exe skipped the poison somewhere: its
+            # matches say nothing about whether Serialize reads the live buffer.
+            $poisonShort   += [Math]::Max(0, ($fmt.Matched + $fmt.Mismatched) - $fmt.Poisoned)
         }
     }
 
@@ -206,15 +215,17 @@ function Get-RtVerdict { param([object[]] $Records)
     # Exit rule, in priority order and cross-checked against the parsed counts so a
     # miswired exe (exit 0 while a count says mismatch, or vice versa) is caught:
     #   1  any archive reported a mismatch
-    #   2  no mismatch, but at least one archive was not fully verifiable
+    #   2  no mismatch, but at least one archive was not fully verifiable, or a unit
+    #      was compared without its source being poisoned
     #   0  every archive fully verified (and something was actually re-serialised)
     $exit = $ExitAllMatch
     if ($exitCounts[1] -gt 0 -or $mismatched -gt 0) { $exit = $ExitMismatch }
+    elseif ($poisonShort -gt 0)                     { $exit = $ExitHarnessErr }
     elseif ($exitCounts[2] -gt 0)                   { $exit = $ExitHarnessErr }
     elseif ($matched -eq 0)                         { $exit = $ExitHarnessErr } # all-match but nothing matched => nothing verified
 
     [pscustomobject]@{
-        Exit = $exit; Matched = $matched; Mismatched = $mismatched; Skipped = $skipped; Walked = $walked
+        Exit = $exit; Matched = $matched; Mismatched = $mismatched; Skipped = $skipped; Walked = $walked; PoisonShort = $poisonShort
         PerFormat = @($perFormat.Values | Sort-Object Format); ExitCounts = $exitCounts; Records = $Records
     }
 }
@@ -279,9 +290,10 @@ if ($SelfTest) {
     $failures = [System.Collections.Generic.List[string]]::new()
     $sample = @($corpus | Select-Object -First 2)
 
-    # 1. A real archive now exits 0: every DEEP format (BCSEQ/BCBNK/BCSAR) present
-    #    re-serialised AND matched, the opaque children's skips do not hold it short
-    #    of a pass, and it walked and matched something with no mismatch.
+    # 1. A real archive now exits 0: every DEEP format (BCSEQ/BCBNK/BCWAR/BCWAV/
+    #    BCGRP/BCSAR) present re-serialised AND matched, the opaque children's skips
+    #    do not hold it short of a pass, and it walked and matched something with no
+    #    mismatch -- every compared unit poisoned first.
     foreach ($a in $sample) {
         $out  = & $Exe --verify $a.Path
         $code = $LASTEXITCODE
@@ -293,6 +305,8 @@ if ($SelfTest) {
         if ($walked -le 0)  { $failures.Add("$($a.Key): exe walked 0 children - the enumeration is empty") }
         if ($matched -le 0) { $failures.Add("$($a.Key): exe matched 0 children - nothing was re-serialised") }
         if ($mm -ne 0)      { $failures.Add("$($a.Key): unexpected $mm mismatches") }
+        $unpoisoned = @($rec.Formats | Where-Object { ($_.Matched + $_.Mismatched) -ne $_.Poisoned })
+        if ($unpoisoned.Count -gt 0) { $failures.Add("$($a.Key): compared units that were not poisoned in: $(($unpoisoned | ForEach-Object Format) -join ', ')") }
     }
     Write-RtInfo "exe exit-0 contract: checked $($sample.Count) archive(s)"
 
@@ -305,41 +319,55 @@ if ($SelfTest) {
     # 3. Aggregation contract: drive Get-RtVerdict with synthetic records so the
     #    0/1/2 mapping is proven directly (this is the logic a real corpus run trusts).
     $allSkip = @(
-        [pscustomobject]@{ Key = 'a'; Exit = 2; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 0; Mismatched = 0; Skipped = 3 }); Lines = @() }
-        [pscustomobject]@{ Key = 'b'; Exit = 2; Formats = @([pscustomobject]@{ Format = 'BCSAR'; Matched = 0; Mismatched = 0; Skipped = 1 }); Lines = @() }
+        [pscustomobject]@{ Key = 'a'; Exit = 2; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 0; Mismatched = 0; Skipped = 3; Poisoned = 0 }); Lines = @() }
+        [pscustomobject]@{ Key = 'b'; Exit = 2; Formats = @([pscustomobject]@{ Format = 'BCSAR'; Matched = 0; Mismatched = 0; Skipped = 1; Poisoned = 0 }); Lines = @() }
     )
     $vAllSkip = Get-RtVerdict -Records $allSkip
     if ($vAllSkip.Exit -ne 2) { $failures.Add("verdict for all-skipped records was $($vAllSkip.Exit), expected 2") }
 
     $withMismatch = @(
-        [pscustomobject]@{ Key = 'a'; Exit = 1; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 4; Mismatched = 1; Skipped = 0 }); Lines = @() }
+        [pscustomobject]@{ Key = 'a'; Exit = 1; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 4; Mismatched = 1; Skipped = 0; Poisoned = 5 }); Lines = @() }
     )
     $vMismatch = Get-RtVerdict -Records $withMismatch
     if ($vMismatch.Exit -ne 1) { $failures.Add("verdict for a mismatch record was $($vMismatch.Exit), expected 1") }
 
     $allMatch = @(
-        [pscustomobject]@{ Key = 'a'; Exit = 0; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 5; Mismatched = 0; Skipped = 0 }); Lines = @() }
+        [pscustomobject]@{ Key = 'a'; Exit = 0; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 5; Mismatched = 0; Skipped = 0; Poisoned = 5 }); Lines = @() }
     )
     $vMatch = Get-RtVerdict -Records $allMatch
     if ($vMatch.Exit -ne 0) { $failures.Add("verdict for an all-match record was $($vMatch.Exit), expected 0") }
+
+    # A match that was not made over a poisoned source proves nothing about the buffer
+    # drop: the exe says poisoned=3 for 5 compared units, so the verdict must refuse it.
+    $unpoisonedRec = @(
+        [pscustomobject]@{ Key = 'a'; Exit = 0; Formats = @([pscustomobject]@{ Format = 'BCSEQ'; Matched = 5; Mismatched = 0; Skipped = 0; Poisoned = 3 }); Lines = @() }
+    )
+    $vUnpoisoned = Get-RtVerdict -Records $unpoisonedRec
+    if ($vUnpoisoned.Exit -ne 2) { $failures.Add("verdict for a record with unpoisoned matches was $($vUnpoisoned.Exit), expected 2") }
 
     # A degenerate "exit 0 but nothing actually matched" must NOT pass.
     $vacuous = @([pscustomobject]@{ Key = 'a'; Exit = 0; Formats = @(); Lines = @() })
     $vVacuous = Get-RtVerdict -Records $vacuous
     if ($vVacuous.Exit -ne 2) { $failures.Add("verdict for a vacuous (0 walked) record was $($vVacuous.Exit), expected 2") }
-    Write-RtInfo 'aggregation contract: all-skip->2, mismatch->1, all-match->0, vacuous->2'
+    Write-RtInfo 'aggregation contract: all-skip->2, mismatch->1, all-match->0, unpoisoned->2, vacuous->2'
 
-    # 4. THE BYTE-FLIP PROOF (commit 1: BCSEQ; commit 3: BCBNK; commit 4: BCSAR). A
-    #    harness that has never caught a planted diff must not be trusted with a clean
-    #    verdict. The exe's --selftest re-serialises the BCSAR container plus the first
-    #    serialisable child of each deep child format (BCSEQ, BCBNK), asserts each
-    #    reproduces the source span byte-for-byte, THEN flips one output byte and
-    #    asserts the compare catches it - returning 0 only when every proven format
-    #    holds both. Walk the corpus (smallest-first) until ALL THREE formats have a
-    #    passing proof (they may come from different archives); exit 2 from --selftest
-    #    means "no serialisable child here" (BCSAR always proves on the first archive).
+    # 4. THE BYTE-FLIP PROOF and THE POISON PROOF. A harness that has never caught a
+    #    planted diff must not be trusted with a clean verdict. The exe's --selftest
+    #    re-serialises the first serialisable child of each deep child format (BCSEQ,
+    #    BCBNK, BCWAR, BCWAV, BCGRP) plus the BCSAR container, each after its source
+    #    buffer was poisoned, asserts each reproduces the source span byte-for-byte,
+    #    THEN flips one output byte and asserts the compare catches it - returning 0
+    #    only when every proven format holds both. Walk the corpus (smallest-first)
+    #    until ALL formats have a passing proof (they may come from different
+    #    archives; only grouped archives yield a BCGRP); exit 2 from --selftest means
+    #    "no serialisable child here" (BCSAR always proves on the first archive). The
+    #    exe also prints one POISON line: a control serialiser that returns its input
+    #    must match when nothing is poisoned and must NOT once it is, which is what
+    #    shows the poison would catch a Serialize that reads the buffer it was parsed
+    #    from.
     $flipProven = @{}
-    $needFormats = @('BCSEQ', 'BCBNK', 'BCSAR')
+    $poisonProven = $false
+    $needFormats = @('BCSEQ', 'BCBNK', 'BCWAR', 'BCWAV', 'BCGRP', 'BCSAR')
     foreach ($a in $corpus) {
         $out   = & $Exe --selftest $a.Path
         $code  = $LASTEXITCODE
@@ -349,15 +377,22 @@ if ($SelfTest) {
 
         foreach ($line in $lines) {
             $fmt = ($line -split "`t")[2]
+            if ($fmt -eq 'POISON') {
+                if ($line -notlike '*control_roundtrip=1*' -or $line -notlike '*leak_caught=1*') { $failures.Add("$($a.Key): the poison proof failed ($line)") }
+                elseif (-not $poisonProven) { $poisonProven = $true; Write-RtInfo "poison proof: $($a.Key) -> $line" }
+                continue
+            }
             if ($line -notlike '*roundtrip=1*')            { $failures.Add("$($a.Key): $fmt did NOT round-trip the source ($line)") }
             elseif ($line -notlike '*byteflip_caught=1*')  { $failures.Add("$($a.Key): $fmt planted byte-flip was NOT caught ($line)") }
+            elseif ($line -notlike '*poisoned=1*')         { $failures.Add("$($a.Key): $fmt was serialised without its source poisoned ($line)") }
             elseif (-not $flipProven.ContainsKey($fmt)) {
                 $flipProven[$fmt] = $true
                 Write-RtInfo "byte-flip proof: $($a.Key) -> $line"
             }
         }
-        if (@($needFormats | Where-Object { -not $flipProven.ContainsKey($_) }).Count -eq 0) { break }
+        if ($poisonProven -and @($needFormats | Where-Object { -not $flipProven.ContainsKey($_) }).Count -eq 0) { break }
     }
+    if (-not $poisonProven) { $failures.Add('poison proof: no --selftest run reported a passing POISON line') }
     foreach ($need in $needFormats) {
         if (-not $flipProven.ContainsKey($need)) { $failures.Add("byte-flip proof: no corpus archive yielded a serialisable $need child") }
     }
@@ -369,8 +404,9 @@ if ($SelfTest) {
         exit $ExitHarnessErr
     }
     Write-Host '   SELF-TEST PASSED: a real archive exits 0 (deep formats matched, opaque skips do not' -ForegroundColor Green
-    Write-Host '   block it), a missing archive is a harness error, the verdict maps 0/1/2 (and vacuous->2)' -ForegroundColor Green
-    Write-Host '   exactly, and the serializer round-trips a real BCSAR, BCSEQ AND BCBNK, each with its planted byte-flip caught.' -ForegroundColor Green
+    Write-Host '   block it), a missing archive is a harness error, the verdict maps 0/1/2 (unpoisoned and vacuous->2)' -ForegroundColor Green
+    Write-Host '   exactly, the poison catches a serialiser that reads its input, and the serializer round-trips' -ForegroundColor Green
+    Write-Host '   a real BCSAR, BCSEQ, BCBNK, BCWAR, BCWAV AND BCGRP over a poisoned source, each with its planted byte-flip caught.' -ForegroundColor Green
     exit $ExitAllMatch
 }
 
@@ -411,10 +447,10 @@ foreach ($rec in ($records | Sort-Object Key)) {
 Write-RtHeading 'RESULT'
 Write-RtInfo ("archives : {0}  (exit 0/1/2 = {1}/{2}/{3})" -f $records.Count, $verdict.ExitCounts[0], $verdict.ExitCounts[1], $verdict.ExitCounts[2])
 Write-Host ''
-Write-Host ("   {0,-8} {1,10} {2,12} {3,10}" -f 'format', 'matched', 'mismatched', 'skipped') -ForegroundColor Gray
+Write-Host ("   {0,-8} {1,10} {2,12} {3,10} {4,10}" -f 'format', 'matched', 'mismatched', 'skipped', 'poisoned') -ForegroundColor Gray
 foreach ($pf in $verdict.PerFormat) {
     $color = if ($pf.Mismatched -gt 0) { 'Red' } elseif ($pf.Matched -gt 0) { 'Green' } else { 'DarkGray' }
-    Write-Host ("   {0,-8} {1,10} {2,12} {3,10}" -f $pf.Format, $pf.Matched, $pf.Mismatched, $pf.Skipped) -ForegroundColor $color
+    Write-Host ("   {0,-8} {1,10} {2,12} {3,10} {4,10}" -f $pf.Format, $pf.Matched, $pf.Mismatched, $pf.Skipped, $pf.Poisoned) -ForegroundColor $color
 }
 Write-Host ''
 Write-RtInfo ("totals   : matched={0} mismatched={1} skipped={2} (walked {3})" -f $verdict.Matched, $verdict.Mismatched, $verdict.Skipped, $verdict.Walked)
@@ -424,9 +460,12 @@ Write-Host ''
 switch ($verdict.Exit) {
     1 { Write-Host "   MISMATCH: $($verdict.Mismatched) child(ren) did not re-serialise identically." -ForegroundColor Red }
     2 {
-        if ($verdict.Matched -eq 0 -and $verdict.Mismatched -eq 0) {
-            Write-Host '   NOT YET VERIFIABLE: no serializer has landed, so every child is SKIPPED.' -ForegroundColor Yellow
-            Write-Host '   This is the expected pre-commit-1 state - it is NOT a pass.' -ForegroundColor Yellow
+        if ($verdict.PoisonShort -gt 0) {
+            Write-Host "   NOT PROVEN: $($verdict.PoisonShort) compared unit(s) were not made over a poisoned source." -ForegroundColor Yellow
+            Write-Host '   Their matches say nothing about whether Serialize reads the buffer it was parsed from.' -ForegroundColor Yellow
+        }
+        elseif ($verdict.Matched -eq 0 -and $verdict.Mismatched -eq 0) {
+            Write-Host '   NOT VERIFIABLE: every child is SKIPPED, so nothing was proven.' -ForegroundColor Yellow
         }
         else {
             Write-Host '   PARTIAL: some children verified, but at least one archive was not fully verifiable.' -ForegroundColor Yellow
