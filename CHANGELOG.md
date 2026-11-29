@@ -35,19 +35,25 @@ House rules:
   does), a wave archive a folder `<name>/` of `<n>.bcwav` and `<n>.wav`, a group
   a folder `<name>/` laid out as inside an archive. A bank is converted only if
   it names no sample; otherwise it is refused with a one-line reason (its
-  samples are named by index into its archive's wave-archive table), and a
-  loose group's banks are written out as `.bcbnk` and reported in the default
-  notice instead of converted. No `.log` is written for a loose file. Every
-  archive input is output-identical, console included; only inputs that were
-  rejected with a wrong-magic error before now produce output.
+  samples are named by index into its archive's wave-archive table), and in a
+  loose group a bank that names samples is written out as `.bcbnk` and reported
+  in the default notice instead of converted (one that names none converts). No
+  `.log` is written for a loose file. Loose outputs of different inputs share the
+  `-o` folder, so a write that would replace a file or folder an earlier input of
+  the same run already wrote is refused (that input fails, with one `MESSAGE`
+  line naming the path, and the exit code is 1 at the end; the first input's
+  output stays), and so is a write onto another input of the run or into a
+  folder that holds one, so no input is ever overwritten. Every archive input is
+  output-identical, console included; only inputs that were rejected with a
+  wrong-magic error before now produce output.
 
 - **`tools/diag-smoke` pins the IMA-ADPCM decode.** A synthetic IMA wave that
   touches every step size, every index adjustment and both clamps is converted
   as a loose file and its PCM compared with a literal taken from
   `vgmstream-cli` (not from caesar); changing any step size or adjustment by
   one, or the nibble order, fails it. Further loose-file fixtures cover the
-  routing of each child format and the bank refusal. Tooling only;
-  output-identical.
+  routing of each child format, the bank refusal, and the refusals to write over
+  an input or over an earlier input's output. Tooling only; output-identical.
 
 - **Render goldens pin the portamento duration and pitch-LFO depth laws.**
   `tools/play-goldens` gains `porta-deamon` and `lfo-magic`; reverting either

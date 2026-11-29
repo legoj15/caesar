@@ -87,7 +87,10 @@ Single files taken out of an archive work too, whatever they are called: a
 `.bcwar` (wave archive) or `.bcgrp` (group) becomes a folder of the same. A
 `.bcbnk` bank needs the wave archives of the archive it came from, so on its own
 it is only converted if it uses no samples, and is otherwise refused with a
-message saying so.
+message saying so; likewise, a bank inside a loose `.bcgrp` that uses samples is
+written out as it is and reported, not converted. caesar never writes over a file
+you gave it, and if two of the files you give it would write the same output, the
+second is skipped with a message.
 
 ## Listening to the output
 

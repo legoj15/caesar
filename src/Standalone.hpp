@@ -2,6 +2,8 @@
 
 #include "Options.hpp"
 
+#include <filesystem>
+#include <set>
 #include <string>
 
 struct ParseContext;
@@ -19,6 +21,38 @@ enum class ChildKind
 	Cbnk,
 	Cseq,
 	Cgrp
+};
+
+// The paths one run has to keep apart, shared by all its inputs. Loose outputs
+// of different inputs land in the same -o folder, where two inputs of one name
+// (a wave 0.bcwav from two folders: both want 0.wav) would silently replace each
+// other; and an output must never land on a file that is itself an input of the
+// run, or inside a folder that holds one (the input is read into memory first, so
+// writing over it reports success and destroys the file).
+//
+// Name every input of the run first (AddInput), then claim each output just
+// before writing it. A refused claim throws a one-line reason naming the path.
+// Archives are inputs here (so nothing is written over one) but their own
+// output folders are not claimed: an archive path is unchanged by this.
+class OutputClaims
+{
+public:
+	// Names an input of the run: its file, and every folder it lies in.
+	void AddInput(const std::string& fileName);
+
+	// An output file: refused if it is an input of the run, or an earlier input
+	// of the run already wrote it.
+	void ClaimFile(const std::filesystem::path& output);
+
+	// An output folder (everything an input writes under it): refused if any
+	// input of the run lies inside it, or an earlier input of the run already
+	// wrote it.
+	void ClaimFolder(const std::filesystem::path& folder);
+
+private:
+	std::set<std::string> InputFiles;
+	std::set<std::string> InputFolders;
+	std::set<std::string> Written;
 };
 
 // What the first four bytes of the file say it is. The file's name is never
@@ -42,16 +76,21 @@ ChildKind SniffChild(const std::string& fileName);
 //         with samples is refused (see below).
 //   CWAR  <dir>/<name>/<n>.bcwav and <n>.wav, one pair per wave.
 //   CGRP  <dir>/<name>/..., laid out as a group inside an archive lays out
-//         its files, except that its banks are not converted (see below).
+//         its files, except that a bank that names samples is not converted
+//         (see below).
 // <name> is the input's name without its last extension.
 //
 // A bank's samples are named by index into its archive's wave-archive table,
 // which a loose file does not carry; resolving them against anything else
 // would write a SoundFont of the wrong samples. So a CBNK that names samples
-// throws a one-line reason, and a CGRP's banks are written out as .bcbnk,
-// parsed, and reported in the default notice instead of converted.
+// throws a one-line reason, and a CGRP's banks that name samples are written
+// out as .bcbnk, parsed, and reported in the default notice instead of
+// converted. A bank that names none needs no table and converts in either.
+//
+// Every output is checked against `claims` (below) before it is written; a
+// refused one throws, so the run reports it as that input's failure.
 //
 // Returns false after a parse failure the context already printed; throws
 // std::runtime_error with the reason otherwise (the caller prints it, as it
 // does for any other input).
-bool ExtractChild(ChildKind kind, const std::string& fileName, const Options& opts, ParseContext& ctx, const std::string& outputDir);
+bool ExtractChild(ChildKind kind, const std::string& fileName, const Options& opts, ParseContext& ctx, const std::string& outputDir, OutputClaims& claims);

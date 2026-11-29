@@ -1261,13 +1261,65 @@ def build_standalone_cbnk_samples():
 
 def build_standalone_cgrp():
     # ExtractChild -> Cgrp::Parse/Export in standalone mode: a wave archive, a bank
-    # with a sample and a sequence. The wave archive and sequence convert; the
-    # bank is written out and parsed but not converted (no wave-archive table).
+    # that names a sample, a bank that names none, and a sequence. The wave archive,
+    # the sequence and the sample-free bank convert; the bank that names a sample is
+    # written out and parsed but not converted (no wave-archive table to resolve it).
     return build_bcgrp([
         (1, build_bcwar([build_cwav_pcm8()])),
         (2, build_cbnk_instruments(1)),
+        (3, build_cbnk_empty()),
         (GROUP_SEQUENCE_FILE_ID, build_cseq()),
     ])[0]
+
+
+# Two different four-sample PCM8 waves, so two loose inputs can be told apart by
+# what they decode to. The decoder widens each byte to the high byte of a 16-bit
+# sample, so a wave's PCM is a zero byte then the sample byte, per sample.
+PCM8_A = b"\x20\x60\xA0\xE0"
+PCM8_B = b"\x10\x50\x90\xD0"
+
+
+def pcm8_decoded(samples):
+    return b"".join(b"\x00" + bytes([byte]) for byte in samples)
+
+
+# The multi-input fixtures: each returns the files to write, as (path relative to
+# the case's own directory, bytes). The case runs `caesar -o <case>/out <files>`, so
+# a path under out/ puts an input inside the output folder.
+
+
+def inputs_cwar_over_its_own_wave():
+    # The wave archive is named 0.bcwav and sits in out/0/, the folder its waves go
+    # to, where wave 0 is written as 0.bcwav: over the input itself.
+    return [("out/0/0.bcwav", build_bcwar([build_cwav_pcm8()]))]
+
+
+def inputs_cgrp_over_its_own_sequence():
+    # The group is named SEQ_7.bcseq and sits in out/SEQ_7/, the folder its files go
+    # to, where its sequence with file id 7 is written as SEQ_7.bcseq: over the input.
+    return [("out/SEQ_%d/SEQ_%d.bcseq" % (GROUP_SEQUENCE_FILE_ID, GROUP_SEQUENCE_FILE_ID),
+             build_standalone_cgrp())]
+
+
+def inputs_wave_name_collision():
+    # Two waves from different folders both named 0.bcwav want out/0.wav; a third,
+    # with its own name, has no quarrel with either.
+    return [("in/a/0.bcwav", build_cwav_pcm8(PCM8_A)),
+            ("in/b/0.bcwav", build_cwav_pcm8(PCM8_B)),
+            ("in/c/other.bcwav", build_cwav_pcm8(PCM8_A))]
+
+
+def inputs_war_name_collision():
+    # Two wave archives from different folders both named W.bcwar want out/W/.
+    return [("in/a/W.bcwar", build_bcwar([build_cwav_pcm8(PCM8_A)])),
+            ("in/b/W.bcwar", build_bcwar([build_cwav_pcm8(PCM8_B)]))]
+
+
+def inputs_output_is_another_input():
+    # The first wave's output, out/0.wav, is the second input: a wave file that
+    # happens to be named .wav.
+    return [("in/0.bcwav", build_cwav_pcm8(PCM8_A)),
+            ("out/0.wav", build_cwav_pcm8(PCM8_B))]
 
 
 def read_wav_pcm(path):
@@ -1312,6 +1364,48 @@ def check_not_written(*relative):
     return check
 
 
+def check_has_types(*extensions):
+    """A check that the folder named for the input holds a file of each type.
+
+    The folder's own name is the stem (the route's contract); what is inside it is
+    named by the archive format, so only the types are looked for.
+    """
+    def check(out_dir, stem):
+        found = set()
+        for _, _, files in os.walk(os.path.join(out_dir, stem)):
+            found.update(os.path.splitext(name)[1].lower() for name in files)
+        missing = [ext for ext in extensions if ext not in found]
+        return "no %s file written" % ", ".join(missing) if missing else None
+    return check
+
+
+def check_unchanged(relative, expected):
+    """A check that a file (relative to -o) still holds exactly `expected`."""
+    def check(out_dir, stem):
+        path = os.path.join(out_dir, relative)
+        if not os.path.isfile(path):
+            return "%s is gone" % relative
+        with open(path, "rb") as handle:
+            if handle.read() != bytes(expected):
+                return "%s was overwritten" % relative
+        return None
+    return check
+
+
+def check_wave_pcm(relative, samples, then=None):
+    """A check that a written .wav (relative to -o) decodes to the given PCM8 wave,
+    and that every path in `then` (also relative to -o) was written too."""
+    def check(out_dir, stem):
+        path = os.path.join(out_dir, relative)
+        if not os.path.isfile(path):
+            return "%s was not written" % relative
+        pcm = read_wav_pcm(path)[3]
+        if pcm != pcm8_decoded(samples):
+            return "%s holds the wrong wave (a later input replaced the first)" % relative
+        return check_written(*(then or ()))(out_dir, stem) if then else None
+    return check
+
+
 # ---------------------------------------------------------------------------
 # The fixture table. `marker` is a regex searched in stdout + stderr; `forbid`
 # (control only) must NOT appear. Markers are the family markers the code
@@ -1329,9 +1423,13 @@ def check_not_written(*relative):
 # the program ends on its own. `ext` is the fixture's file-name suffix (a standalone
 # child file is not a .bcsar); `check(out_dir, stem)` looks at what was written under
 # -o once the exit code and marker have passed, and returns None or a reason it failed.
+# `inputs` (instead of `build`, which is then None) is a callable returning several
+# files to give caesar in one run, as (path relative to the case's own directory,
+# bytes); the run's -o is that directory's out/ (so a path under out/ is an input
+# inside the output folder), and `check`'s out_dir is that folder.
 Case = collections.namedtuple(
-    "Case", "name mechanism build expect_exit marker forbid args tool_markers ext check",
-    defaults=((), {}, ".bcsar", None),
+    "Case", "name mechanism build expect_exit marker forbid args tool_markers ext check inputs",
+    defaults=((), {}, ".bcsar", None, None),
 )
 
 CASES = [
@@ -1407,7 +1505,7 @@ CASES = [
          ext=".bcwav", check=check_not_written("{stem}.wav")),
     Case("standalone-cwar", "a loose .bcwar's waves are written into a folder named for it",
          build_standalone_cwar, 0, r"\S", r"ERROR IN",
-         ext=".bcwar", check=check_written("{stem}/0.bcwav", "{stem}/0.wav")),
+         ext=".bcwar", check=check_has_types(".bcwav", ".wav")),
     Case("standalone-cseq", "a loose .bcseq converts to a .mid under -o",
          build_standalone_cseq, 0, r"\S", r"ERROR IN",
          ext=".bcseq", check=check_written("{stem}.mid")),
@@ -1417,15 +1515,30 @@ CASES = [
     Case("standalone-cbnk-samples", "a loose .bcbnk that names samples is refused, with no output",
          build_standalone_cbnk_samples, 1, r"MESSAGE", None,
          ext=".bcbnk", check=check_not_written("{stem}.sf2")),
-    Case("standalone-cgrp", "a loose .bcgrp extracts its waves and sequence; its bank is written but not converted",
-         build_standalone_cgrp, 0, r"\S", r"ERROR IN",
-         ext=".bcgrp",
-         check=lambda out_dir, stem: (
-             check_written("{stem}/WARC_1/0.wav", "{stem}/BANK_2/BANK_2.bcbnk", "{stem}/SEQ_7.mid")(out_dir, stem)
-             or check_not_written("{stem}/BANK_2/BANK_2.sf2")(out_dir, stem))),
-    Case("standalone-cgrp-bank-notice", "the bank a loose group could not convert is reported in the default notice",
+    Case("standalone-cgrp", "a loose .bcgrp extracts its waves, sequence and sample-free bank; a bank that names a sample is written but reported, not converted",
          build_standalone_cgrp, 0, r"content skipped or approximated", r"ERROR IN",
-         ext=".bcgrp"),
+         ext=".bcgrp", check=check_has_types(".wav", ".bcwav", ".mid", ".bcbnk", ".sf2")),
+    Case("standalone-cwar-over-its-own-wave", "a loose .bcwar inside its own output folder would overwrite itself: refused, input intact",
+         None, 1, r"MESSAGE", None,
+         check=check_unchanged("0/0.bcwav", build_bcwar([build_cwav_pcm8()])),
+         inputs=inputs_cwar_over_its_own_wave),
+    Case("standalone-cgrp-over-its-own-sequence", "a loose .bcgrp inside its own output folder would overwrite itself: refused, input intact",
+         None, 1, r"MESSAGE", None,
+         check=check_unchanged("SEQ_%d/SEQ_%d.bcseq" % (GROUP_SEQUENCE_FILE_ID, GROUP_SEQUENCE_FILE_ID),
+                               build_standalone_cgrp()),
+         inputs=inputs_cgrp_over_its_own_sequence),
+    Case("standalone-wave-name-collision", "two loose waves with one name: the second is refused, the first's .wav stays",
+         None, 1, r"MESSAGE", None,
+         check=check_wave_pcm("0.wav", PCM8_A, then=("other.wav",)),
+         inputs=inputs_wave_name_collision),
+    Case("standalone-war-name-collision", "two loose wave archives with one name: the second is refused, the first's folder stays",
+         None, 1, r"MESSAGE", None,
+         check=check_wave_pcm("W/0.wav", PCM8_A),
+         inputs=inputs_war_name_collision),
+    Case("standalone-output-is-another-input", "a loose wave whose .wav would land on another input of the run: refused, that input intact",
+         None, 1, r"MESSAGE", None,
+         check=check_unchanged("0.wav", build_cwav_pcm8(PCM8_B)),
+         inputs=inputs_output_is_another_input),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -1443,18 +1556,36 @@ def run_case(case, caesar, work, out_dir):
 
     The path is None for a fixture that writes no file (the missing-file case).
     """
-    fixture = os.path.join(work, "fixtures", case.name + case.ext)
-    data = case.build()
-    if data is not None:
-        with open(fixture, "wb") as handle:
-            handle.write(bytes(data))
-    path = fixture if data is not None else None
+    if case.inputs is not None:
+        # Several inputs in one run, in a directory of the case's own that starts
+        # empty every time (a kept work directory must not carry a past run's output).
+        case_dir = os.path.join(work, "cases", case.name)
+        shutil.rmtree(case_dir, ignore_errors=True)
+        out_dir = os.path.join(case_dir, "out")
+        os.makedirs(out_dir)
+        fixtures = []
+        for relative, data in case.inputs():
+            target = os.path.join(case_dir, relative)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(target, "wb") as handle:
+                handle.write(bytes(data))
+            fixtures.append(target)
+        fixture = fixtures[0]
+        path = fixture
+    else:
+        fixture = os.path.join(work, "fixtures", case.name + case.ext)
+        data = case.build()
+        if data is not None:
+            with open(fixture, "wb") as handle:
+                handle.write(bytes(data))
+        fixtures = [fixture]
+        path = fixture if data is not None else None
 
     # cwd is the work directory so any stray relative output lands there, never
     # in the caller's checkout.
     try:
         proc = subprocess.run(
-            [caesar, "-o", out_dir] + list(case.args) + [fixture],
+            [caesar, "-o", out_dir] + list(case.args) + fixtures,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

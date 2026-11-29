@@ -127,22 +127,37 @@ The `standalone-*` fixtures are not archives: each is one child file given
 to caesar alone (`ext` in the case row is its name suffix; main routes by the
 file's magic, never its name, and `ExtractChild` in `src/Standalone.cpp` does the
 rest). They are the only fixtures with an output check (`check`, run once the exit
-code and marker pass: it reads what landed under `-o`). `standalone-cwav-ima` is
-the one that pins bytes: a codec-3 wave (`build_cwav_ima(IMA_CODES)`) whose
+code and marker pass: it reads what landed under `-o`). The checks for a wave
+archive and a group look for files of each type under the folder named for the
+input, not for the names the archive format gives the files inside.
+`standalone-cwav-ima` is the one that pins bytes: a codec-3 wave (`build_cwav_ima(IMA_CODES)`) whose
 codes visit all 89 step sizes, every index adjustment and both predictor rails,
 converted and compared with `IMA_EXPECTED_PCM`, a literal that came from
 `vgmstream-cli -i` (r2023) on the same file and equals a textbook reference
 decoder, so it does not move with caesar's decoder. Changing any one step size or
 adjustment by one, or the nibble order, the predictor clamp, the `step/8` term or
-the starting step index, fails it (the mutation run is in the HISTORY entry for
-#59). To change the codes or the rate, regenerate the literal the same way: build
-the file, decode it with vgmstream, cross-check against a reference, paste the
-hex. `standalone-cwar`, `-cseq` and `-cbnk-empty` check that each format converts;
+the starting step index, fails it (the mutation run is in docs/HISTORY.md, #59).
+To change the codes or the rate, regenerate the literal the same way: build the
+file, decode it with vgmstream, cross-check against a reference, paste the hex.
+`standalone-cwar`, `-cseq` and `-cbnk-empty` check that each format converts;
 `-cbnk-samples` that a bank naming samples is refused (nonzero exit, no `.sf2`);
-`-cgrp` and `-cgrp-bank-notice` that a loose group extracts its waves and sequence,
-writes its bank out unconverted, and says so in the default notice;
-`-cwav-adpcm-offset-outside` that a damaged loose wave stops at the bounds check.
-All of them fail on a build without the loose-file route.
+`-cgrp` that a loose group extracts its waves and sequence, converts a bank that
+names no sample, and writes a bank that names one out unconverted and says so in
+the default notice; `-cwav-adpcm-offset-outside` that a damaged loose wave stops at
+the bounds check. All of them fail on a build without the loose-file route.
+
+More (`standalone-*-over-its-own-*`, `-name-collision`,
+`-output-is-another-input`) give caesar several inputs in one run, or an input
+inside the output folder (a case's `inputs` instead of `build`; the run's `-o` is
+the case directory's `out/`, which starts empty every time). Each is a refusal
+that must leave the file already on disk as it was: a wave archive named `0.bcwav`
+or a group named `SEQ_7.bcseq` inside its own output folder would have its first
+wave or its sequence written over it; two waves or wave archives of one name from
+different folders both want the same output; a wave's `.wav` would land on another
+input of the run. Each must exit 1 with a `MESSAGE` line, and the check then reads
+the file back (the first input's output, or the input itself, unchanged). Without
+the refusals every one of them reports success, or fails some other way, with the
+file destroyed.
 
 ## The crash check
 

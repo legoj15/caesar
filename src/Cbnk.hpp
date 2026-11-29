@@ -183,6 +183,11 @@ struct Cbnk
 	// or Serialize.
 	bool Parse();
 
+	// How many samples the bank names that live in a wave archive (a sample with
+	// an id from 0xF000 up is a sentinel the exporter never resolves). A bank that
+	// names none needs no wave-archive table to be converted. Call after Parse().
+	size_t NamedSampleCount() const;
+
 	// Build and write the .sf2 from the parsed model, resolving live Cwav samples
 	// from the shared Cwars. The per-sample <id>.wav stdout echo, the release-127
 	// warning, and the missing-sample throw fire here. Call only after Parse().

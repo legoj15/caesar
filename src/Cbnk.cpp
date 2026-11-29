@@ -617,6 +617,12 @@ bool Cbnk::Parse()
 	return true;
 }
 
+size_t Cbnk::NamedSampleCount() const
+{
+	return static_cast<size_t>(count_if(Cwavs.begin(), Cwavs.end(),
+		[](const CbnkCwav& cwav) { return cwav.Id < 0xF000; }));
+}
+
 // Build the SoundFont from the parsed model and write the .sf2 beside FileName,
 // resolving each sample live from its owning Cwar at emit time. Reads model state
 // and the shared Cwars only. The per-sample <id>.wav stdout echo, the release-127

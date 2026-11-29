@@ -55,6 +55,26 @@ int main(int argc, char* argv[])
 
 	int exitCode = 0;
 
+	// Every input of the run, named before the first is converted, so a loose
+	// file's output is never written over another input (Standalone.hpp). The
+	// options are skipped as the loop below skips them: -o takes a value, the
+	// others are bare. (A later option the loop learns that this does not is only
+	// reserved as a path no output lands on.)
+	OutputClaims claims;
+
+	for (int j = 1; j < argc; ++j)
+	{
+		if (!strcmp(argv[j], "-o") || !strcmp(argv[j], "--output-dir"))
+		{
+			++j;
+		}
+		else if (strcmp(argv[j], "-v") && strcmp(argv[j], "--version") && strcmp(argv[j], "-p") && strcmp(argv[j], "-w")
+			&& strcmp(argv[j], "--pad-sustain") && strncmp(argv[j], "--pad-sustain=", 14))
+		{
+			claims.AddInput(argv[j]);
+		}
+	}
+
 	// -w is parsed positionally in this same argv loop, so accumulate it here
 	// and apply it to each input's own context below; it affects only the
 	// inputs that follow it on the command line (unchanged positional
@@ -141,7 +161,7 @@ int main(int argc, char* argv[])
 
 				if (child != ChildKind::None)
 				{
-					if (!ExtractChild(child, argv[i], opts, ctx, outputDir))
+					if (!ExtractChild(child, argv[i], opts, ctx, outputDir, claims))
 					{
 						exitCode = 1;
 					}

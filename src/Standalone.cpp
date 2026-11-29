@@ -8,6 +8,7 @@
 #include "VoiceModel.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -65,20 +66,74 @@ namespace
 		}
 	};
 
-	// An output file must never be the input: the converter reads the input into
-	// memory first, so overwriting it would succeed and destroy the only copy.
-	void RefuseInput(const path& output, const path& input)
+	// The key two spellings of one path share: its canonical form (the part that
+	// exists is resolved on disk, so the case and any links are the file system's),
+	// in lower case where the file system ignores case.
+	string KeyOf(const path& p)
 	{
 		error_code ec;
+		path full = weakly_canonical(p, ec);
 
-		if (exists(output, ec) && equivalent(output, input, ec))
+		if (ec || full.empty())
 		{
-			throw runtime_error("the output file would overwrite the input: " + output.string());
+			full = absolute(p, ec).lexically_normal();
 		}
+
+		string key = (full.empty() ? p : full).generic_u8string();
+
+#ifdef _WIN32
+		transform(key.begin(), key.end(), key.begin(), [](unsigned char c) { return static_cast<char>(tolower(c)); });
+#endif
+
+		return key;
 	}
 }
 
-bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, ParseContext& ctx, const string& outputDir)
+void OutputClaims::AddInput(const string& fileName)
+{
+	string key = KeyOf(path(fileName));
+
+	InputFiles.insert(key);
+
+	// Every folder above the file, found from the key itself: the folder list is
+	// what lets a folder claim ask "does any input lie inside" in one lookup.
+	for (size_t cut = key.rfind('/'); cut != string::npos && cut > 0; cut = key.rfind('/', cut - 1))
+	{
+		InputFolders.insert(key.substr(0, cut));
+	}
+}
+
+void OutputClaims::ClaimFile(const path& output)
+{
+	string key = KeyOf(output);
+
+	if (InputFiles.count(key) != 0)
+	{
+		throw runtime_error("refusing to write " + output.string() + ": it is an input of this run");
+	}
+
+	if (!Written.insert(key).second)
+	{
+		throw runtime_error("refusing to write " + output.string() + ": an earlier input of this run already wrote it");
+	}
+}
+
+void OutputClaims::ClaimFolder(const path& folder)
+{
+	string key = KeyOf(folder);
+
+	if (InputFolders.count(key) != 0)
+	{
+		throw runtime_error("refusing to write into " + folder.string() + ": an input of this run lies inside it");
+	}
+
+	if (!Written.insert(key).second)
+	{
+		throw runtime_error("refusing to write into " + folder.string() + ": an earlier input of this run already wrote there");
+	}
+}
+
+bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, ParseContext& ctx, const string& outputDir, OutputClaims& claims)
 {
 	path input(fileName);
 	string name = input.stem().string();
@@ -112,14 +167,14 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 	{
 		case ChildKind::Cwav:
 		{
-			RefuseInput(dir / (name + ".wav"), input);
-
 			Cwav wav(childName(dir, ".bcwav"), bytes.data(), length, ctx);
 
 			if (!wav.Parse())
 			{
 				return false;
 			}
+
+			claims.ClaimFile(dir / (name + ".wav"));
 
 			wav.ExportWav();
 
@@ -128,8 +183,6 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 
 		case ChildKind::Cseq:
 		{
-			RefuseInput(dir / (name + ".mid"), input);
-
 			Cseq seq(childName(dir, ".bcseq"), bytes.data(), length, ctx);
 
 			// No INFO record names this sequence's bank, so no voice model can measure
@@ -138,15 +191,26 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 			SeqVoiceBinding noBank;
 			const SeqVoiceBinding* voices = (opts.VoiceModels != nullptr) ? &noBank : nullptr;
 
-			return seq.Parse() && seq.Export(0, 0xFFFF, voices);
+			if (!seq.Parse())
+			{
+				return false;
+			}
+
+			claims.ClaimFile(dir / (name + ".mid"));
+
+			return seq.Export(0, 0xFFFF, voices);
 		}
 
 		case ChildKind::Cbnk:
 		{
-			RefuseInput(dir / (name + ".sf2"), input);
+			// The table the bank's samples would resolve through, empty: a loose bank
+			// has none. It outlives the bank (declared first).
+			WarTable none;
 
-			// No wave-archive table: the bank's sample indices are neither checked nor
-			// resolved while it parses.
+			// Built without it, though: with a table to check against, Parse would
+			// reject any sample index as past the end of an empty table, and the bank
+			// would fail with that instead of the reason below. With none, indices are
+			// neither checked nor resolved while it parses.
 			Cbnk bank(childName(dir, ".bcbnk"), bytes.data(), length, nullptr, opts, ctx);
 
 			if (!bank.Parse())
@@ -154,20 +218,16 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 				return false;
 			}
 
-			// Samples with an id from 0xF000 up are sentinels the exporter never
-			// resolves; any other one is a wave in an archive this file lacks.
-			size_t samples = static_cast<size_t>(count_if(bank.Cwavs.begin(), bank.Cwavs.end(),
-				[](const CbnkCwav& cwav) { return cwav.Id < 0xF000; }));
-
-			if (samples != 0)
+			if (size_t samples = bank.NamedSampleCount())
 			{
 				throw runtime_error("cannot convert a bank on its own: it names " + to_string(samples)
 					+ " sample(s) stored in its archive's wave archives, which this file does not carry; convert the archive (or group) that holds it");
 			}
 
-			// Nothing is looked up through the table when no sample is named, but give
-			// Export one to stand on rather than a null.
-			WarTable none;
+			claims.ClaimFile(dir / (name + ".sf2"));
+
+			// Nothing is looked up through the table when no sample is named; give
+			// Export the empty one to stand on rather than a null.
 			bank.Cwars = &none;
 
 			return bank.Export();
@@ -178,17 +238,26 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 			// A wave archive's waves go in a folder of its own, as they do inside an
 			// archive. The folder is named for the input; the input is not copied in.
 			path warDir = dir / name;
-			create_directories(warDir);
 
 			Cwar war(childName(warDir, ".bcwar"), bytes.data(), length, false, ctx);
 
-			return war.Parse() && war.Export();
+			if (!war.Parse())
+			{
+				return false;
+			}
+
+			// Every wave goes under the folder, so the folder is what is claimed: an
+			// input inside it (a wave archive named 0.bcwav in its own folder) would be
+			// written over by its first wave.
+			claims.ClaimFolder(warDir);
+			create_directories(warDir);
+
+			return war.Export();
 		}
 
 		case ChildKind::Cgrp:
 		{
 			path groupDir = dir / name;
-			create_directories(groupDir);
 
 			// No archive stands behind the group: no name table, no wave-archive record
 			// order, no sequences already converted.
@@ -199,7 +268,17 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 			Cgrp group(childName(groupDir, ".bcgrp"), bytes.data(), length, &wars.Table, cseqsFromCsar, namesFromCsar, opts, ctx);
 			group.Standalone = true;
 
-			return group.Parse() && group.Export();
+			if (!group.Parse())
+			{
+				return false;
+			}
+
+			// The group's files go in the folder, one level and two down; claimed whole,
+			// as a wave archive's are.
+			claims.ClaimFolder(groupDir);
+			create_directories(groupDir);
+
+			return group.Export();
 		}
 
 		default:

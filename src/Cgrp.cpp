@@ -480,12 +480,19 @@ bool Cgrp::Export()
 
 		if (Standalone)
 		{
-			// The bank is a valid file, written out above; what it cannot be is
-			// converted, for want of the archive's wave-archive table (see the member).
-			Ctx.Warning(Cbnks[i]->Data, "bank " + path(Cbnks[i]->FileName).filename().string() + " not converted: its samples are named by its archive's wave-archive table, which a standalone group does not carry",
-				"banks not converted (a standalone group has no wave-archive table to resolve their samples)");
+			// The bank is a valid file, written out above. One that names samples
+			// cannot be converted, for want of the archive's wave-archive table (see
+			// the member); one that names none looks nothing up and is converted.
+			if (size_t samples = Cbnks[i]->NamedSampleCount())
+			{
+				Ctx.Warning(Cbnks[i]->Data, "bank " + path(Cbnks[i]->FileName).filename().string() + " not converted: it names " + to_string(samples)
+					+ " sample(s) by index into its archive's wave-archive table, which a standalone group does not carry",
+					"banks not converted (they name samples in their archive's wave-archive table, which a standalone group does not carry)");
 
-			continue;
+				continue;
+			}
+
+			Cbnks[i]->Cwars = Cwars;
 		}
 
 		if (!Cbnks[i]->Export())
