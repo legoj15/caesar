@@ -518,8 +518,27 @@ bool Csar::Parse()
 		switch (cseq.Type)
 		{
 			case 0x2201:
-			case 0x2202:
 				break;
+
+			case 0x2202:
+			{
+				// A wave-sound record names which wave sound of its CWSD file it plays,
+				// in the first word of its detail structure. The word is only a binding
+				// for the exporter, so a detail outside the archive leaves the record
+				// unbound instead of refusing an archive that always parsed.
+				uint64_t detail = static_cast<uint64_t>(cseq.Offset) + cseq.CbnkOffset;
+
+				if (detail + 4 <= static_cast<uint64_t>(Length))
+				{
+					uint8_t* detailPos = Data + detail;
+					cseq.WaveSoundIndex = Ctx.ReadFixLen(detailPos, 4);
+					cseq.HasWaveSound = true;
+				}
+
+				cseq.WaveSoundName = TypedName(cseqSymbol, "WSD");
+
+				break;
+			}
 
 			case 0x2203:
 			{
@@ -704,6 +723,70 @@ bool Csar::Export(const string& archiveDir)
 	// constructed -- reproduces those tags and that order byte-for-byte, which a
 	// pure parse pass could not (it has no child frames pushed).
 
+	// The wave sound files the archive embeds directly, by file id, found from its
+	// sound records and (after the walk) from the FILE table, and converted last (see
+	// WaveSounds). A file whose bytes are not a wave sound file, or whose own length
+	// word runs past the archive, is a notice and not converted; it never fails the
+	// archive.
+	enum class WaveSoundFile { WaveSound, NotAWaveSound, PastEnd };
+
+	map<int, pair<uint8_t*, uint32_t>> archiveWaveSounds;
+	map<int, WaveSoundFile> locatedWaveSounds;
+
+	auto locateWaveSound = [&](size_t id) -> WaveSoundFile
+	{
+		auto known = locatedWaveSounds.find(static_cast<int>(id));
+
+		if (known != locatedWaveSounds.end())
+		{
+			return known->second;
+		}
+
+		const CsarFile& file = Files[id];
+		WaveSoundFile verdict = WaveSoundFile::NotAWaveSound;
+
+		if (static_cast<uint64_t>(file.Offset) + 16 <= static_cast<uint64_t>(Length))
+		{
+			uint8_t* pos = Data + file.Offset;
+
+			if (static_cast<uint32_t>(Ctx.ReadFixLen(pos, 4, false)) == 0x43575344)
+			{
+				pos += 8;
+
+				uint32_t cwsdLength = Ctx.ReadFixLen(pos, 4);
+
+				pos -= 16;
+
+				if (static_cast<uint64_t>(file.Offset) + cwsdLength > static_cast<uint64_t>(Length))
+				{
+					verdict = WaveSoundFile::PastEnd;
+
+					Ctx.Warning(pos, "wave sound file runs past the end of the archive", CwsdNotice::PastEnd);
+				}
+				else
+				{
+					verdict = WaveSoundFile::WaveSound;
+					archiveWaveSounds[static_cast<int>(id)] = { pos, cwsdLength };
+				}
+			}
+		}
+
+		locatedWaveSounds[static_cast<int>(id)] = verdict;
+		WaveSounds.Seen.insert(static_cast<int>(id));
+
+		return verdict;
+	};
+
+	WaveSounds.Cwars = &Cwars;
+
+	for (const CsarCseq& cseq : CseqRecords)
+	{
+		if (cseq.Type == 0x2202 && cseq.HasWaveSound)
+		{
+			WaveSounds.Names[static_cast<int>(cseq.Id)][cseq.WaveSoundIndex].push_back(cseq.WaveSoundName);
+		}
+	}
+
 	// File-table words first (the newest frame is still the archive's own -- no
 	// child built yet).
 	for (const CsarFile& file : Files)
@@ -856,7 +939,16 @@ bool Csar::Export(const string& archiveDir)
 
 			case 0x2202:
 			{
-				Ctx.Warning(Data + cseq.WarnOffset, "Skipping CWSD", "CWSD wave-sound blocks skipped (sound effects not extracted)");
+				// A wave sound plays from a CWSD file, which holds many of them. When the
+				// archive embeds that file directly, find it here; one inside a group is
+				// found by the group's walk, and one in neither is reported once the walk
+				// is over. The conversion itself waits for the end of the walk (see
+				// WaveSounds).
+				if (cseq.Id < Files.size() && Files[cseq.Id].Internal
+					&& locateWaveSound(cseq.Id) == WaveSoundFile::NotAWaveSound)
+				{
+					Ctx.Warning(Data + cseq.WarnOffset, "wave sound record names a file that is not a wave sound file", CwsdNotice::NotAWaveSoundFile);
+				}
 
 				break;
 			}
@@ -1006,6 +1098,7 @@ bool Csar::Export(const string& archiveDir)
 			// Csar::Data is alive, so borrowing is safe -- and the spans it hands
 			// its own Cbnk/Cseq children are windows into this same Csar::Data.
 			Cgrp group(grpFile, pos, cgrpLength, &Cwars, CseqsFromCsar, NamesById, Opts, Ctx);
+			group.WaveSounds = &WaveSounds;
 
 			// Parse the group's model, then run its child-dump/recurse walk, back to
 			// back (mirrors the other children): the two-loop deferral inside the
@@ -1023,6 +1116,45 @@ bool Csar::Export(const string& archiveDir)
 			// wave archives and sequences it references stay absent (their named
 			// directories are left empty). Surface it instead of dropping silently.
 			Ctx.Warning(Data + cgrp.Offset, "group " + cgrp.FileName + " lives in an external .bcgrp (not loaded)", "external group files not loaded (their banks/sequences are absent)");
+		}
+	}
+
+	// A wave sound file in the FILE table that no sound record names and no group
+	// listed (an unused one, often with no wave sounds at all) is still dumped and
+	// converted, its wave sounds written under their index: every file the table holds
+	// is looked at, and only one that says it is a wave sound file is taken.
+	for (size_t id = 0; id < Files.size(); ++id)
+	{
+		if (Files[id].Internal)
+		{
+			locateWaveSound(id);
+		}
+	}
+
+	// The wave sounds the archive embeds directly, last: every wave archive of the
+	// archive, direct or in a group, is stored by now, so each file's waves resolve
+	// against the whole table (the files inside a group were converted at the end of
+	// their group's own walk, against that group's table). A file a group lists too is
+	// the same physical file and is converted once, by the group; an archive copy that
+	// merely has the same bytes as a group's is a different file, resolved against
+	// this finished table, and is converted as well (WSD_<id>_2).
+	for (const auto& entry : archiveWaveSounds)
+	{
+		WaveSounds.Convert(Ctx, entry.first, entry.second.first, entry.second.second, nullptr, baseDir);
+	}
+
+	// Then the wave sounds of the groups' files that their own tables could not
+	// resolve, against the finished table: a wave archive only a later group stores.
+	WaveSounds.Finish();
+
+	// A wave sound whose file is in neither the archive's FILE section nor an embedded
+	// group (an external file, or a group that lives in an external .bcgrp) has nothing
+	// to convert; say so rather than leave it silent.
+	for (const CsarCseq& cseq : CseqRecords)
+	{
+		if (cseq.Type == 0x2202 && WaveSounds.Seen.count(static_cast<int>(cseq.Id)) == 0)
+		{
+			Ctx.Warning(Data + cseq.WarnOffset, "wave sound file is not embedded in this archive", "wave sounds in files that are not embedded in this archive (not extracted)");
 		}
 	}
 

@@ -887,6 +887,215 @@ def build_playable_archive(sequence, bank, war, track_mask=0xFFFF, more_banks=()
     return bytes(header + strg + info + file_block)
 
 
+def build_cwsd(wave_ids=((0x05000000, 0),), info_flags=0x303, pad_byte=0, note_fields=False):
+    """A wave sound file (Cwsd::Parse) holding one wave sound, laid out the way the
+    corpus lays one out: a 0x20-byte header with a one-entry block table, the INFO
+    block (the wave-id table, then the wave sound table), and the sound's own
+    structures one after another -- its info (flags 0x303: pan, pitch, an offset to
+    four send bytes, an offset to an ADSHR reference), one track holding one note
+    event at position 0 with length 0, and one note info (wave index 0, no flags).
+    The four bytes after the event are alignment padding; `pad_byte` writes into
+    them, which no field accounts for.
+
+    Returns (bytes, layout) where layout holds the absolute offsets the mutations
+    patch.
+    """
+    layout = {}
+
+    waveids_at = 0x38
+    sounds_at = waveids_at + 4 + 8 * len(wave_ids)
+    item_at = sounds_at + 12
+    info_at = item_at + 0x18
+    tracks_at = info_at + 0x2C
+    notes_at = tracks_at + 0x30
+
+    layout["waveids"] = waveids_at
+    layout["info"] = info_at
+    layout["pad"] = tracks_at + 0x2C
+
+    body = bytearray()
+
+    # INFO body: the two table references, offsets relative to the first byte
+    # after the INFO header (0x28).
+    body += u16(0x0100) + u16(0) + u32(waveids_at - 0x28)
+    body += u16(0x0101) + u16(0) + u32(sounds_at - 0x28)
+
+    body += u32(len(wave_ids))
+    for item_id, wave in wave_ids:
+        body += u32(item_id) + u32(wave)
+
+    # The wave sound table: one reference to the item, relative to the table.
+    body += u32(1) + u16(0x4900) + u16(0) + u32(12)
+
+    # The item: its info, its track table and its note table, relative to the item.
+    body += u16(0x4901) + u16(0) + u32(info_at - item_at)
+    body += u16(0x0101) + u16(0) + u32(tracks_at - item_at)
+    body += u16(0x0101) + u16(0) + u32(notes_at - item_at)
+
+    # The info: flags, pan (centre), pitch (1.0), the offsets of the four send
+    # bytes and of the ADSHR reference (from the info), then those: the sends
+    # (main 127, one small effect send) padded to 8, the reference (type 0, offset
+    # 8 from itself) and the five ADSHR bytes padded to 8.
+    body += u32(info_flags) + u32(0x40) + struct.pack("<f", 1.0) + u32(0x14) + u32(0x1C)
+    body += bytes([127, 2, 0, 0]) + b"\0" * 4
+    body += u16(0) + u16(0) + u32(8)
+    body += bytes([127, 127, 127, 127, 127]) + b"\0" * 3
+
+    # The track table (one track), the track's reference to its event table, the
+    # event table (one event) and the event: position 0, length 0, note 0. The
+    # offsets are relative to each table.
+    body += u32(1) + u16(0x4903) + u16(0) + u32(12)
+    body += u16(0) + u16(0) + u32(8)
+    body += u32(1) + u16(0x4904) + u16(0) + u32(12)
+    body += struct.pack("<f", 0.0) + struct.pack("<f", 0.0) + u32(0)
+    body += bytes([pad_byte]) * 4
+
+    # The note table (one note) and the note info: wave 0 of the wave-id table,
+    # and either no optional fields (every note in the corpus) or all five: the
+    # original key, the volume, the pan, a pitch ratio and an ADSHR reference
+    # (an offset from the note info to a reference, whose offset from itself
+    # leads to the five bytes).
+    body += u32(1) + u16(0x4902) + u16(0) + u32(12)
+
+    if note_fields:
+        body += u32(0) + u32(0x20F)
+        body += u32(64) + u32(100) + u32(0x2020) + struct.pack("<f", 2.0) + u32(0x1C)
+        body += u16(0) + u16(0) + u32(8)
+        body += bytes([10, 20, 30, 40, 50]) + b"\0" * 3
+    else:
+        body += u32(0) + u32(0)
+
+    info_length = 8 + len(body)
+    total = 0x20 + info_length
+
+    cwsd = bytearray(b"CWSD")
+    cwsd += b"\xFF\xFE" + u16(0x20) + u32(0x01000100) + u32(total)
+    cwsd += u16(1) + u16(0)
+    cwsd += u16(0x6800) + u16(0) + u32(0x20) + u32(info_length)
+    cwsd += b"INFO" + u32(info_length)
+    cwsd += body
+
+    return cwsd, layout
+
+
+def build_wsd_archive(internal_files, groups, war_ids, sound_file):
+    """An archive with wave sounds in it. `internal_files` are blobs the archive embeds
+    directly (file ids 0..k-1, in order); `groups` are group blobs (build_bcgrp), also
+    embedded directly (ids k..k+g-1) and each given its group record; `war_ids` are
+    the file ids the INFO wave archive records name, in record order (a record's
+    position is what a wave sound's wave-id table refers to); `sound_file` is the file
+    id the one sound record names, which is called "A" (the one string) and plays wave
+    sound 0 of that file. File records of type 0 (absent) fill the file table up to the
+    highest id used, so the ids that live only inside a group are in range."""
+    files = [bytes(b) for b in internal_files] + [bytes(g) for g in groups]
+    first_group = len(internal_files)
+
+    strg = bytearray(b"STRG")
+    strg += u32(0)
+    strg += u32(0x2400) + u32(0x10)
+    strg += u32(0x2401) + u32(0x24)
+    strg += u32(1)
+    strg += u32(0x1F01) + u32(0x10) + u32(2)
+    strg += b"A\0"
+    pad32(strg)
+    strg[4:8] = u32(len(strg))
+
+    strg_off = 0x40
+    info_off = strg_off + len(strg)
+
+    rel_offsets = []
+    cursor = 0x18
+    for blob in files:
+        rel_offsets.append(cursor)
+        cursor += len(blob) + (-len(blob) % 0x20)
+
+    # The sound record (Csar::Parse): the file id, a player id, the volume word, the
+    # type 0x2202 (a wave sound), the offset of its detail from the record, a flags
+    # word and the symbol index; then the detail, whose first word names the wave
+    # sound (an index into the file's wave sound table).
+    sound = bytearray(0x28)
+    sound[0:28] = u32(sound_file) + u32(0) + u32(0x7F) + u32(0x2202) + u32(0x1C) + u32(0) + u32(0)
+    sound[0x1C:0x28] = u32(0) + u32(1) + u32(1)
+
+    tables = dict((table_id, u32(0)) for table_id in INFO_TABLE_IDS)
+    tables[INFO_CSEQ_ID] = info_table(0x2200, [bytes(sound)])
+    tables[INFO_CWAR_ID] = info_table(0x2207, [u32(war_id) + u32(0) + u32(0) for war_id in war_ids])
+    file_records = [
+        u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(rel) + u32(len(blob))
+        for rel, blob in zip(rel_offsets, files)]
+
+    if groups:
+        # A group record (its file id, the Assert'ed 1, symbol index 0) per group.
+        tables[INFO_CGRP_ID] = info_table(0x2208, [
+            u32(first_group + i) + u32(0x1) + u32(0) for i in range(len(groups))])
+
+    while len(file_records) <= max(list(war_ids) + [sound_file]):
+        file_records.append(u32(0))
+
+    tables[INFO_FILE_ID] = info_table(0x220A, file_records)
+
+    refs = bytearray()
+    body = bytearray()
+    cursor = INFO_REFS_SIZE
+    for table_id in INFO_TABLE_IDS:
+        refs += u32(table_id) + u32(cursor)
+        body += tables[table_id]
+        cursor += len(tables[table_id])
+    refs += u32(INFO_END_ID) + u32(cursor)
+
+    info = bytearray(b"INFO")
+    info += u32(0)
+    info += refs + body
+    pad32(info)
+    info[4:8] = u32(len(info))
+
+    file_off = info_off + len(info)
+    file_block = bytearray(b"FILE") + u32(0) + b"\0" * 24
+    for blob in files:
+        file_block += blob
+        pad32(file_block)
+    file_block[4:8] = u32(len(file_block))
+
+    total = 0x40 + len(strg) + len(info) + len(file_block)
+    header = bytearray(0x40)
+    header[0:4] = b"CSAR"
+    header[4:6] = b"\xFF\xFE"
+    header[6:8] = u16(0x40)
+    struct.pack_into("<I", header, 8, 0x02030100)
+    struct.pack_into("<I", header, 12, total)
+    struct.pack_into("<I", header, 16, 3)
+    struct.pack_into("<III", header, 20, 0x2000, strg_off, len(strg))
+    struct.pack_into("<III", header, 32, 0x2001, info_off, len(info))
+    struct.pack_into("<III", header, 44, 0x2002, file_off, len(file_block))
+
+    return bytearray(header + strg + info + file_block)
+
+
+def build_wave_sound_archive(cwsd, in_group=False, group_repeats=(), extra_files=(), sound_file=None):
+    """The common shapes of build_wsd_archive: a wave archive (one PCM8 wave, named
+    WARC_0 or WARC_1 by its record) and a wave sound file (`cwsd`), plus the one sound
+    record that names the CWSD's wave sound 0: Csar::Export finds the file from the
+    record and writes WSD_<id>/A.wav.
+
+    By default both are internal files of the archive (wave archive file 0, CWSD
+    file 1). With `in_group` both sit inside one group instead, the CWSD (file 2)
+    listed BEFORE the wave archive (file 1) it plays: the group's walk must find the
+    CWSD and convert it after the wave archive is stored. `group_repeats` lists
+    further files the group holds under the CWSD's own file id (the same sound file
+    repeated, or a different copy of it). `extra_files` are more blobs the archive
+    embeds directly after the others (no record names them); `sound_file` overrides
+    the file id the sound record names.
+    """
+    war = build_bcwar([build_cwav_pcm8()])
+
+    if in_group:
+        group, _ = build_bcgrp([(2, bytes(cwsd))] + [(2, bytes(r)) for r in group_repeats] + [(1, war)])
+
+        return build_wsd_archive(list(extra_files), [group], [1], 2 if sound_file is None else sound_file)
+
+    return build_wsd_archive([war, bytes(cwsd)] + list(extra_files), [], [0], 1 if sound_file is None else sound_file)
+
+
 def put32(data, offset, value):
     struct.pack_into("<I", data, offset, value)
 
@@ -1202,6 +1411,160 @@ def build_group_seq_warning():
     return build_archive(group_wars=(1, 2), group_sequence=build_cseq(CSEQ_WITH_HOLD))[0]
 
 
+def build_direct_wsd_control():
+    # Not a failure fixture: a wave sound file of the archive's own, one wave
+    # sound that plays wave 0 of the archive's wave archive, named by one sound
+    # record. Csar::Export finds the file from the record, converts it after the
+    # walk, and writes the wave sound as A.wav (the record's symbol), which the
+    # control's marker looks for in the echo. Exit 0.
+    return build_wave_sound_archive(build_cwsd()[0])
+
+
+def build_group_wsd_control():
+    # Not a failure fixture: the wave sound file lives in a group, listed ahead of
+    # the wave archive it plays. Cgrp::Export registers the file (it cannot convert
+    # it yet: the wave archive is stored later in the same walk), and Csar::Export
+    # converts it once the walk is over, so the wave resolves and A.wav is written.
+    # A converter that converted at the point the group met the file would find no
+    # wave archive and write nothing.
+    return build_wave_sound_archive(build_cwsd(wave_ids=((0x05000000, 0),))[0], in_group=True)
+
+
+def build_group_wsd_variants():
+    # CwsdSet::Convert: the group holds two different files under one file id (here
+    # they differ in a padding byte; in the corpus, a game's groups each carry their
+    # own copy of a shared wave sound file, naming their own wave archive). Both are
+    # converted, the second into WSD_2_2, so A.wav is written in both folders.
+    return build_wave_sound_archive(build_cwsd()[0], in_group=True,
+                                    group_repeats=[build_cwsd(pad_byte=0xAB)[0]])
+
+
+def build_group_wsd_identical_repeat():
+    # The same group, with the second file a byte-for-byte repeat of the first: it
+    # is converted once, so there is a WSD_2 and no WSD_2_2.
+    return build_wave_sound_archive(build_cwsd()[0], in_group=True,
+                                    group_repeats=[build_cwsd()[0]])
+
+
+def build_direct_wsd_gap_roundtrip():
+    # Cwsd::Parse keeps a run of bytes no field accounts for if any of them is
+    # non-zero, and Cwsd::Serialize lays it back: the alignment padding after the
+    # note event holds four 0xAB bytes. The converter is not bothered by them (exit
+    # 0); the round-trip must reproduce the file byte for byte, which it can only do
+    # if the gap span survives the parse and the poisoned source.
+    return build_wave_sound_archive(build_cwsd(pad_byte=0xAB)[0])
+
+
+def build_direct_wsd_note_fields_roundtrip():
+    # Cwsd::Parse, the note info's optional fields: no note in the corpus sets a
+    # flag (the sound's own info carries every parameter), so nothing real reaches
+    # these branches. The note here sets all five -- original key, volume, pan,
+    # pitch and an ADSHR reference -- and the round-trip must reproduce them in the
+    # order Parse read them. The converter writes the wave sound too (volume and
+    # pitch applied, the note pan counted as not applied).
+    return build_wave_sound_archive(build_cwsd(note_fields=True)[0])
+
+
+def build_direct_wsd_unknown_flags():
+    # Cwsd::Parse, the wave sound info's flags: a bit the parser has no field for
+    # would put an unknown number of words in the way of the ones after it, so the
+    # flag word is refused rather than read past. The refusal is one file's notice
+    # ("could not be read"): its raw .bcwsd dump stays, its wave sounds are not
+    # converted, and the rest of the archive (here the wave archive's wave and the
+    # .log) is written as usual with exit 0.
+    return build_wave_sound_archive(build_cwsd(info_flags=0x303 | 0x1000)[0])
+
+
+def build_direct_wsd_table_count_past_end():
+    # Cwsd::Parse, the wave-id table: a count of 0x7FFFFFFF entries (16 GiB of
+    # table) in a file of a few hundred bytes. The table is checked against the
+    # file before any entry is read (the reader's "archive damaged", thrown), not
+    # walked until a read runs off the end; Convert turns the throw into the same
+    # notice as a refusal, with the raw dump kept and the rest of the archive written.
+    cwsd, layout = build_cwsd()
+    put32(cwsd, layout["waveids"], 0x7FFFFFFF)
+    return build_wave_sound_archive(cwsd)
+
+
+def build_direct_wsd_orphan_past_end():
+    # Csar::Export, a FILE-table entry no sound record names that starts with CWSD
+    # and whose own length word (at +0xC) runs 256 MiB past the archive: a notice
+    # ("runs past the end"), not converted and not dumped (its bytes are not all in
+    # the archive), with the archive's other output (the real wave sound beside it,
+    # the wave archive's wave, the .log) written as usual with exit 0.
+    orphan = bytearray(b"CWSD" + b"\xFF\xFE" + u16(0x20) + u32(0x01000100) + u32(0x10000000) + b"\0" * 16)
+    return build_wave_sound_archive(build_cwsd()[0], extra_files=[orphan])
+
+
+def build_direct_wsd_record_names_other_file():
+    # Csar::Export, a 0x2202 record whose file is not a wave sound file: it names the
+    # archive's wave archive (a CWAR, file 0), which used to be handed to the CWSD
+    # reader and refused as an error. Now it is a notice, the wave archive converts as
+    # usual, and the CWSD that no record names is still converted (under its index).
+    return build_wave_sound_archive(build_cwsd()[0], sound_file=0)
+
+
+def build_group_wsd_past_end():
+    # Cgrp::Export, a wave sound file whose own length word runs 256 MiB past its
+    # group: a notice, not converted and not dumped, while the group's other CWSD (a
+    # sound file ahead of it, under the same file id) and its wave archive convert.
+    # Exit 0, WSD_2/A.wav written, no WSD_2_2.
+    oversize = bytearray(build_cwsd(pad_byte=0xAB)[0])
+    put32(oversize, 0x0C, 0x10000000)
+    return build_wave_sound_archive(build_cwsd()[0], in_group=True, group_repeats=[oversize])
+
+
+# PCM8 samples of the two wave archives below, as the wave sound's .wav carries them
+# (each byte is the high byte of a 16-bit little-endian sample).
+FIRST_SAMPLES = b"\x20\x60\xA0\xE0"
+SECOND_SAMPLES = b"\x11\x55\x99\xDD"
+FIRST_PCM = b"\x00\x20\x00\x60\x00\xA0\x00\xE0"
+SECOND_PCM = b"\x00\x11\x00\x55\x00\x99\x00\xDD"
+
+
+def build_two_groups_own_wars():
+    # Two groups, each holding the SAME wave sound file (file 4) and its own wave
+    # archive under the SAME file id (3) with different samples. A wave sound
+    # resolves against the wave archives of the group it came from: the first group's
+    # sound plays its own samples (WSD_4/A.wav) and the second's plays the second
+    # group's (WSD_4_2/A.wav). Converted after the whole walk against the last
+    # group's copy, both would have played the second's.
+    cwsd = bytes(build_cwsd()[0])
+    first, _ = build_bcgrp([(4, cwsd), (3, build_bcwar([build_cwav_pcm8(samples=FIRST_SAMPLES)]))])
+    second, _ = build_bcgrp([(4, cwsd), (3, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])
+    return build_wsd_archive([], [first, second], [3], 4)
+
+
+def build_group_wsd_war_in_later_group():
+    # A group's wave sound file plays a wave archive (file id 3) that only a LATER
+    # group stores: the first group's table cannot resolve it when that group ends,
+    # so the wave sound waits for the last pass and resolves against the finished
+    # table. (Without the wait it is reported as a wave the run does not hold and
+    # nothing is written.)
+    first, _ = build_bcgrp([(4, bytes(build_cwsd()[0]))])
+    second, _ = build_bcgrp([(3, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])
+    return build_wsd_archive([], [first, second], [3], 4)
+
+
+def build_direct_wsd_copy_beside_group_copy():
+    # The archive embeds a wave sound file (file 0) and a group holds a byte-identical
+    # copy of it (also file id 0) with the wave archive both play (id 3). They are
+    # different files resolving against different tables -- the group's against its
+    # own, the archive's against the finished one -- so each is converted: the group's
+    # at the end of its walk (WSD_0), the archive's in the last pass (WSD_0_2).
+    cwsd = bytes(build_cwsd()[0])
+    group, _ = build_bcgrp([(0, cwsd), (3, build_bcwar([build_cwav_pcm8()]))])
+    return build_wsd_archive([cwsd], [group], [3], 0)
+
+
+def build_direct_wsd_war_in_later_group():
+    # The archive's own wave sound file (file 0) plays a wave archive (file id 3)
+    # that only a group, listed after it, holds: the archive's own files are converted
+    # once every group has stored its wave archives, so the wave resolves.
+    group, _ = build_bcgrp([(3, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])
+    return build_wsd_archive([build_cwsd()[0]], [group], [3], 0)
+
+
 def build_empty_file():
     # The Csar constructor: ParseContext::RequireOpen rejects a zero-length file
     # (the other half is the missing-file case below).
@@ -1500,9 +1863,13 @@ def check_wave_pcm(relative, samples, then=None):
 # files to give caesar in one run, as (path relative to the case's own directory,
 # bytes); the run's -o is that directory's out/ (so a path under out/ is an input
 # inside the output folder), and `check`'s out_dir is that folder.
+# `files` and `absent` are paths under the fixture's own output folder
+# (<out>/<case name>/) that must exist and must not; `contains` is (path, bytes) pairs:
+# the file must exist and hold those bytes. They say what an exit 0 that skipped
+# something still wrote, and what it did not.
 Case = collections.namedtuple(
-    "Case", "name mechanism build expect_exit marker forbid args tool_markers ext check inputs",
-    defaults=((), {}, ".bcsar", None, None),
+    "Case", "name mechanism build expect_exit marker forbid args tool_markers ext check inputs files absent contains",
+    defaults=((), {}, ".bcsar", None, None, (), (), ()),
 )
 
 CASES = [
@@ -1646,6 +2013,52 @@ CASES = [
          None, 1, r"refusing to write into", None,
          check=check_unchanged("game/game.bcgrp", build_archive(direct_war=True)[0]),
          inputs=inputs_non_bcsar_archive_in_its_own_folder),
+    Case("direct-wsd-control", "a wave sound file of the archive's own: one wave sound, written as A.wav",
+         build_direct_wsd_control, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         tool_markers={"--verify": r"BCWSD\s+matched=1\s+mismatched=0"}),
+    Case("group-wsd-control", "a wave sound file in a group, listed ahead of the wave archive it plays",
+         build_group_wsd_control, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         tool_markers={"--verify": r"BCWSD\s+matched=1\s+mismatched=0"}),
+    Case("group-wsd-variants", "a group holds two different wave sound files under one file id: both are written",
+         build_group_wsd_variants, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         files=("WSD_2/A.wav", "WSD_2_2/A.wav")),
+    Case("group-wsd-identical-repeat", "a group holds the same wave sound file twice: it is written once",
+         build_group_wsd_identical_repeat, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         files=("WSD_2/A.wav",), absent=("WSD_2_2",)),
+    Case("direct-wsd-gap-roundtrip", "the wave sound file has non-zero padding no field accounts for",
+         build_direct_wsd_gap_roundtrip, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         tool_markers={"--verify": r"BCWSD\s+matched=1\s+mismatched=0"}),
+    Case("direct-wsd-note-fields-roundtrip", "the note info sets all five optional fields (none in the corpus does)",
+         build_direct_wsd_note_fields_roundtrip, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         tool_markers={"--verify": r"BCWSD\s+matched=1\s+mismatched=0"}),
+    Case("direct-wsd-unknown-flags", "the wave sound info sets a flag bit the parser has no field for: a notice, the rest written",
+         build_direct_wsd_unknown_flags, 0, r"\S", r"ERROR IN",
+         files=("WARC_0/0.wav", "WSD_1/WSD_1.bcwsd", "direct-wsd-unknown-flags.log"), absent=("WSD_1/A.wav",)),
+    Case("direct-wsd-table-count-past-end", "the wave-id table declares 0x7FFFFFFF entries: a notice, the rest written",
+         build_direct_wsd_table_count_past_end, 0, r"\S", r"ERROR IN",
+         files=("WARC_0/0.wav", "WSD_1/WSD_1.bcwsd", "direct-wsd-table-count-past-end.log"), absent=("WSD_1/A.wav",)),
+    Case("direct-wsd-orphan-past-end", "a CWSD in the FILE table no record names runs 256 MiB past the archive: a notice, the rest written",
+         build_direct_wsd_orphan_past_end, 0, r"\S", r"ERROR IN",
+         files=("WARC_0/0.wav", "WSD_1/A.wav", "direct-wsd-orphan-past-end.log"), absent=("WSD_2",)),
+    Case("direct-wsd-record-names-other-file", "a wave sound record names the wave archive, not a CWSD: a notice, the rest written",
+         build_direct_wsd_record_names_other_file, 0, r"\S", r"ERROR IN",
+         files=("WARC_0/0.wav", "WSD_1/WSD_1.bcwsd", "WSD_1/0.wav", "direct-wsd-record-names-other-file.log"), absent=("WSD_0",)),
+    Case("group-wsd-past-end", "a group's CWSD runs 256 MiB past the group: a notice, the group's other files written",
+         build_group_wsd_past_end, 0, r"\S", r"ERROR IN",
+         files=("WARC_1/0.wav", "WSD_2/A.wav", "group-wsd-past-end.log"), absent=("WSD_2_2",)),
+    Case("group-wsd-own-war", "two groups hold the same wave sound file and their own wave archive of one file id: each plays its own",
+         build_two_groups_own_wars, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         files=("WSD_4/A.wav", "WSD_4_2/A.wav"),
+         contains=(("WSD_4/A.wav", FIRST_PCM), ("WSD_4_2/A.wav", SECOND_PCM))),
+    Case("group-wsd-war-in-later-group", "a group's wave sound file plays a wave archive only a later group stores",
+         build_group_wsd_war_in_later_group, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         files=("WSD_4/A.wav",), contains=(("WSD_4/A.wav", SECOND_PCM),)),
+    Case("direct-wsd-copy-beside-group-copy", "the archive's own wave sound file and a group's byte-identical copy are both converted",
+         build_direct_wsd_copy_beside_group_copy, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         files=("WSD_0/A.wav", "WSD_0_2/A.wav"), contains=(("WSD_0/A.wav", FIRST_PCM), ("WSD_0_2/A.wav", FIRST_PCM))),
+    Case("direct-wsd-war-in-later-group", "the archive's own wave sound file plays a wave archive only a later group holds",
+         build_direct_wsd_war_in_later_group, 0, r"(?m)^A\.wav\s*$", r"ERROR IN",
+         files=("WSD_0/A.wav",), contains=(("WSD_0/A.wav", SECOND_PCM),)),
     Case("empty-file", "zero-byte file",
          build_empty_file, 1, r"could not open or read file", None),
     Case("missing-file", "path does not exist",
@@ -1697,6 +2110,10 @@ def run_case(case, caesar, work, out_dir):
         fixtures = [fixture]
         path = fixture if data is not None else None
 
+    # Each run starts from an empty output folder, so a kept work directory (--keep)
+    # can never hand a file left by an earlier run to this one's checks.
+    shutil.rmtree(os.path.join(out_dir, case.name), ignore_errors=True)
+
     # cwd is the work directory so any stray relative output lands there, never
     # in the caller's checkout.
     try:
@@ -1741,12 +2158,32 @@ def run_case(case, caesar, work, out_dir):
         if output_problem is not None:
             combined += "\nOUTPUT CHECK FAILED: " + output_problem
 
-    passed = exit_ok and marker_found and not forbidden and output_problem is None
+
+    # What the run left on disk, under the fixture's own output folder.
+    folder = os.path.join(out_dir, case.name)
+    file_problems = []
+    for rel in case.files:
+        if not os.path.exists(os.path.join(folder, rel)):
+            file_problems.append("missing " + rel)
+    for rel in case.absent:
+        if os.path.exists(os.path.join(folder, rel)):
+            file_problems.append("unexpected " + rel)
+    for rel, wanted in case.contains:
+        try:
+            with open(os.path.join(folder, rel), "rb") as handle:
+                if wanted not in handle.read():
+                    file_problems.append("wrong samples in " + rel)
+        except OSError:
+            file_problems.append("missing " + rel)
+
+    passed = exit_ok and marker_found and not forbidden and output_problem is None and not file_problems
     marker_label = "found" if marker_found else "MISSING"
     if forbidden:
         marker_label += ",forbidden-text-present"
     if output_problem is not None:
         marker_label += ",OUTPUT-WRONG"
+    if file_problems:
+        marker_label += ",files:" + "|".join(file_problems)
     line = "%s %-26s exit=%s (want %d)  marker=%s  %s" % (
         "PASS" if passed else "FAIL", case.name, exit_label,
         case.expect_exit, marker_label, case.mechanism)

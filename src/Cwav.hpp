@@ -26,6 +26,14 @@ struct ImaContext
 	uint8_t Pad = 0;
 };
 
+// Write 16-bit PCM channels (one vector per channel, all the same length, at least
+// one) as a RIFF/WAVE file at `path`; with `loop` set, a `smpl` chunk carries the
+// one loop between the two sample positions. Shared by a wave's own .wav
+// (Cwav::ExportWav) and the wave sounds rendered from waves (Cwsd::Export), so both
+// write the same bytes for the same audio. Throws on a failed or incomplete write,
+// and on a rate x channels x 2 that does not fit the header's 32-bit byte rate.
+void WriteWav(const std::string& path, uint32_t sampleRate, const std::vector<std::vector<int16_t>>& channels, bool loop, uint32_t loopStart, uint32_t loopEnd);
+
 struct CwavChan
 {
 	// Offsets are stored relative to the .bcwav span base (Cwav::Data), not as

@@ -16,12 +16,12 @@ This is the companion to ab-verify, not a replacement:
 
 Every deep format serialises byte-identically over the whole corpus, each unit
 compared after its source buffer was poisoned (see "Poisoning" below); the
-counts are in docs/HISTORY.md (#16). The one opaque child is BCWSD (CWSD is not
-parsed yet, issue #6); it reports SKIPPED **informationally** and does not hold
-an archive short of a pass. A child of unknown magic, a group or wave record
-that points outside its own container, or any span past the archive (BCWSD
-included) is damage and does (exit 2). Regions the models do not name are written as zero,
-which holds over the corpus; a nonzero one shows as a MISMATCH, never a pass.
+counts are in docs/HISTORY.md (#16, and #6 for BCWSD, the last format to get a
+model: no format is opaque any more). A child of unknown magic, a group or wave
+record that points outside its own container, or any span past the archive is
+damage and holds the exit (exit 2). Regions the models do not name are written as
+zero, which holds over the corpus; a nonzero one shows as a MISMATCH, never a pass
+(BCBNK and BCWSD retain such runs outright, as gap spans, instead).
 
 The wave formats never re-encode: CWAV's DSP-ADPCM and IMA-ADPCM payloads (and
 the wave and group archives' FILE payloads, and the group's INFX chunk) are
@@ -72,7 +72,7 @@ lets through).
 
 | code | meaning |
 |------|---------|
-| 0 | every DEEP format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCGRP/BCSAR) re-serialised byte-identically over a poisoned source; opaque (BCWSD) skips do not block it |
+| 0 | every format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCWSD/BCGRP/BCSAR) re-serialised byte-identically over a poisoned source |
 | 1 | at least one child mismatched (see `mismatches.tsv`) |
 | 2 | a deep format failed to re-serialise, a record is damaged (DAMAGED line), a compared unit escaped the poison, or nothing was verifiable - **never read as a pass** |
 
@@ -80,22 +80,24 @@ lets through).
 
 `caesar-roundtrip --verify <archive>` parses the archive (read-only: no output
 files, no directories), enumerates every embedded child - BCSEQ / BCBNK / BCWAR /
-BCWAV / BCGRP, the waves inside every wave archive, and BCWSD (opaque), plus the
+BCWAV / BCWSD / BCGRP, the waves inside every wave archive, plus the
 BCSAR container itself, recursing into embedded groups and de-duplicating by
 archive offset. For each it **copies the source span out**, re-serialises the
-child over a poisoned source, and compares against that copy. BCWSD reports
-SKIPPED. Its own exit is `0` (every deep format matched, opaque skips
-informational) / `1` mismatch / `2` a deep format failed, a record is damaged,
-or nothing verifiable.
+child over a poisoned source, and compares against that copy. Its own exit is `0`
+(every format matched) / `1` mismatch / `2` a format failed to re-serialise, a
+record is damaged, or nothing verifiable.
 
-The exe also carries the two one-time stage-1 gate scans, run per archive:
+The exe also carries the two one-time stage-1 gate scans, run per archive, and a
+survey of the wave sound files:
 
 ```powershell
 build\Release\caesar-roundtrip.exe --scan-varlen <archive>   # VarLen canonicality
 build\Release\caesar-roundtrip.exe --scan-gaps   <archive>   # FILE-section gap zero-fill
+build\Release\caesar-roundtrip.exe --scan-cwsd   <archive>   # what every BCWSD and wave sound record holds
 ```
 
-whose corpus verdicts are recorded in `docs/HISTORY.md` (stage-1 commit 0).
+whose corpus verdicts are recorded in `docs/HISTORY.md` (stage-1 commit 0; #6 for
+the CWSD survey).
 
 ## Discipline (mirrored from ab-verify)
 
@@ -108,12 +110,12 @@ whose corpus verdicts are recorded in `docs/HISTORY.md` (stage-1 commit 0).
   not watched.
 - A zero-children guard: if the corpus walked nothing, the enumeration is broken
   and a "0 mismatches" verdict is meaningless.
-- `-SelfTest`: checks that a real archive exits 0 (deep formats matched, opaque
-  skips do not block it), that a missing archive is a harness error, and that the
+- `-SelfTest`: checks that a real archive exits 0 (every format matched), that a
+  missing archive is a harness error, and that the
   verdict aggregation maps 0/1/2 (and a vacuous "0 walked" run, or a unit that
   escaped the poison, -> 2) exactly. It also carries the **byte-flip proof**: the
   exe's `--selftest` re-serialises the first serialisable BCSEQ, BCBNK, BCWAR,
-  BCWAV and BCGRP child plus the BCSAR container (each over a poisoned source),
+  BCWAV, BCWSD and BCGRP child plus the BCSAR container (each over a poisoned source),
   asserts each reproduces the source span, then flips one output byte and requires
   the compare to catch it - a harness that has never caught a planted diff must not
   be trusted with a clean verdict - and the **poison proof** described above.

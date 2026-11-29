@@ -487,30 +487,34 @@ vector<uint8_t> Cwav::Serialize() const
 	return out;
 }
 
-void Cwav::ExportWav()
+void WriteWav(const string& wavName, uint32_t sampleRate, const vector<vector<int16_t>>& channels, bool loop, uint32_t loopStart, uint32_t loopEnd)
 {
-	// Nothing here reads through the context; the scope keeps a read added later
-	// held to this wave's own buffer.
-	ParseContext::ReaderScope reading(Ctx, Frame);
+	uint16_t chanCount = static_cast<uint16_t>(channels.size());
+
+	// The header's byte rate is rate x channels x 2 in 32 bits; a rate that makes it
+	// wrap would be written as a header that lies about the file, so refuse it.
+	if (static_cast<uint64_t>(sampleRate) * chanCount * 2 > 0xFFFFFFFFull)
+	{
+		throw runtime_error("could not write file (the sample rate overflows the WAV byte rate): " + wavName);
+	}
 
 	uint32_t fmtLength = 16;
 	uint16_t waveCodec = 1;
 	uint16_t bitsPerSample = 16;
-	uint32_t byteRate = (SampleRate * ChanCount) * (bitsPerSample / 8);
-	uint16_t blockAlign = ChanCount * (bitsPerSample / 8);
-	uint32_t waveDataLength = static_cast<uint32_t>((Channels[0].size() * ChanCount) * (bitsPerSample / 8));
+	uint32_t byteRate = (sampleRate * chanCount) * (bitsPerSample / 8);
+	uint16_t blockAlign = chanCount * (bitsPerSample / 8);
+	uint32_t waveDataLength = static_cast<uint32_t>((channels[0].size() * chanCount) * (bitsPerSample / 8));
 	uint32_t length = 36 + waveDataLength;
 
 	uint32_t smplLength = 60;
 	uint32_t zero = 0;
 	uint32_t sampleLoops = 1;
 
-	if ((SampleMode % 2) != 0)
+	if (loop)
 	{
 		length += 8 + smplLength;
 	}
 
-	string wavName = FileName.substr(0, FileName.length() - 5).append("wav");
 	ofstream ofs(wavName, ofstream::binary);
 
 	ofs.write("RIFF", 4);
@@ -519,23 +523,23 @@ void Cwav::ExportWav()
 	ofs.write("fmt ", 4);
 	ofs.write(reinterpret_cast<const char*>(&fmtLength), 4);
 	ofs.write(reinterpret_cast<const char*>(&waveCodec), 2);
-	ofs.write(reinterpret_cast<const char*>(&ChanCount), 2);
-	ofs.write(reinterpret_cast<const char*>(&SampleRate), 4);
+	ofs.write(reinterpret_cast<const char*>(&chanCount), 2);
+	ofs.write(reinterpret_cast<const char*>(&sampleRate), 4);
 	ofs.write(reinterpret_cast<const char*>(&byteRate), 4);
 	ofs.write(reinterpret_cast<const char*>(&blockAlign), 2);
 	ofs.write(reinterpret_cast<const char*>(&bitsPerSample), 2);
 	ofs.write("data", 4);
 	ofs.write(reinterpret_cast<const char*>(&waveDataLength), 4);
 
-	for (size_t i = 0; i < Channels[0].size(); ++i)
+	for (size_t i = 0; i < channels[0].size(); ++i)
 	{
-		for (uint16_t j = 0; j < ChanCount; ++j)
+		for (uint16_t j = 0; j < chanCount; ++j)
 		{
-			ofs.write(reinterpret_cast<const char*>(&Channels[j][i]), 2);
+			ofs.write(reinterpret_cast<const char*>(&channels[j][i]), 2);
 		}
 	}
 
-	if ((SampleMode % 2) != 0)
+	if (loop)
 	{
 		ofs.write("smpl", 4);
 		ofs.write(reinterpret_cast<const char*>(&smplLength), 4);
@@ -552,8 +556,8 @@ void Cwav::ExportWav()
 			ofs.write(reinterpret_cast<const char*>(&zero), 4);
 		}
 
-		ofs.write(reinterpret_cast<const char*>(&LoopStart), 4);
-		ofs.write(reinterpret_cast<const char*>(&LoopEnd), 4);
+		ofs.write(reinterpret_cast<const char*>(&loopStart), 4);
+		ofs.write(reinterpret_cast<const char*>(&loopEnd), 4);
 
 		for (uint8_t i = 0; i < 2; ++i)
 		{
@@ -569,4 +573,15 @@ void Cwav::ExportWav()
 	{
 		throw runtime_error("could not write file (write failed or incomplete): " + wavName);
 	}
+}
+
+void Cwav::ExportWav()
+{
+	// Nothing here reads through the context; the scope keeps a read added later
+	// held to this wave's own buffer.
+	ParseContext::ReaderScope reading(Ctx, Frame);
+
+	string wavName = FileName.substr(0, FileName.length() - 5).append("wav");
+
+	WriteWav(wavName, SampleRate, Channels, (SampleMode % 2) != 0, LoopStart, LoopEnd);
 }

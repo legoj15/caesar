@@ -16,14 +16,12 @@
     complement), so a Serialize that secretly reads that buffer fails the compare;
     the exe reports how many units were poisoned (poisoned=) and this script refuses
     a verdict in which any matched or mismatched unit was not. The deep formats -
-    BCSEQ, BCBNK, BCWAR, BCWAV (the waves inside every wave archive), BCGRP and the
-    BCSAR container - all re-serialise (their matched counts are the proof); BCWSD
-    is the one opaque format (CWSD is not parsed yet), so it stays SKIPPED,
-    informationally.
+    BCSEQ, BCBNK, BCWAR, BCWAV (the waves inside every wave archive), BCWSD, BCGRP
+    and the BCSAR container - all re-serialise (their matched counts are the proof);
+    no format is left opaque.
 
     Exit rule (the never-a-false-pass floor): an archive exits 0 when every DEEP
-    format present re-serialised AND matched; the opaque children's skips are
-    informational and never hold it short of a pass. A deep format that fails to
+    format present re-serialised AND matched. A deep format that fails to
     re-serialise, a damaged record (any span past the archive, a record outside its
     container, a child of unknown magic), an archive with nothing verifiable, or a
     verdict with a unit that escaped the poison, is exit 2; a single mismatch anywhere is exit 1.
@@ -294,10 +292,9 @@ if ($SelfTest) {
     $failures = [System.Collections.Generic.List[string]]::new()
     $sample = @($corpus | Select-Object -First 2)
 
-    # 1. A real archive now exits 0: every DEEP format (BCSEQ/BCBNK/BCWAR/BCWAV/
-    #    BCGRP/BCSAR) present re-serialised AND matched, the opaque children's skips
-    #    do not hold it short of a pass, and it walked and matched something with no
-    #    mismatch -- every compared unit poisoned first.
+    # 1. A real archive exits 0: every DEEP format (BCSEQ/BCBNK/BCWAR/BCWAV/BCWSD/
+    #    BCGRP/BCSAR) present re-serialised AND matched, and it walked and matched
+    #    something with no mismatch -- every compared unit poisoned first.
     foreach ($a in $sample) {
         $out  = & $Exe --verify $a.Path
         $code = $LASTEXITCODE
@@ -358,7 +355,7 @@ if ($SelfTest) {
     # 4. THE BYTE-FLIP PROOF and THE POISON PROOF. A harness that has never caught a
     #    planted diff must not be trusted with a clean verdict. The exe's --selftest
     #    re-serialises the first serialisable child of each deep child format (BCSEQ,
-    #    BCBNK, BCWAR, BCWAV, BCGRP) plus the BCSAR container, each after its source
+    #    BCBNK, BCWAR, BCWAV, BCWSD, BCGRP) plus the BCSAR container, each after its source
     #    buffer was poisoned, asserts each reproduces the source span byte-for-byte,
     #    THEN flips one output byte and asserts the compare catches it - returning 0
     #    only when every proven format holds both. Walk the corpus (smallest-first)
@@ -371,7 +368,7 @@ if ($SelfTest) {
     #    from.
     $flipProven = @{}
     $poisonProven = $false
-    $needFormats = @('BCSEQ', 'BCBNK', 'BCWAR', 'BCWAV', 'BCGRP', 'BCSAR')
+    $needFormats = @('BCSEQ', 'BCBNK', 'BCWAR', 'BCWAV', 'BCWSD', 'BCGRP', 'BCSAR')
     foreach ($a in $corpus) {
         $out   = & $Exe --selftest $a.Path
         $code  = $LASTEXITCODE
@@ -407,10 +404,10 @@ if ($SelfTest) {
         Write-Host '   SELF-TEST FAILED - do not trust this harness until it is fixed.' -ForegroundColor Red
         exit $ExitHarnessErr
     }
-    Write-Host '   SELF-TEST PASSED: a real archive exits 0 (deep formats matched, opaque skips do not' -ForegroundColor Green
-    Write-Host '   block it), a missing archive is a harness error, the verdict maps 0/1/2 (unpoisoned and vacuous->2)' -ForegroundColor Green
+    Write-Host '   SELF-TEST PASSED: a real archive exits 0 (every deep format matched), a missing archive' -ForegroundColor Green
+    Write-Host '   is a harness error, the verdict maps 0/1/2 (unpoisoned and vacuous->2)' -ForegroundColor Green
     Write-Host '   exactly, the poison catches a serialiser that reads its input, and the serializer round-trips' -ForegroundColor Green
-    Write-Host '   a real BCSAR, BCSEQ, BCBNK, BCWAR, BCWAV AND BCGRP over a poisoned source, each with its planted byte-flip caught.' -ForegroundColor Green
+    Write-Host '   a real BCSAR, BCSEQ, BCBNK, BCWAR, BCWAV, BCWSD AND BCGRP over a poisoned source, each with its planted byte-flip caught.' -ForegroundColor Green
     exit $ExitAllMatch
 }
 

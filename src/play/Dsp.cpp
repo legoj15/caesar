@@ -4,6 +4,7 @@
 #include "Csar.hpp"
 #include "Cwar.hpp"
 #include "Cwav.hpp"
+#include "EngineLaws.hpp"
 
 #include <algorithm>
 #include <cmath>
@@ -157,31 +158,14 @@ namespace play
 		// Cbnk.cpp (Attack/Hold/DecayTable/ConvertTime) -- those exist for sf2cute,
 		// not the engine. Provenance of every constant is documented inline.
 
-		// DecibelSquareTable[128] (s16) and attackTable[128] (f32): read BYTE-FOR-BYTE
-		// from StreetPass Mii Plaza `code.bin` at vaddr 0x328844 / 0x328944 (file
-		// offset vaddr-0x100000), the exact addresses NW4C-disasm-handoff.md records.
-		// Both are identical to the Wii NW4R ogws tables. The head/tail match the
-		// doc's fingerprint (DecibelSquareTable -723,-722,-721,-651,...,-1,0;
-		// attackTable 0.9992175...0.0).
-		const int16_t DecibelSquareTable[128] =
-		{
-			-723, -722, -721, -651, -601, -562, -530, -503,
-			-480, -460, -442, -425, -410, -396, -383, -371,
-			-360, -349, -339, -330, -321, -313, -305, -297,
-			-289, -282, -276, -269, -263, -257, -251, -245,
-			-239, -234, -229, -224, -219, -214, -210, -205,
-			-201, -196, -192, -188, -184, -180, -176, -173,
-			-169, -165, -162, -158, -155, -152, -149, -145,
-			-142, -139, -136, -133, -130, -127, -125, -122,
-			-119, -116, -114, -111, -109, -106, -103, -101,
-			-99, -96, -94, -91, -89, -87, -85, -82,
-			-80, -78, -76, -74, -72, -70, -68, -66,
-			-64, -62, -60, -58, -56, -54, -52, -50,
-			-49, -47, -45, -43, -42, -40, -38, -36,
-			-35, -33, -31, -30, -28, -27, -25, -23,
-			-22, -20, -19, -17, -16, -14, -13, -11,
-			-10, -8, -7, -6, -4, -3, -1, 0,
-		};
+		// DecibelSquareTable[128] (s16) now lives in EngineLaws.hpp, shared with the
+		// converter's wave sound export (the table and its provenance are documented
+		// there); attackTable[128] (f32) was read the same way from StreetPass Mii
+		// Plaza `code.bin` at vaddr 0x328944 (file offset vaddr-0x100000), the exact
+		// address NW4C-disasm-handoff.md records, identical to the Wii NW4R ogws
+		// table. Its head/tail match the doc's fingerprint (attackTable
+		// 0.9992175...0.0).
+		using EngineLaws::DecibelSquareTable;
 
 		const float attackTable[128] =
 		{
@@ -373,9 +357,7 @@ namespace play
 
 	float volumeByteToAmp(int byte)
 	{
-		int b = byte < 0 ? 0 : (byte > 127 ? 127 : byte);
-
-		return gainFromValue(static_cast<float>(DecibelSquareTable[b]));
+		return EngineLaws::VolumeByteToAmp(byte);
 	}
 
 	float decibelSquareAmp(float byte)
@@ -673,37 +655,6 @@ namespace play
 
 		// Volume (1) / pan (2): a control-value delta scaled by depth.
 		return sine * depth;
-	}
-
-	// The engine's stereo pan curve (disasm Session 8 Q3, MiiPlaza Curve @ 0x2103A8 over
-	// the SQRT table @ 0x326F04; System Settings carries a byte-identical copy). `p` is
-	// the voice pan position, -1 = byte 0 ... 0 = byte 64 ... +1 = byte 127. Curve
-	// clamps p to [-1, 1], maps it to idx = (int)((p + 1) / 2 * 256 + 0.5) (f32, truncating
-	// convert) and reads T[idx] from a 257-entry table T[i] = sqrt(1 - i/256). The DSP's
-	// lane 0 (gain[0][0], left) is Curve(p) and lane 1 (gain[0][1], right) is Curve(-p),
-	// so byte 0 is hard LEFT (see renderVoice for what "left" rests on). The table lookup, not a continuous sqrt, is what the console
-	// writes: battery DSP read-back at byte 32 gave 0.86828 / 0.49608 = T[63] / T[193].
-	float panCurveGain(float p)
-	{
-		static const vector<float> table = []
-		{
-			vector<float> t(257);
-
-			for (int i = 0; i <= 256; ++i)
-			{
-				t[static_cast<size_t>(i)] = static_cast<float>(sqrt(1.0 - static_cast<double>(i) / 256.0));
-			}
-
-			return t;
-		}();
-
-		p = p < -1.0f ? -1.0f : (p > 1.0f ? 1.0f : p);
-
-		float x = (p + 1.0f) * 0.5f;
-		int idx = static_cast<int>(x * 256.0f + 0.5f);
-		idx = idx < 0 ? 0 : (idx > 256 ? 256 : idx);
-
-		return table[static_cast<size_t>(idx)];
 	}
 
 	// The additive semitone offset a per-note glide (sweep 0xE3 or portamento
@@ -1025,7 +976,7 @@ namespace play
 					double semis = modulatedSemis(*mod, absPos);
 
 					// Constant-power PAN through the engine's quantised sqrt table
-					// (panCurveGain; Session 8 Q3): left = lane 0 = Curve(p), right =
+					// (EngineLaws::PanCurveGain; Session 8 Q3): left = lane 0 = Curve(p), right =
 					// lane 1 = Curve(-p). Byte 0 is hard LEFT, byte 64 is 0.70711 both
 					// sides, byte 127 hard RIGHT. That low bytes drive lane 0 is in the
 					// binary (no negation anywhere from the 0xC0 arm to the gain[0][*]
@@ -1043,8 +994,8 @@ namespace play
 					// engine's DUAL mode (each channel panned to p -/+ 1 over both
 					// lanes) exists too, but which mode a sequence voice gets is not
 					// traced, so the existing routing stands.
-					mgL = v.gainL * volAmp * panCurveGain(panPos);
-					mgR = v.gainR * volAmp * panCurveGain(-panPos);
+					mgL = v.gainL * volAmp * EngineLaws::PanCurveGain(panPos);
+					mgR = v.gainR * volAmp * EngineLaws::PanCurveGain(-panPos);
 
 					effStep = (semis != 0.0) ? v.step * pow(2.0, semis / 12.0) : v.step;
 

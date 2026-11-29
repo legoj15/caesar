@@ -26,9 +26,10 @@ Cwar::Cwar(const string& fileName, uint8_t* data, streamoff length, bool ownsDat
 
 	if (OwnsData)
 	{
-		// The parent buffer does not outlive this child: a group-resident wave
-		// archive is built from the stack-local Cgrp's Data but stored in the
-		// archive-lifetime shared wave-archive table (WarTable), so it must own a private copy.
+		// A group-resident wave archive is built from the stack-local Cgrp's span (a
+		// borrowed window into Csar's buffer) but stored in the archive-lifetime
+		// shared wave-archive table (WarTable), so it takes a private copy rather
+		// than depend on a span of the group that stored it.
 		Data = new uint8_t[Length];
 		copy(data, data + Length, Data);
 	}

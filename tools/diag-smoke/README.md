@@ -165,6 +165,58 @@ reports success, or fails some other way, with the file destroyed. The hard-link
 case needs the file system to link; where `os.link` fails the case prints `SKIP`
 and the run's totals say so, which means that case was not checked there.
 
+Fifteen fixtures (`direct-wsd-*`, `group-wsd-*`) use a fifth base, built by
+`build_wsd_archive` (and `build_wave_sound_archive` for the common shapes): a wave archive
+(one PCM8 wave) and a wave sound file (`build_cwsd`: one wave sound that plays wave 0, laid
+out the way the corpus lays one out), plus the one sound record, called "A", that names it.
+A wave sound failing is one file's notice, never the archive's: those fixtures exit 0 and say
+what the archive still wrote (their marker is only that the run said something; the files
+prove the behaviour). Every run starts from an empty output folder, so `--keep` cannot hand
+a later run a file an earlier one left. A fixture can therefore also name `files`
+(paths under its own output folder that must exist), `absent` (paths that must not) and
+`contains` (a file that must hold given bytes), which is how the harness checks that
+an exit 0 still wrote the rest.
+
+- `direct-wsd-control` converts completely: `Csar::Export` finds the file from the record,
+  converts it after the walk, and writes `WSD_1/A.wav`, so the marker is that file's name in
+  the stdout echo, and `caesar-roundtrip --verify` must report the one BCWSD matched.
+  `direct-wsd-gap-roundtrip` puts four non-zero bytes in the alignment padding no field
+  accounts for: the round-trip must still match, which only holds if `Cwsd::Parse` retains the
+  run and `Cwsd::Serialize` lays it back. `direct-wsd-note-fields-roundtrip` gives the note
+  info all five of its optional fields (original key, volume, pan, pitch, an ADSHR
+  reference), which no note in the corpus has, so the round-trip is the only thing that
+  checks Serialize writes them in the order Parse read them.
+- `direct-wsd-unknown-flags` (a flag bit the parser has no field for) and
+  `direct-wsd-table-count-past-end` (0x7FFFFFFF entries in the wave-id table, refused by the
+  reader's bounds check) are the two ways a file is unreadable: the notice is `wave sound
+  files that could not be read`, the raw `.bcwsd` dump stays, no wave sound is written, and
+  the wave archive's wave and the `.log` are. `direct-wsd-orphan-past-end` is a FILE-table
+  entry no record names that starts with CWSD and declares a length 256 MiB past the archive
+  (a notice, not dumped, the real wave sound beside it written), and
+  `direct-wsd-record-names-other-file` is a sound record naming the wave archive (a notice;
+  the CWSD no record names is still converted, under its index).
+- `group-wsd-*` (the same builder with a group): the wave archive and the wave sound file sit
+  in a group, the sound file listed AHEAD of the wave archive it plays, so only a conversion
+  made once the group's table is complete finds the wave. `group-wsd-control` is that base
+  (exit 0, `A.wav` written). `group-wsd-variants` lists two different files under the one file
+  id (they differ in a padding byte; in the corpus a game's groups each carry their own copy
+  of a shared sound file, naming their own wave archive): both are converted, the second into
+  `WSD_2_2`. `group-wsd-identical-repeat` lists the same file twice: converted once (no
+  `WSD_2_2`). `group-wsd-past-end` has a group's CWSD declaring a length past the group (a
+  notice; the group's other CWSD and its wave archive are written).
+- `group-wsd-war-in-later-group`: a group's wave sound file plays a wave archive only a later
+  group stores, which that first group's table cannot resolve when it ends; the wave sound
+  waits for the last pass and resolves against the finished table (`WSD_4/A.wav` holds the
+  later group's samples). `direct-wsd-copy-beside-group-copy`: the archive embeds a wave sound
+  file and a group holds a byte-identical copy; they are different files resolving against
+  different tables, so both are converted (`WSD_0` and `WSD_0_2`).
+- `group-wsd-own-war` is the resolution fixture: two groups each hold the SAME wave sound
+  file and their OWN wave archive under one file id with different samples, and each group's
+  wave sound must play its own (`WSD_4/A.wav` holds the first group's samples,
+  `WSD_4_2/A.wav` the second's). A wave sound converted after the whole walk would find only
+  the last group's copy. `direct-wsd-war-in-later-group` is its counterpart: the archive's own
+  wave sound file plays a wave archive that only a later group holds, and still resolves.
+
 ## The crash check
 
 With `--roundtrip` and `--play` every fixture that was written is also given to

@@ -74,6 +74,76 @@ House rules:
   routing of each child format, the bank refusal, and the refusals to write over
   an input or over an earlier input's output. Tooling only; output-identical.
 
+- **Wave sounds (CWSD) are converted: one `.wav` per wave sound.** Most sound
+  effects live in `.bcwsd` files, which were skipped outright. Each wave sound
+  file is now dumped as `WSD_<file id>/WSD_<file id>.bcwsd` beside the wave
+  archives, with one `.wav` per wave sound in the same folder, named after the
+  sound record that names it (the numeric-only symbols get a `WSD_` prefix; a
+  wave sound no record names is written under its index). Each is rendered from
+  the wave its note event plays. A wave sound in a group plays the wave archives
+  of that group (its own copy where the group stores one); one that table cannot
+  resolve (a wave archive only a later group stores) waits for the last pass and
+  plays the finished table, as do the files the archive embeds itself. The same
+  physical file (a group entry pointing at bytes the archive already listed) is
+  converted once. Files that merely have the
+  same bytes are not the same file: an archive's copy beside a group's, or the
+  same bytes in two groups, resolve against different tables and can differ, so
+  each is converted and gets its own folder (`WSD_<id>`, then `WSD_<id>_2`, `_3`
+  ...; a different copy under the same file id gets one too); only byte-identical
+  files of one place are written once.
+  **Rendering.** Pitch scales the sample rate exactly (no resampling). The note
+  volume goes through the engine's decibel-square table, the same one the player
+  applies to a bank note's volume byte: amplitude 10^(table[v]/200), which is
+  (v/127)^2 for bytes 2 to 127 (bytes 0 and 1 sit at the table's floor, about
+  -72 dB, not at 0). The pan: a centred pan byte (64) leaves the wave exactly as
+  stored, mono and at full level, and so does a pan byte past 127 (the player's
+  "no pan" value). Any other byte applies the player's pan curve, p = (byte - 64)
+  / 63, left = Curve(p), right = Curve(-p), byte 0 hard left, a quantised sqrt
+  table with constant power: about 0.70 per side near centre, and a mono wave
+  becomes stereo. So the centre is a step, not part of that curve: a centred sound
+  is about 3 dB hotter than its off-centre neighbours, and hotter than the
+  player's own mix, which puts 0.707 on each side even at centre. A looping wave
+  keeps its loop in a `smpl` chunk.
+  **Notices.** Counted in the default notices: the effect sends (the `.wav` is
+  dry), a low-pass filter, and note timing / extra events / note and surround pan
+  (this last one never fires on the corpus). Left out and not reported: the
+  envelope's release, and the sound record's own volume byte (an archive-level
+  level that is not part of the wave sound file; the converter leaves per-sound
+  volume to the player, as the MIDI path does). One file's trouble is a notice and
+  never the archive's: a wave sound file that cannot be read keeps its raw
+  `.bcwsd` and writes no wave sounds, a record naming a file that is not a wave
+  sound file, a file whose length runs past its archive or group, and a wave sound
+  whose wave cannot be written in a WAV header are skipped, and the rest of the
+  archive is written with the exit code unchanged (none of these occurs in the
+  corpus). **Output impact:** adds files only, across the 93-archive corpus one
+  folder per wave sound file the walk found, 1,166 `.bcwsd` in all (the 1,166
+  files the round-trip counts, each in a folder of its own), and 37,975 `.wav`,
+  one per wave sound; the 274,598 existing files are byte-identical (0 changed, 0
+  removed, `.log` included). Console: the "CWSD wave-sound blocks skipped" notice
+  is gone; stdout gains one echo line per new file; stderr gains three notices
+  (written dry 37,975, low-pass filter not applied 55, wave sounds in files that
+  are not embedded in the archive 511).
+
+- **The player's volume and pan laws are shared with the converter.** The
+  decibel-square volume table and the pan curve moved out of `src/play/Dsp.cpp`
+  into `src/EngineLaws.hpp` (header-only, so `caesar_core` can use it), and
+  `caesar-play` calls them there. Player output-identical (the render goldens are
+  byte-identical); converter output-identical.
+
+- **`caesar-roundtrip` round-trips wave sound files, and `--scan-cwsd` surveys
+  them.** `Cwsd` gains a `Serialize` (every structure written at its retained
+  offset, any byte no field covers kept as a gap span), so BCWSD, the last opaque
+  format, is verified like the rest: 1,166 of 1,166 re-serialised byte-identically
+  over a poisoned source, and the byte-flip proof now covers it. `tools/diag-smoke`
+  gains fifteen synthetic wave sound fixtures (a control, a retained gap,
+  note-level fields, an unknown flag, an oversize table, an oversize file in the FILE
+  table and in a group, a record naming the wrong file, a group copy ahead of its
+  wave archive, group variants and repeats, an archive copy beside a group's, two
+  groups each playing their own wave archive, wave sounds playing a later group's
+  wave archive from the archive and from a group) and checks the files a fixture's
+  exit 0 still wrote, from an empty output folder each run. Tooling only; converter
+  output unaffected.
+
 - **Render goldens pin the portamento duration and pitch-LFO depth laws.**
   `tools/play-goldens` gains `porta-deamon` and `lfo-magic`; reverting either
   law now fails its golden and no other. Tooling only; output-identical.
@@ -81,8 +151,8 @@ House rules:
   compares only after destroying the source buffer.** `Cwav`, `Cwar` and `Cgrp`
   gain a `Serialize` that rebuilds framing from typed fields and copies only the
   payload (never re-encoding samples); every unit is serialized after its source
-  bytes are overwritten, so a serializer that reads the live buffer fails. Only
-  BCWSD stays opaque. Tooling only; converter output-identical.
+  bytes are overwritten, so a serializer that reads the live buffer fails. BCWSD
+  followed once CWSD was parsed (above). Tooling only; converter output-identical.
 
 - `tools/capture-cartridge/build_cartridge_v6.py`: a third OpenTrack battery,
   for what a re-opened track keeps (tie mode, note-wait, a pending sweep, a
@@ -462,6 +532,14 @@ House rules:
   differs and no file is added or removed)
 
 ### Changed
+
+- **A wave whose sample rate would wrap the WAV byte rate is refused.** The shared
+  RIFF writer (`WriteWav`, used for a wave's own `.wav` and for wave sounds) now
+  throws when the sample rate times the channel count times 2 does not fit 32
+  bits, i.e. a rate of 2^31 or more for a mono wave (2^30 for two channels),
+  where a crafted BCWAV used to write a header whose byte rate had wrapped; such a
+  file now fails its archive with an error. No wave in the corpus is near it, so
+  the corpus output is identical.
 
 - **A zero-length note now lasts as long as its sound (#51).** With note-wait
   on, a note written with length 0 holds its track until the note's sound

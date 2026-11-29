@@ -225,8 +225,9 @@ complement and only then serializes, so a `Serialize` that reads the buffer it w
 `Csar` took the same shape (`RetainSpans()` copies the archive's bytes into `Source`, and `Serialize`'s
 copy-through reads only that), so BCSAR is poisoned too; BCSEQ and BCBNK already read model state only and
 survive it. Corpus (93 archives): BCSEQ 22,420, BCBNK 11,277, BCWAR 10,708, BCWAV 75,840 (every wave in
-every wave archive), BCGRP 1,259, BCSAR 93, all byte-identical over a poisoned source. The one opaque
-format left is BCWSD (CWSD is not parsed yet, #6). Still open: the deep re-layout. `Csar::Serialize`
+every wave archive), BCGRP 1,259, BCSAR 93, all byte-identical over a poisoned source. BCWSD, the last
+format that was opaque, is parsed and serialised too (#6: `Cwsd`, 1,166 files byte-identical over a
+poisoned source), and is converted to audio; no format is opaque any more. Still open: the deep re-layout. `Csar::Serialize`
 copies each child blob through at its original offset, so the archive cannot yet move or resize a child,
 and honesty guard (b), editing after parse, is untested._
 

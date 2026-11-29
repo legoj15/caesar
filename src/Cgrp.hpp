@@ -3,6 +3,7 @@
 #include "Cbnk.hpp"
 #include "Cseq.hpp"
 #include "Cwar.hpp"
+#include "Cwsd.hpp"
 #include "Options.hpp"
 
 #include <cstdint>
@@ -54,6 +55,15 @@ struct Cgrp
 	std::vector<Cbnk*> Cbnks;
 	std::vector<Cseq*> Cseqs;
 	std::map<int, bool> CseqsFromCsar;
+
+	// Where the wave sound files found in this group are converted: at the end of
+	// this group's Export, when its wave archives are stored over the table the
+	// archive and earlier groups left, so each file resolves against this group's
+	// own copies (a wave sound that table cannot resolve waits for the archive's last
+	// pass, see CwsdSet::Finish). Set by the owning Csar; Export needs it when the group holds a
+	// wave sound file (a lone group built only to be parsed has none).
+	CwsdSet* WaveSounds = nullptr;
+
 	// File id -> the symbol name the CSAR level gave that file. A group-resident
 	// bank/wave-archive/sequence carries only a numeric id in the group's own file
 	// table, but the CSAR INFO section names it (and, for banks, leaves an empty

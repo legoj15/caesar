@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Cwar.hpp"
+#include "Cwsd.hpp"
 #include "Options.hpp"
 
 #include <cstdint>
@@ -136,6 +137,18 @@ struct CsarCseq
 	static constexpr uint32_t NoBankSlot = 0xFFFFFFFF;
 	static constexpr uint32_t MaxBankSlots = 4;
 	std::vector<uint32_t> BankSlots;
+
+	// A 0x2202 wave-sound record's detail structure (at CbnkOffset from the record):
+	// WaveSoundIndex is which wave sound of the record's CWSD file this sound plays
+	// (an index into the file's wave sound table, which is what the sound record
+	// names; docs/HISTORY.md, #6). HasWaveSound is false for a record whose detail
+	// lies outside the archive, which is left unbound rather than refused.
+	bool HasWaveSound = false;
+	uint32_t WaveSoundIndex = 0;
+
+	// The name its output is written under: the record's symbol (a numeric one gets
+	// the WSD_ prefix). Kept apart from FileName, which every record prefixes SEQ_.
+	std::string WaveSoundName;
 };
 
 struct CsarCgrp
@@ -243,6 +256,14 @@ struct Csar
 	// Populated by Export (after each sequence's conversion), consumed by the later
 	// group walk -- the same lifecycle the former Extract-local map had.
 	std::map<int, bool> CseqsFromCsar;
+
+	// The archive's wave sound files, converted as the walk finds them (see CwsdSet):
+	// the ones inside a group at the end of that group's own walk, against the wave
+	// archives it holds (what that table cannot resolve waits for the last pass); the
+	// ones the archive embeds directly (found from their sound records, then any in
+	// the FILE table no record names) in that last pass, once every group has stored
+	// its wave archives. Each Cgrp is handed this set.
+	CwsdSet WaveSounds;
 
 	Csar(const char* fileName, const Options& opts, ParseContext& ctx);
 	~Csar();

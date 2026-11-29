@@ -5,7 +5,7 @@
 //
 //   1. The round-trip VERIFY (default mode). Parses a .bcsar, walks every embedded
 //      child (BCSEQ, BCBNK, BCWAR, BCWAV -- the waves inside each wave archive
-//      included -- and BCGRP) plus the container itself, COPIES each source span
+//      included -- BCWSD and BCGRP) plus the container itself, COPIES each source span
 //      out, and re-serialises it from the parsed model. The compare is always
 //      against that saved copy, and the re-serialisation is made honest by
 //      POISONING: the child is parsed over a private copy of its bytes, the model
@@ -13,7 +13,7 @@
 //      its own complement, and only then does Serialize run. A Serialize that
 //      secretly reads the buffer it was parsed from gets the poison and mismatches.
 //      The BCSAR container is the archive buffer itself, so it is verified last.
-//      BCWSD alone stays SKIPPED (CWSD is not parsed at all, #6). Exit contract
+//      Every format is a deep one: there is no opaque child left. Exit contract
 //      mirrors ab-verify: 0 all-match, 1 mismatch, 2 harness error.
 //
 //   2. Two one-time corpus SCANS that gate stage-1 commits 1 and 4:
@@ -23,6 +23,9 @@
 //        --scan-gaps   : are the FILE-section inter-blob / section-boundary /
 //                        CGRP inter-file gap bytes always zero? (commit 4:
 //                        reproduce-by-rule vs opaque gap-spans per site.)
+//        --scan-cwsd   : what do the wave sound files (BCWSD) hold -- flag words, note
+//                        events, note infos? One line per file and per wave sound
+//                        (#6: the exporter's rendering rules are settled against it).
 //
 // Read-only: it calls Parse() (which does no I/O and creates no directories),
 // never Extract()/Export(). The archive bytes stay in memory for the whole run.
@@ -34,12 +37,14 @@
 #include "Csar.hpp"
 #include "Cwar.hpp"
 #include "Cwav.hpp"
+#include "Cwsd.hpp"
 #include "Options.hpp"
 
 #include <algorithm>
 #include <cstdint>
 #include <iostream>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -347,23 +352,22 @@ namespace
 	}
 
 	// The formats whose every present child must match for exit 0: each re-serialises
-	// from its parsed model. Only an opaque child (BCWSD) can be skipped without
-	// holding an archive short of a pass.
+	// from its parsed model. A format outside this list could be skipped without
+	// holding an archive short of a pass; none is left (BCWSD was the last opaque one).
 	// A child whose magic is none of the known formats counts here too: no real
 	// archive holds one (the corpus has none), so it is damage, such as a FILE or
 	// group record pointing at the wrong bytes, and must hold the exit rather
-	// than read as an informational opaque skip. BCWSD is the one opaque format.
+	// than read as an informational opaque skip.
 	bool isDeepFormat(const string& format)
 	{
 		return format == "BCSEQ" || format == "BCBNK" || format == "BCSAR"
 			|| format == "BCWAR" || format == "BCWAV" || format == "BCGRP"
-			|| format == "unknown";
+			|| format == "BCWSD" || format == "unknown";
 	}
 
 	// The serializer seam. Returns the re-serialised bytes for a format that has a
-	// Serialize(), else nullopt (SKIPPED). Every format but BCWSD (CWSD is not parsed
-	// at all yet, #6) serialises; a new format flips from SKIPPED to verified by one
-	// more branch here.
+	// Serialize(), else nullopt (SKIPPED). Every format serialises; a new format
+	// flips from SKIPPED to verified by one more branch here.
 	//
 	// Order inside every branch is the proof: parse the model, take the owned spans
 	// its Serialize reads (RetainSpans; BCSEQ holds none, and BCBNK's only copies are
@@ -440,6 +444,20 @@ namespace
 			}
 			dropSource();
 			return waves.Serialize();
+		}
+
+		if (format == "BCWSD")
+		{
+			// A lone file has no wave-archive table behind it (null: only Export reads
+			// it), and the model holds everything Serialize writes.
+			CoutSilencer hush;
+			Cwsd sounds("<roundtrip-wsd>", data, length, nullptr, ctx);
+			if (!sounds.Parse())
+			{
+				return nullopt;
+			}
+			dropSource();
+			return sounds.Serialize();
 		}
 
 		if (format == "BCGRP")
@@ -635,10 +653,10 @@ namespace
 
 		// Exit contract (per archive):
 		//   1  any child mismatched -- a real regression, the loudest signal.
-		//   0  every DEEP format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCGRP and the BCSAR
-		//      container) re-serialised AND matched (deep_skipped == 0). An opaque child
-		//      (BCWSD, not parsed yet) is informational and does not hold the archive
-		//      short of a pass.
+		//   0  every DEEP format present (BCSEQ/BCBNK/BCWAR/BCWAV/BCWSD/BCGRP and the
+		//      BCSAR container) re-serialised AND matched (deep_skipped == 0). A format
+		//      with no Serialize would be informational and not hold the archive short
+		//      of a pass; none is left.
 		//   2  a deep format could not be re-serialised (a parse failure on a child),
 		//      or nothing verifiable at all: still never a false pass.
 		if (mismatched > 0)
@@ -783,7 +801,7 @@ namespace
 		};
 
 		// The first serialisable embedded child of each deep child format...
-		const char* deepFormats[] = { "BCSEQ", "BCBNK", "BCWAR", "BCWAV", "BCGRP" };
+		const char* deepFormats[] = { "BCSEQ", "BCBNK", "BCWAR", "BCWAV", "BCWSD", "BCGRP" };
 		for (const char* fmt : deepFormats)
 		{
 			for (const Embedded& child : children)
@@ -983,6 +1001,196 @@ namespace
 			<< "\tseqs=" << stats.seqsScanned
 			<< "\ttotal=" << stats.totalArgs
 			<< "\tnoncanonical=" << stats.nonCanonical << "\n";
+		return ExitAllMatch;
+	}
+
+	// -----------------------------------------------------------------------
+	// SCAN: wave sound files
+	// -----------------------------------------------------------------------
+
+	// One line per BCWSD child and one per wave sound in it: what the flag words, the
+	// note events and the note infos actually hold across the corpus, which is what
+	// the exporter's rendering rules are settled against. Read-only like the other scans.
+	int runScanCwsd(Csar& csar, const string& archivePath)
+	{
+		vector<Embedded> children;
+
+		try
+		{
+			children = collectEmbedded(csar);
+		}
+		catch (const HarnessError& e)
+		{
+			cout << "HARNESS\t" << archivePath << "\t" << e.message << "\n";
+			return ExitHarness;
+		}
+
+		auto adshrText = [](bool present, const CwsdAdshr& a)
+		{
+			if (!present)
+			{
+				return string("-");
+			}
+
+			return to_string(a.Attack) + "," + to_string(a.Decay) + "," + to_string(a.Sustain) + "," + to_string(a.Hold) + "," + to_string(a.Release);
+		};
+
+		for (const Embedded& child : children)
+		{
+			if (child.format != "BCWSD")
+			{
+				continue;
+			}
+
+			ostringstream whereText;
+			whereText << child.container << "@0x" << hex << child.archiveOffset;
+			string where = whereText.str();
+
+			if (!spanInArchive(csar, child.data, child.length))
+			{
+				cout << "CWSD\t" << archivePath << "\t" << where << "\tDAMAGED\n";
+				continue;
+			}
+
+			try
+			{
+				// Owned from the moment it exists, so a Parse that throws cannot leak it.
+				unique_ptr<Cwsd> owner;
+				bool parsed = false;
+
+				{
+					CoutSilencer hush;
+					owner.reset(new Cwsd("<scan-wsd>", child.data, child.length, nullptr, csar.Ctx));
+					parsed = owner->Parse();
+				}
+
+				Cwsd* sounds = owner.get();
+
+				if (!parsed)
+				{
+					cout << "CWSD\t" << archivePath << "\t" << where << "\tPARSEFAIL\n";
+					continue;
+				}
+
+				cout << "CWSD\t" << archivePath << "\t" << where << "\tok"
+					<< "\tlen=" << child.length
+					<< "\tversion=0x" << hex << sounds->Version << dec
+					<< "\thdr=" << sounds->HeaderSize
+					<< "\tblocks=" << sounds->Blocks.size()
+					<< "\twaveids=" << sounds->WaveIds.size()
+					<< "\tsounds=" << sounds->Sounds.size()
+					<< "\tgaps=" << sounds->GapSpans.size() << "\n";
+
+				for (const auto& gap : sounds->GapSpans)
+				{
+					cout << "GAP\t" << where << "\toff=0x" << hex << gap.first << dec << "\tlen=" << gap.second.size() << "\n";
+				}
+
+				for (size_t w = 0; w < sounds->WaveIds.size(); ++w)
+				{
+					cout << "WAVEID\t" << where << "\t" << w << "\titem=0x" << hex << sounds->WaveIds[w].ItemId << dec << "\twave=" << sounds->WaveIds[w].WaveIndex << "\n";
+				}
+
+				for (size_t i = 0; i < sounds->Sounds.size(); ++i)
+				{
+					const CwsdSound& snd = sounds->Sounds[i];
+
+					cout << "ITEM\t" << where << "\t" << i
+						<< "\tinfo=" << (snd.HasInfo ? 1 : 0)
+						<< "\tflags=0x" << hex << snd.Info.Flags << dec
+						<< "\tpan=0x" << hex << snd.Info.PanWord << dec
+						<< "\tpitch=" << snd.Info.Pitch()
+						<< "\tbiquad=0x" << hex << snd.Info.BiquadWord << dec
+						<< "\tsends=" << int(snd.Info.Sends[0]) << "," << int(snd.Info.Sends[1]) << "," << int(snd.Info.Sends[2]) << "," << int(snd.Info.Sends[3])
+						<< "\tadshr=" << adshrText((snd.Info.Flags & 0x200) != 0, snd.Info.Adshr)
+						<< "\ttracks=" << snd.Tracks.size()
+						<< "\tnotes=" << snd.Notes.size() << "\n";
+
+					for (size_t t = 0; t < snd.Tracks.size(); ++t)
+					{
+						for (const CwsdEvent& ev : snd.Tracks[t].Events)
+						{
+							cout << "EVENT\t" << where << "\t" << i << "\ttrack=" << t
+								<< "\tpos=" << ev.Position() << "\tlen=" << ev.Length() << "\tnote=" << ev.NoteIndex << "\n";
+						}
+					}
+
+					for (size_t n = 0; n < snd.Notes.size(); ++n)
+					{
+						const CwsdNote& nt = snd.Notes[n];
+
+						cout << "NOTE\t" << where << "\t" << i << "\t" << n
+							<< "\twave=" << nt.WaveIndex
+							<< "\tflags=0x" << hex << nt.Flags << dec
+							<< "\tkey=" << nt.OriginalKey
+							<< "\tvol=" << nt.Volume
+							<< "\tpan=0x" << hex << nt.PanWord << dec
+							<< "\tpitch=" << nt.Pitch()
+							<< "\tadshr=" << adshrText((nt.Flags & 0x200) != 0, nt.Adshr) << "\n";
+					}
+				}
+			}
+			catch (const exception& e)
+			{
+				cout << "CWSD\t" << archivePath << "\t" << where << "\tTHROW\t" << e.what() << "\n";
+			}
+		}
+
+
+		// The sound records that name a wave sound: which file, which item, and how
+		// many wave sounds and waves that file holds (so the item word can be told
+		// from a wave index).
+		for (const CsarCseq& rec : csar.CseqRecords)
+		{
+			if (rec.Type != 0x2202)
+			{
+				continue;
+			}
+
+			uint32_t items = 0, waves = 0;
+			bool internal = false;
+
+			if (rec.Id < csar.Files.size() && csar.Files[rec.Id].Internal)
+			{
+				internal = true;
+				uint8_t* blob = csar.Data + csar.Files[rec.Id].Offset;
+				uint32_t blobLen = readU32(csar.Data, csar.Data + csar.Length, blob + 12, false);
+
+				if (spanInArchive(csar, blob, blobLen))
+				{
+					try
+					{
+						CoutSilencer hush;
+						Cwsd probe("<scan-wsd>", blob, blobLen, nullptr, csar.Ctx);
+
+						if (probe.Parse())
+						{
+							items = static_cast<uint32_t>(probe.Sounds.size());
+							waves = static_cast<uint32_t>(probe.WaveIds.size());
+						}
+					}
+					catch (const exception&)
+					{
+					}
+				}
+			}
+
+			uint32_t d4 = 0, d8 = 0;
+
+			if (static_cast<uint64_t>(rec.Offset) + rec.CbnkOffset + 12 <= static_cast<uint64_t>(csar.Length))
+			{
+				const uint8_t* d = csar.Data + rec.Offset + rec.CbnkOffset;
+				d4 = readU32(csar.Data, csar.Data + csar.Length, d + 4, false);
+				d8 = readU32(csar.Data, csar.Data + csar.Length, d + 8, false);
+			}
+
+			cout << "SREC\t" << archivePath << "\tfile=" << rec.Id << "\tinternal=" << (internal ? 1 : 0)
+				<< "\tvol=" << int(rec.Volume) << "\tw04=0x" << hex << rec.Word04 << "\tw08=0x" << rec.Word08 << dec
+				<< "\thas=" << (rec.HasWaveSound ? 1 : 0) << "\titem=" << rec.WaveSoundIndex
+				<< "\td4=" << d4 << "\td8=0x" << hex << d8 << dec
+				<< "\titems=" << items << "\twaves=" << waves << "\tname=" << rec.FileName << "\n";
+		}
+
 		return ExitAllMatch;
 	}
 
@@ -1220,13 +1428,13 @@ int main(int argc, char** argv)
 	for (int i = 1; i < argc; ++i)
 	{
 		string arg = argv[i];
-		if (arg == "--verify" || arg == "--scan-varlen" || arg == "--scan-gaps" || arg == "--selftest")
+		if (arg == "--verify" || arg == "--scan-varlen" || arg == "--scan-gaps" || arg == "--scan-cwsd" || arg == "--selftest")
 		{
 			mode = arg;
 		}
 		else if (arg == "-h" || arg == "--help")
 		{
-			cout << "usage: caesar-roundtrip [--verify|--selftest|--scan-varlen|--scan-gaps] <archive.bcsar>\n";
+			cout << "usage: caesar-roundtrip [--verify|--selftest|--scan-varlen|--scan-gaps|--scan-cwsd] <archive.bcsar>\n";
 			return ExitAllMatch;
 		}
 		else if (archivePath.empty())
@@ -1243,7 +1451,7 @@ int main(int argc, char** argv)
 	if (archivePath.empty())
 	{
 		cerr << "caesar-roundtrip: no archive given\n";
-		cerr << "usage: caesar-roundtrip [--verify|--selftest|--scan-varlen|--scan-gaps] <archive.bcsar>\n";
+		cerr << "usage: caesar-roundtrip [--verify|--selftest|--scan-varlen|--scan-gaps|--scan-cwsd] <archive.bcsar>\n";
 		return ExitHarness;
 	}
 
@@ -1272,6 +1480,10 @@ int main(int argc, char** argv)
 		if (mode == "--scan-gaps")
 		{
 			return runScanGaps(csar, archivePath);
+		}
+		if (mode == "--scan-cwsd")
+		{
+			return runScanCwsd(csar, archivePath);
 		}
 		if (mode == "--selftest")
 		{

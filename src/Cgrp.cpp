@@ -301,6 +301,16 @@ bool Cgrp::Export()
 	// changing the working directory.
 	path baseDir = path(FileName).parent_path();
 
+	// The wave sound files this walk finds, converted at its end (see WaveSounds).
+	struct WaveSoundFile
+	{
+		int Id;
+		uint8_t* Data;
+		uint32_t Length;
+	};
+
+	vector<WaveSoundFile> waveSoundFiles;
+
 	// Resolve a group-resident file's output name. The group's own file table
 	// only carries a numeric id, but the CSAR INFO section already named the same
 	// file (by its shared id) -- and for banks it left an empty symbol-named
@@ -360,10 +370,11 @@ bool Cgrp::Export()
 				// The .bcwar was just written from [pos, pos + cwarLength) into
 				// this Cgrp's buffer; hand that span to the child instead of
 				// re-reading the file. Unlike the Csar path, this Cwar is stored
-				// in the archive-lifetime shared wave-archive table (WarTable) yet built from the
-				// stack-local Cgrp's Data, which is freed when this Cgrp is
-				// destroyed at the end of Csar's group loop -- so it must own a
-				// private copy (ownsData = true), not borrow.
+				// in the archive-lifetime shared wave-archive table (WarTable) yet built from this
+				// Cgrp's span, which is a borrowed window into Csar's buffer (the
+				// stack-local Cgrp neither owns nor frees it) -- so it takes a
+				// private copy (ownsData = true) rather than depend on a span of
+				// the group that stored it.
 				//
 				// The id can already be occupied -- a direct wave archive of the
 				// archive, or an earlier group's -- and storing over it would
@@ -453,7 +464,43 @@ bool Cgrp::Export()
 
 			case 0x43575344:
 			{
-				Ctx.Warning(pos - 4, "Skipping CWSD", "CWSD wave-sound blocks skipped (sound effects not extracted)");
+				if (WaveSounds == nullptr)
+				{
+					throw logic_error("Cgrp::Export found a wave sound file in a group that was not given a CwsdSet");
+				}
+
+				// A file whose own length word names bytes this group does not hold is
+				// not converted (a notice, not an archive error): only the header's 16
+				// bytes and the length it declares are read, both held to the group.
+				uint8_t* cwsdStart = pos - 4;
+
+				if (static_cast<uint64_t>(Files[i].Offset) + 16 > static_cast<uint64_t>(Length))
+				{
+					WaveSounds->Seen.insert(static_cast<int>(Files[i].Id));
+					Ctx.Warning(cwsdStart, "wave sound file runs past the end of its group", CwsdNotice::PastEnd);
+
+					break;
+				}
+
+				pos += 8;
+
+				uint32_t cwsdLength = Ctx.ReadFixLen(pos, 4);
+
+				pos -= 16;
+
+				if (static_cast<uint64_t>(Files[i].Offset) + cwsdLength > static_cast<uint64_t>(Length))
+				{
+					WaveSounds->Seen.insert(static_cast<int>(Files[i].Id));
+					Ctx.Warning(cwsdStart, "wave sound file runs past the end of its group", CwsdNotice::PastEnd);
+
+					break;
+				}
+
+				// Converted once this group's table is complete (after its banks and
+				// sequences, below): its wave archives are stored by then, and it
+				// resolves against them. The span is a window into this group's buffer,
+				// which is Csar's own.
+				waveSoundFiles.push_back({ static_cast<int>(Files[i].Id), pos, cwsdLength });
 
 				break;
 			}
@@ -518,6 +565,14 @@ bool Cgrp::Export()
 		{
 			return false;
 		}
+	}
+
+	// The group's wave sound files, last: its wave archives are stored over the
+	// archive's table by now, so each file resolves against this group's own copies
+	// (a later group storing another copy under the same file id cannot take them).
+	for (const WaveSoundFile& file : waveSoundFiles)
+	{
+		WaveSounds->Convert(Ctx, file.Id, file.Data, file.Length, Data, baseDir);
 	}
 
 	if (InfxOffset)

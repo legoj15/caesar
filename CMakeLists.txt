@@ -98,7 +98,7 @@ if(NOT MSVC)
 endif()
 
 # ---------------------------------------------------------------------------
-# caesar_core — the reusable parser/exporter library: the six BCSAR format
+# caesar_core — the reusable parser/exporter library: the seven BCSAR format
 # classes plus their shared Common/ParseContext and (header-only) Options. This
 # is the suite's foundation — the player/tracker/editor will link caesar_core
 # directly; the command-line tool below is merely its first consumer. Built as a
@@ -114,7 +114,8 @@ add_library(caesar_core STATIC
     src/SeqVm.cpp
     src/Standalone.cpp
     src/Cwar.cpp
-    src/Cwav.cpp)
+    src/Cwav.cpp
+    src/Cwsd.cpp)
 
 # C++17 is a usage requirement, so it propagates to every consumer (the CLI
 # below, and later the suite front-ends).
