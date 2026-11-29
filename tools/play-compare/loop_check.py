@@ -38,8 +38,8 @@ The cases:
   var-count      a loop whose count is read from a variable runs that many times;
   reopen         a track that is opened again starts its new routine with its own
                  budget of whole-song jumps;
-  return-in-loop a return leaves the loops its subroutine opened, so the caller's 0xFC
-                 repeats the caller's own loop;
+  return-in-loop a return drops the loops its subroutine opened, so the caller's 0xFC
+                 finds and repeats the caller's own loop;
   count-negative a negative variable count is 0 (forever); count-large a count past
                  255 is 255;
   big-nest       255 x 255 loops round 20 instant commands, more than the per-track
@@ -253,8 +253,8 @@ def build_cases():
                   [(['--loops', '1'], on_track(1, (72, [0, 6, 24, 30])))]))
 
     # main: D4 2; call S; FC; 62; Fin.  S: D4 2; 60; return (the loop in S has no 0xFC).
-    # The return leaves S's open loop behind it, so main's 0xFC finds main's own loop
-    # and repeats it: S is called twice and plays one note each time.
+    # The return drops S's open loop with S, so main's 0xFC finds main's own loop and
+    # repeats it: S is called twice and plays one note each time.
     def return_in_loop():
         def call(to):
             return b'\x8A' + to.to_bytes(3, 'big')
@@ -264,7 +264,7 @@ def build_cases():
         while len(body) % 3:
             body += rest(0)
         return body
-    cases.append(('return-in-loop', 'a return leaves the loops of its subroutine, so the caller\'s 0xFC repeats its own',
+    cases.append(('return-in-loop', 'a return drops the loops of its subroutine, so the caller\'s 0xFC repeats its own',
                   return_in_loop(),
                   [([], on_track(0, (60, [0, 4]), (62, [8])))]))
 
