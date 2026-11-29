@@ -3,6 +3,7 @@
 #include "Common.hpp"
 #include "Cseq.hpp"
 #include "Cwar.hpp"
+#include "VoiceModel.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -475,6 +476,12 @@ bool Cgrp::Export()
 		}
 	}
 
+	// No INFO entry names the bank of a sequence that is here (the ones that
+	// have one were converted by the archive), so no voice model can measure its
+	// notes of length 0; when the caller has models, Export says so.
+	SeqVoiceBinding noBank;
+	const SeqVoiceBinding* voices = (Opts.VoiceModels != nullptr) ? &noBank : nullptr;
+
 	for (uint32_t i = 0; i < Cseqs.size(); ++i)
 	{
 		// Parse then emit, back to back per sequence (the Cwar/Cwav split
@@ -482,7 +489,7 @@ bool Cgrp::Export()
 		// Convert() was, so the per-file interleave is unchanged; the emit walk
 		// locates its diagnostics via stored offsets, so a group-resident
 		// sequence's -w AT POSITION is the true DATA-relative offset.
-		if (!Cseqs[i]->Parse() || !Cseqs[i]->Export())
+		if (!Cseqs[i]->Parse() || !Cseqs[i]->Export(0, 0xFFFF, voices))
 		{
 			return false;
 		}

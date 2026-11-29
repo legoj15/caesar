@@ -20,6 +20,7 @@ struct CbnkNote;
 struct Cseq;
 struct Cwar;
 struct Cwav;
+class SeqVoiceModelFactory;
 
 namespace play
 {
@@ -181,10 +182,16 @@ namespace play
 	// outlives every object that holds a reference to it. The wave archives
 	// themselves live in Csar::Cwars, decoded in-memory by the loader (never
 	// written to disk).
+	//
+	// A borrowed archive (borrowArchive) points `csar` at an archive somebody
+	// else parsed and owns, and keeps only the ParseContext its own banks are
+	// parsed through; `quiet` then keeps those parses off both console streams.
 	struct LoadedArchive
 	{
 		std::unique_ptr<ParseContext> ctx;
-		std::unique_ptr<Csar> csar;
+		std::unique_ptr<Csar> ownedCsar;   // null for a borrowed archive
+		Csar* csar = nullptr;              // the archive: ownedCsar, or the borrowed one
+		bool quiet = false;                // bank parses print nothing, not even errors
 		std::unique_ptr<Cbnk> bank;  // the chosen sequence's bank; null until resolveSequence
 		std::unique_ptr<Cseq> seq;   // the chosen sequence; null until resolveSequence
 		uint32_t bankIndex = 0;      // the sequence's default bank (index into CbnkRecords)
@@ -220,6 +227,14 @@ namespace play
 	// message already printed to stderr. Diagnostics the parse fires (Analyse
 	// rows, notices) are collateral of loading a new surface and are discarded.
 	std::unique_ptr<LoadedArchive> loadArchive(const std::string& path);
+
+	// A LoadedArchive over an archive another caller has parsed, whose Csar::Cwars
+	// already holds every direct wave archive with its waves decoded (Csar::Export
+	// from its sequence loop on). Nothing is read or copied here; banks are built
+	// on demand by getBank, through the result's own ParseContext and in silence,
+	// so nothing they do reaches the owner's output, diagnostics or notices. The
+	// result must be released before `csar` is destroyed or its Cwars change.
+	std::unique_ptr<LoadedArchive> borrowArchive(Csar& csar);
 
 	// Enumerate the renderable sequences of a loaded archive, in INFO order.
 	std::vector<SequenceInfo> listSequences(const Csar& csar);
@@ -524,6 +539,8 @@ namespace play
 	// above ends sooner. A voice whose per-frame offset is never nonzero, and any
 	// call with no `mod`, keeps the static closed form over `v.step` -- bit-identical
 	// to the unmodulated player. A looped voice never exhausts and ignores `mod`.
+	// A voice whose gate reaches the cap is held throughout: no envelope ends
+	// before its note-off, so only a one-shot's exhaustion can end it sooner.
 	uint32_t voiceEndSample(const VoiceSpec& v, uint32_t startSample, uint32_t gateSamples, uint32_t capSample,
 		const VoiceMod* mod = nullptr);
 
@@ -645,4 +662,13 @@ namespace play
 	// Passing none changes nothing about the render.
 	bool renderSequence(LoadedArchive& arch, StereoBus& bus, uint32_t maxSeconds, RenderStats& stats,
 		SequenceTrace* trace = nullptr);
+
+	// --- The converter's voice models -----------------------------------------
+
+	// What the converter installs in Options::VoiceModels (VoiceModel.hpp): voice
+	// models that are the player's own phase A (the sink and the tick clock
+	// renderSequence drives), over the converter's parsed archive (borrowArchive).
+	// They schedule exactly as renderSequence does, under a clock bounded at an
+	// hour instead of --max-seconds. Stateless; lives for the whole program.
+	const SeqVoiceModelFactory& voiceModelFactory();
 }

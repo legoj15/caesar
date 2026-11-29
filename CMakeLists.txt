@@ -153,23 +153,6 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# caesar — the command-line tool. Just the entry point; every extraction path
-# lives in caesar_core, which it links (picking up C++17, the version define,
-# and the vendored libraries transitively).
-# ---------------------------------------------------------------------------
-add_executable(caesar src/caesar.cpp)
-target_link_libraries(caesar PRIVATE caesar_core)
-
-# The CLI's own TU (caesar.cpp) also builds warnings-as-errors, matching the old
-# build. PRIVATE on caesar_core does not reach here, so it is set again here;
-# these are the same flags, applied once per first-party target.
-if(MSVC)
-    target_compile_options(caesar PRIVATE /W3 /WX)
-else()
-    target_compile_options(caesar PRIVATE -Wall -Wextra -Werror)
-endif()
-
-# ---------------------------------------------------------------------------
 # caesar-roundtrip — a DEVELOPMENT tool, NOT part of any release. caesar_core's
 # first external consumer (the reason the explicit PUBLIC src include above now
 # exists). It scaffolds the stage-1 byte-identical round-trip verifier and runs
@@ -212,6 +195,27 @@ if(MSVC)
     target_compile_options(caesar_play PRIVATE /W3 /WX)
 else()
     target_compile_options(caesar_play PRIVATE -Wall -Wextra -Werror)
+endif()
+
+# ---------------------------------------------------------------------------
+# caesar — the command-line tool. Just the entry point; every extraction path
+# lives in caesar_core (picking up C++17, the version define, and the vendored
+# libraries transitively). It also links caesar_play, whose voice models it
+# installs in the converter (Options::VoiceModels) to measure what the command
+# stream cannot: how long a note of length 0 sounds. caesar_core itself never
+# depends on caesar_play; a consumer that links only the core converts such a
+# note as length 0.
+# ---------------------------------------------------------------------------
+add_executable(caesar src/caesar.cpp)
+target_link_libraries(caesar PRIVATE caesar_play)
+
+# The CLI's own TU (caesar.cpp) also builds warnings-as-errors, matching the old
+# build. PRIVATE on caesar_core does not reach here, so it is set again here;
+# these are the same flags, applied once per first-party target.
+if(MSVC)
+    target_compile_options(caesar PRIVATE /W3 /WX)
+else()
+    target_compile_options(caesar PRIVATE -Wall -Wextra -Werror)
 endif()
 
 # ---------------------------------------------------------------------------

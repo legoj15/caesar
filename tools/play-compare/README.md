@@ -1,7 +1,7 @@
 # play-compare
 
 Two scripts that compare an old and a new `caesar-play` build on real archives,
-one that compares the player with the console, and one that checks the
+one that compares the player with the console, and two that check the
 converter's MIDI against what the player schedules.
 
 The first two are for the question the render goldens cannot answer: *what did
@@ -15,7 +15,9 @@ It reads a DSP-tap capture of the console playing a sequence and pairs every
 note the player predicts with what the console's DSP was told.
 
 The fourth, `mid_trace_compare.py`, turns the player on the converter's own
-output, which is how a conversion bug is told apart from a playback bug.
+output, which is how a conversion bug is told apart from a playback bug. The
+fifth, `zero_length_check.py`, is the same comparison on four small archives it
+builds itself, so it needs no corpus.
 
 ## trace_compare.py: did notes move, or only end elsewhere?
 
@@ -124,6 +126,28 @@ why, the notes on each side, and the `.mid` files no sequence was paired with.
 `--tsv` writes one row per sequence for diffing two runs of the tool, which is
 how a converter change is judged: run it with the old and the new `caesar.exe`
 and compare the verdict columns.
+
+## zero_length_check.py: does the converter wait for a zero-length note?
+
+    python tools/play-compare/zero_length_check.py --caesar CAESAR.exe --play PLAY.exe [--keep DIR] [-v]
+
+With note-wait on, a note of length 0 holds its track until every sound the
+track started has ended; the converter measures that with the player's own
+voice model. This check builds four archives with the builders of
+`tools/diag-smoke` (a bank of one-shot and looped PCM8 waves of known length),
+converts and traces each through `mid_trace_compare.py`'s functions, and
+passes a case when the `.mid` puts every note on the track and tick the player
+schedules it on, and writes the zero-length note with the length the player
+gives it (to the release, here the Fin; to the end of the sequence and at
+least four beats for a looped wave nothing releases):
+
+- **a**: note-wait on, a zero-length note on a one-shot, then a timed note;
+- **b**: the same with note-wait off;
+- **c**: track 0 parks on a zero-length note while track 1, opened first, plays on;
+- **d**: track 0 parks for good on a looped wave while track 1 plays and ends.
+
+Exit 0 when every case passes, 1 when one fails, 2 when it could not run.
+It needs no game data, so it is the check to hand to someone without the corpus.
 
 ## What they found (2026-11-26)
 

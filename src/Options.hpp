@@ -1,10 +1,17 @@
 #pragma once
 
+class SeqVoiceModelFactory;
+
 // Conversion options, threaded from the command line down through
 // Csar -> Cgrp -> Cbnk. Grouped rather than passed as loose flags so that
 // adding one does not touch every constructor signature again.
 struct Options
 {
+	// Where the converter gets voice models from (see VoiceModel.hpp), which it
+	// needs to give a note of length 0 its real length; null writes such a note
+	// as length 0. Not owned: the caller keeps the factory alive for the run.
+	const SeqVoiceModelFactory* VoiceModels = nullptr;
+
 	// Do not ignore pan values of stereo samples (-p).
 	bool Pan = false;
 

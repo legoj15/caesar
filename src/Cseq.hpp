@@ -8,6 +8,7 @@
 #include <vector>
 
 struct ParseContext;
+struct SeqVoiceBinding;
 
 enum class SuffixType { None, Rnd, Var, Time, TimeRnd, TimeVar, If };
 enum class ArgType { None, Uint8, Int8, Uint16, Int16, Rnd, Var, VarLen };
@@ -154,7 +155,9 @@ struct Cseq
 	// allocMask is the sound's track allocation mask from its INFO record (bit
 	// i = track i exists): a 0x88 aimed at a track outside it is not converted,
 	// as the console does not run it. The default allocates all sixteen, for a
-	// sequence with no INFO record at hand (a group-resident one). Call only
-	// after a successful Parse().
-	bool Export(uint32_t startOffset = 0, uint32_t allocMask = 0xFFFF);
+	// sequence with no INFO record at hand (a group-resident one). voices names
+	// the voice models that measure a note of length 0 (VoiceModel.hpp); with
+	// none, or none for this sequence's bank, such a note is written with length
+	// 0 and a notice. Call only after a successful Parse().
+	bool Export(uint32_t startOffset = 0, uint32_t allocMask = 0xFFFF, const SeqVoiceBinding* voices = nullptr);
 };

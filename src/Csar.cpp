@@ -4,8 +4,11 @@
 #include "Common.hpp"
 #include "Cseq.hpp"
 #include "Cwar.hpp"
+#include "Options.hpp"
+#include "VoiceModel.hpp"
 
 #include <algorithm>
+#include <memory>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -783,6 +786,16 @@ bool Csar::Export(const string& archiveDir)
 	// identical, and the difference is reported.
 	map<string, uint32_t> claimedSeqMasks;
 
+	// The voice models that give a note of length 0 its length, over this
+	// archive as it stands now: every direct wave archive decoded, no group read
+	// yet (a group's wave archives change Cwars, so the models go before that).
+	unique_ptr<SeqVoiceModels> voiceModels;
+
+	if (Opts.VoiceModels != nullptr)
+	{
+		voiceModels = Opts.VoiceModels->forArchive(*this);
+	}
+
 	for (const CsarCseq& cseq : CseqRecords)
 	{
 		Ctx.Analyse("Cseq 0x04", cseq.Word04);
@@ -896,7 +909,15 @@ bool Csar::Export(const string& archiveDir)
 					// diagnostics via stored offsets, so the phase boundary stays
 					// per-file and the -w positions are the true DATA-relative
 					// offsets.
-					if (!seq.Parse() || !seq.Export(cseq.StartOffset, seqMask))
+					SeqVoiceBinding voices;
+					voices.models = voiceModels.get();
+					voices.bankIndex = cseq.BankIndex;
+
+					// A caller with no factory (caesar_core alone) passes no binding,
+					// so it is told nothing about notes of length 0 (VoiceModel.hpp).
+					const SeqVoiceBinding* binding = (Opts.VoiceModels != nullptr) ? &voices : nullptr;
+
+					if (!seq.Parse() || !seq.Export(cseq.StartOffset, seqMask, binding))
 					{
 						return false;
 					}
@@ -911,6 +932,8 @@ bool Csar::Export(const string& archiveDir)
 				break;
 		}
 	}
+
+	voiceModels.reset();
 
 	for (const CsarCgrp& cgrp : CgrpRecords)
 	{

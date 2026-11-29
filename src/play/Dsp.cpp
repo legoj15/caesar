@@ -792,6 +792,15 @@ namespace play
 		uint32_t s = 0;
 		uint32_t budget = (capSample > startSample) ? (capSample - startSample) : 0;
 
+		// An envelope reaches Done only from Release, which only a note-off starts,
+		// so a voice held for the whole budget runs it out: skip the frame walk,
+		// which would end at exactly that point. A held looped voice therefore
+		// never ends on its own, and the converter's voice model relies on that.
+		if (gateSamples >= budget)
+		{
+			s = budget;
+		}
+
 		while (s < budget)
 		{
 			if (s >= gateSamples)

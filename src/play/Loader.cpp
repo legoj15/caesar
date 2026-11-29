@@ -36,6 +36,58 @@ namespace play
 			CoutSilencer& operator=(const CoutSilencer&) = delete;
 		};
 
+		// What a borrowed archive's bank parses add to that: cerr is silenced too
+		// (a parse error prints there before it throws), and both streams get back
+		// the formatting they had, which an error block changes for good (hex,
+		// zero fill, upper case) and the owner's later output would inherit.
+		struct StreamGuard
+		{
+			ostream& stream;
+			streambuf* saved;
+			ios_base::fmtflags flags;
+			char fill;
+			streamsize precision;
+			streamsize width;
+			ostringstream sink;
+
+			StreamGuard(ostream& s, bool silence)
+				: stream(s), saved(s.rdbuf()), flags(s.flags()), fill(s.fill()), precision(s.precision()), width(s.width())
+			{
+				if (silence)
+				{
+					s.rdbuf(sink.rdbuf());
+				}
+			}
+
+			~StreamGuard()
+			{
+				stream.rdbuf(saved);
+				stream.clear();
+				stream.flags(flags);
+				stream.fill(fill);
+				stream.precision(precision);
+				stream.width(width);
+			}
+
+			StreamGuard(const StreamGuard&) = delete;
+			StreamGuard& operator=(const StreamGuard&) = delete;
+		};
+
+		// The silence a bank parse runs in: cout always (see CoutSilencer), and for a
+		// borrowed archive cerr as well, with both streams' formatting put back.
+		struct BankParseSilence
+		{
+			unique_ptr<StreamGuard> out;
+			unique_ptr<StreamGuard> err;
+			CoutSilencer hush;
+
+			explicit BankParseSilence(bool quiet)
+				: out(quiet ? make_unique<StreamGuard>(cout, false) : nullptr),
+				  err(quiet ? make_unique<StreamGuard>(cerr, true) : nullptr)
+			{
+			}
+		};
+
 		// Locate an internal child blob the way Csar::Export does: the file record's
 		// data span begins 16 bytes before its length word, which sits at
 		// Files[id].Offset + 12. Reads (and bounds-checks) that length off the live
@@ -83,7 +135,8 @@ namespace play
 			CoutSilencer hush;
 
 			Options opts;
-			arch->csar = make_unique<Csar>(path.c_str(), opts, *arch->ctx);
+			arch->ownedCsar = make_unique<Csar>(path.c_str(), opts, *arch->ctx);
+			arch->csar = arch->ownedCsar.get();
 
 			if (!arch->csar->Parse())
 			{
@@ -161,6 +214,17 @@ namespace play
 			cerr << "caesar-play: error loading " << path << ": " << e.what() << "\n";
 			return nullptr;
 		}
+
+		return arch;
+	}
+
+	unique_ptr<LoadedArchive> borrowArchive(Csar& csar)
+	{
+		auto arch = make_unique<LoadedArchive>();
+		arch->ctx = make_unique<ParseContext>();
+		arch->csar = &csar;
+		arch->quiet = true;
+		arch->switchBanks.resize(csar.CbnkRecords.size());
 
 		return arch;
 	}
@@ -339,7 +403,7 @@ namespace play
 
 		try
 		{
-			CoutSilencer hush;
+			BankParseSilence hush(arch.quiet);
 
 			const CsarCbnk& bankRec = csar.CbnkRecords[bankIndex];
 			uint8_t* bankData = nullptr;
@@ -358,6 +422,10 @@ namespace play
 			}
 
 			slot.bank = std::move(bank);
+
+			// Nothing reads the analysis rows a parse appends, and a borrowed
+			// archive's context lives as long as the conversion of its archive.
+			arch.ctx->Log.clear();
 
 			return slot.bank.get();
 		}

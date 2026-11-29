@@ -2,6 +2,7 @@
 
 #include "Cseq.hpp"
 #include "SeqVm.hpp"
+#include "VoiceModel.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -82,6 +83,11 @@ namespace play
 			uint32_t lengthTicks = 0;
 			bool gateOpen = false;
 			uint32_t stopSample = UINT32_MAX;
+
+			// The tick a release stamped the gate at (releaseChannels, closeTie): for
+			// the converter's voice model, which needs the release on the tick grid,
+			// where several ticks can share one frame sample. Never read by the render.
+			uint64_t releaseTick = 0;
 
 			// Trace-only: where the note came from (command offset, tick, track mix state).
 			// Filled only when a trace was requested; never read by the render.
@@ -206,6 +212,9 @@ namespace play
 			};
 
 			vector<EndCache> endCache;
+
+			// The tick the VM is stepping (the clock sets it before every step).
+			uint64_t tick = 0;
 
 			// Trace-only: capture each note's NoteOrigin (and the send opcodes' arguments).
 			bool captureOrigin = false;
@@ -340,6 +349,7 @@ namespace play
 			NoteEvent& ev = rt.events[rt.tieRegions[static_cast<size_t>(t.tieRegion)].eventIndex];
 			ev.gateSamples = (endSample > ev.startSample) ? (endSample - ev.startSample) : 0;
 			ev.gateOpen = false;
+			ev.releaseTick = rt.tick;
 
 			if (stopNow && endSample < ev.stopSample)
 			{
@@ -458,6 +468,7 @@ namespace play
 				{
 					ev.gateSamples = (sample > ev.startSample) ? (sample - ev.startSample) : 0;
 					ev.gateOpen = false;
+					ev.releaseTick = rt.tick;
 				}
 
 				if (how == Release::Stop && sample < ev.stopSample)
@@ -1304,6 +1315,163 @@ namespace play
 				return trackHasChannels(rt, rt.tracks[track], currentSample);
 			}
 		};
+
+		// The sequencer's tick clock: when each tick runs, as a frame on the bus.
+		//
+		// It is the engine family's UpdateTick: it carries the time left until the
+		// next tick, runs every tick that falls inside the frame, and re-reads the
+		// tempo after each one, so a tempo command takes effect within the frame it
+		// lands in. The first tick runs in the first frame.
+		//
+		// Console-measured (battery v3 track A through the DSP tap, 2026-11-26): given
+		// the phase that play started with (0.03 of a tick), this rule reproduces the
+		// start frame of all 48 notes and which one-tick notes the console starts
+		// silent. The console's phase at the start of a play is not constant (about
+		// 0.1 of a tick on another capture), so the zero used here is the nominal
+		// case, and with it 45 of the 48 land on the console's frame. The rule this
+		// replaces (add the frame's ticks at the frame's tempo, take the whole part,
+		// apply a tempo change from the next frame) put 40 there, and no variant
+		// that defers the tempo change did better than 42 at any phase.
+		//
+		// advance() hands out one tick at a time; the caller steps the VM once for
+		// each (the tempo the next interval is measured at is read on the following
+		// call, after that step). A copy goes on counting from where the original
+		// stood, with the tempo as it is now.
+		struct TickClock
+		{
+			const Runtime* rt;
+			uint32_t maxSamples;
+			uint64_t maxTicks = UINT64_MAX; // the voice model also bounds ticks (tempo x timebase can run millions a second)
+
+			uint64_t frame = 0;
+			double ticksToNext = 0.0;     // ticks left until the next tick is due, at a frame's start
+			double rest = 0.0;            // seconds of the current frame not yet used
+			double next = 0.0;            // seconds from there to the next tick
+			bool inFrame = false;
+			bool stepped = false;         // a tick was handed out and its interval is still to be read
+
+			uint32_t currentSample = 0;   // the frame sample of the last tick handed out
+			uint64_t ticks = 0;           // ticks handed out
+
+			TickClock(const Runtime& r, uint32_t maxSamplesIn) : rt(&r), maxSamples(maxSamplesIn) {}
+
+			double ticksPerSecond() const
+			{
+				return (rt->tempoBpm > 0.0 ? rt->tempoBpm : kDefaultTempoBpm) / 60.0
+					* static_cast<double>(rt->timebase > 0 ? rt->timebase : kDefaultTimebase);
+			}
+
+			// The next tick: true when one is due (step the VM for it), false once
+			// the clock has reached maxSamples without one.
+			bool advance()
+			{
+				if (ticks >= maxTicks)
+				{
+					return false;
+				}
+
+				const double frameSeconds = static_cast<double>(kFrameSamples) / static_cast<double>(kNativeRate);
+
+				if (stepped)
+				{
+					next = 1.0 / ticksPerSecond();
+					stepped = false;
+				}
+
+				for (;;)
+				{
+					if (!inFrame)
+					{
+						if (frame * kFrameSamples >= maxSamples)
+						{
+							return false;
+						}
+
+						currentSample = static_cast<uint32_t>(frame * kFrameSamples);
+						rest = frameSeconds;
+						next = ticksToNext / ticksPerSecond();
+						inFrame = true;
+					}
+
+					if (next < rest)
+					{
+						rest -= next;
+						stepped = true;
+						++ticks;
+						return true;
+					}
+
+					ticksToNext = std::max(0.0, (next - rest) * ticksPerSecond());
+					++frame;
+					inFrame = false;
+				}
+			}
+		};
+
+		// Phase A of a render: the sequencing VM's consumer (PlayerSink over the
+		// Runtime it fills) and the tick clock that says when the VM steps. The
+		// player's renderSequence and the converter's voice model (PlayVoiceModel)
+		// both drive this one class:
+		//
+		//     SeqVm vm(commands, mask, SeqVmPolicy::player(), seq.sink);
+		//     vm.start(offset);
+		//     while (vm.anyActive() && seq.advanceTick()) { vm.step(); }
+		class Sequencer
+		{
+		public:
+			Runtime rt;
+			PlayerSink sink;
+			TickClock clock;
+
+			// The frame sample of the last tick run.
+			uint32_t lastTickSample = 0;
+
+			// With recordTicks set, the frame sample of every tick run, by tick.
+			bool recordTicks = false;
+			vector<uint32_t> tickSamples;
+
+			// `arch` resolves the voices whose length the note-finish wait needs; the
+			// clock stops at maxSamples, and a voice is held at most two seconds past
+			// it (the render cap).
+			Sequencer(LoadedArchive* arch, uint32_t defaultBankIndex, uint32_t maxSamples)
+				: sink(rt), clock(rt, maxSamples)
+			{
+				rt.defaultBankIndex = defaultBankIndex;
+				rt.arch = arch;
+				rt.renderCap = maxSamples + 2u * kNativeRate;
+				sink.maxSamples = maxSamples;
+			}
+
+			Sequencer(const Sequencer&) = delete;
+			Sequencer& operator=(const Sequencer&) = delete;
+
+			// Move on to the next tick; call SeqVm::step() for it when this says
+			// true. False when the clock has reached maxSamples.
+			bool advanceTick()
+			{
+				if (!clock.advance())
+				{
+					return false;
+				}
+
+				sink.currentSample = clock.currentSample;
+				lastTickSample = clock.currentSample;
+				rt.tick = clock.ticks - 1;
+
+				if (recordTicks)
+				{
+					tickSamples.push_back(clock.currentSample);
+				}
+
+				return true;
+			}
+
+			// Whether the clock stopped at maxSamples.
+			bool capped() const
+			{
+				return clock.frame * kFrameSamples >= clock.maxSamples || clock.ticks >= clock.maxTicks;
+			}
+		};
 	}
 
 	void allocateVoicePool(vector<PoolVoice>& voices, uint32_t capSample, RenderStats& stats)
@@ -1477,15 +1645,19 @@ namespace play
 			return false;
 		}
 
-		Runtime rt;
-		rt.stats = &stats;
-		rt.captureOrigin = (trace != nullptr);
-		rt.defaultBankIndex = arch.bankIndex;   // C10: the bank 0xB6 switches away from
-
 		const uint32_t maxSamples = maxSeconds * kNativeRate;
 
-		PlayerSink sink(rt);
-		sink.maxSamples = maxSamples;
+		// C10: arch.bankIndex is the bank 0xB6 switches away from. The clock stops
+		// at maxSamples; a hard cap two seconds past it bounds each voice's
+		// envelope release tail (a release byte 0 is a 9.4-minute tail) so the bus
+		// cannot grow unbounded past the render window, and the note-wait channel
+		// check computes voice ends against it.
+		Sequencer seq(&arch, arch.bankIndex, maxSamples);
+		Runtime& rt = seq.rt;
+		rt.stats = &stats;
+		rt.captureOrigin = (trace != nullptr);
+
+		const uint32_t renderCap = rt.renderCap;
 
 		// The rules the converter's walk does differently stay the player's own:
 		// a whole-song loop ends the track, an open to no command leaves the target
@@ -1496,7 +1668,7 @@ namespace play
 		// by opening track 0, and eShop SDK 11.2 forces bit 0 on (0x2DB76C orr r1, #1);
 		// the older MiiPlaza SDK would leave such a sound silent. No corpus sound has a
 		// mask without bit 0, so the choice changes no render.
-		SeqVm vm(arch.seq->Commands, arch.allocMask | 1u, policy, sink);
+		SeqVm vm(arch.seq->Commands, arch.allocMask | 1u, policy, seq.sink);
 
 		// Start the conductor track at the entry's start offset; the first open
 		// gives it the sequence's bank.
@@ -1508,71 +1680,19 @@ namespace play
 			return true;
 		}
 
-		// A hard cap bounds each voice's envelope release tail (a release byte 0 is a
-		// 9.4-minute tail) so the bus cannot grow unbounded past the render window.
-		// The VM needs it too: the note-wait channel check computes voice ends.
-		const uint32_t renderCap = maxSamples + 2u * kNativeRate;
-
-		rt.arch = &arch;
-		rt.renderCap = renderCap;
-
-		// Phase A: run the concurrent tick VM to produce note events.
-		//
-		// The tick clock is the engine family's UpdateTick: it carries the time left
-		// until the next tick, runs every tick that falls inside the frame, and
-		// re-reads the tempo after each one, so a tempo command takes effect within
-		// the frame it lands in. The first tick runs in the first frame.
-		//
-		// Console-measured (battery v3 track A through the DSP tap, 2026-11-26): given
-		// the phase that play started with (0.03 of a tick), this rule reproduces the
-		// start frame of all 48 notes and which one-tick notes the console starts
-		// silent. The console's phase at the start of a play is not constant (about
-		// 0.1 of a tick on another capture), so the zero used here is the nominal
-		// case, and with it 45 of the 48 land on the console's frame. The rule this
-		// replaces (add the frame's ticks at the frame's tempo, take the whole part,
-		// apply a tempo change from the next frame) put 40 there, and no variant
-		// that defers the tempo change did better than 42 at any phase.
-		const double frameSeconds = static_cast<double>(kFrameSamples) / static_cast<double>(kNativeRate);
-
-		auto ticksPerSecond = [&rt]()
+		// Phase A: run the concurrent tick VM on the tick clock to produce note
+		// events.
+		while (vm.anyActive() && seq.advanceTick())
 		{
-			return (rt.tempoBpm > 0.0 ? rt.tempoBpm : kDefaultTempoBpm) / 60.0
-				* static_cast<double>(rt.timebase > 0 ? rt.timebase : kDefaultTimebase);
-		};
-
-		uint64_t frame = 0;
-		double ticksToNext = 0.0;     // ticks left until the next tick is due
-		uint32_t lastTickSample = 0;
-
-		while (vm.anyActive() && frame * kFrameSamples < maxSamples)
-		{
-			uint32_t currentSample = static_cast<uint32_t>(frame * kFrameSamples);
-			sink.currentSample = currentSample;
-
-			double rest = frameSeconds;
-			double next = ticksToNext / ticksPerSecond();
-
-			while (next < rest && vm.anyActive())
-			{
-				rest -= next;
-
-				lastTickSample = currentSample;
-				vm.step();
-
-				next = 1.0 / ticksPerSecond();
-			}
-
-			// Negative only when the last track ended inside this frame (the inner
-			// loop left early); nothing reads it then, but keep what it says true.
-			ticksToNext = std::max(0.0, (next - rest) * ticksPerSecond());
-
-			++frame;
+			vm.step();
 		}
 
-		if (vm.anyActive() && frame * kFrameSamples >= maxSamples)
+		if (vm.anyActive() && seq.capped())
 		{
 			stats.cappedByMaxSeconds = true;
 		}
+
+		const uint32_t lastTickSample = seq.lastTickSample;
 
 		// A timed note can still be open here: its track was ended by one of the
 		// player's own stops (Release::Untimed, which finishes those it still
@@ -1696,5 +1816,320 @@ namespace play
 		stats.skippedOps.assign(rt.skipped.begin(), rt.skipped.end());
 
 		return true;
+	}
+
+	namespace
+	{
+		// The voice model's clock bound: an hour of samples. Only a sequence that
+		// keeps a track busy that long reaches it; a track parked for good on a
+		// sound that never ends is caught without running there (see
+		// SeqVoiceModel::trackHoldsForever).
+		constexpr uint32_t kModelMaxSamples = 3600u * kNativeRate;
+
+		// And a tick bound, since the model records every tick it steps: an hour
+		// at 240 BPM on a 480 timebase is under 7M ticks, while a crafted tempo and
+		// timebase could ask for billions inside the hour (64 MB of tick samples
+		// here, then the bound).
+		constexpr uint64_t kModelMaxTicks = uint64_t(1) << 24;
+
+		// The converter's voice model (VoiceModel.hpp) for one sequence: the
+		// player's own phase A, riding along with the converter's VM. Every VM
+		// report goes to the player's sink as it comes, the clock is the player's,
+		// and the note-finish wait is answered by the player's channel check, so
+		// the converter's VM parks and resumes on the ticks the player's does.
+		class PlayVoiceModel : public SeqVoiceModel
+		{
+		public:
+			PlayVoiceModel(LoadedArchive& arch, uint32_t bankIndex) : seq(&arch, bankIndex, kModelMaxSamples)
+			{
+				seq.recordTicks = true;
+				seq.clock.maxTicks = kModelMaxTicks;
+			}
+
+			void beforeTrackTick(int track, uint64_t tick) override { seq.sink.beforeTrackTick(track, tick); }
+			void openClosesTrack(const SeqVmOpen& open) override { seq.sink.openClosesTrack(open); }
+			void trackOpened(const SeqVmOpen& open) override { seq.sink.trackOpened(open); }
+			void opened(const SeqVmOpenReport& report) override { seq.sink.opened(report); }
+			void trackStopped(int track, SeqVmStop why, uint64_t tick) override { seq.sink.trackStopped(track, why, tick); }
+			void stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt cmd) override { seq.sink.stopped(track, tick, why, cmd); }
+			void reached(int track, uint64_t tick, SeqVmCmdIt cmd) override { seq.sink.reached(track, tick, cmd); }
+			void executed(const SeqVmExec& exec) override { seq.sink.executed(exec); }
+			void command(int track, const SeqVmCommand& c) override { seq.sink.command(track, c); }
+			bool trackSounding(int track) override { return seq.sink.trackSounding(track); }
+
+			void commandDropped(int track, uint64_t tick, uint32_t offset, const CseqCmd& cmd) override
+			{
+				seq.sink.commandDropped(track, tick, offset, cmd);
+			}
+
+			void diag(int track, uint64_t tick, SeqVmCmdIt cmd, SeqVmDiag kind, int32_t detail) override
+			{
+				seq.sink.diag(track, tick, cmd, kind, detail);
+			}
+
+			void note(int track, const SeqVmNote& n) override;
+
+			bool advanceTick() override { return seq.advanceTick(); }
+			bool trackHoldsForever(int track) override;
+			uint32_t timebase() const override { return seq.rt.timebase; }
+			vector<SeqZeroLengthNote> zeroLengthNotes() override;
+
+		private:
+			// A note of length 0 the VM played: where, the event it scheduled
+			// (-1 for none), and the tick a later mono note on its track cut it at.
+			struct ZeroNote
+			{
+				int track = 0;
+				uint64_t tick = 0;
+				uint32_t offset = 0;
+				int64_t event = -1;
+				bool cut = false;
+				uint64_t cutTick = 0;
+			};
+
+			bool eventLooped(size_t idx);
+			bool damperHolds(const TrackState& t) const;
+			uint64_t firstTickAtOrPast(uint64_t after, uint32_t sample) const;
+
+			Sequencer seq;
+			vector<ZeroNote> zeros;
+
+			// Per event: whether its voice resolves to a looped wave (-1 = not
+			// looked up yet).
+			vector<int8_t> looped;
+		};
+
+		void PlayVoiceModel::note(int track, const SeqVmNote& n)
+		{
+			Runtime& rt = seq.rt;
+			const size_t before = rt.events.size();
+
+			seq.sink.note(track, n);
+
+			const bool scheduled = rt.events.size() > before;
+
+			// A mono note releases the track's earlier voices at its note-on (the
+			// voice pool's re-trigger, which trackHasChannels follows too).
+			if (scheduled && rt.events[before].mono)
+			{
+				for (ZeroNote& z : zeros)
+				{
+					if ((z.track == track) && (z.event >= 0) && !z.cut && rt.events[static_cast<size_t>(z.event)].gateOpen)
+					{
+						z.cut = true;
+						z.cutTick = n.tick;
+					}
+				}
+			}
+
+			if (n.length == 0)
+			{
+				ZeroNote z;
+				z.track = track;
+				z.tick = n.tick;
+				z.offset = n.offset;
+				z.event = scheduled ? static_cast<int64_t>(before) : -1;
+				zeros.push_back(z);
+			}
+		}
+
+		bool PlayVoiceModel::eventLooped(size_t idx)
+		{
+			if (looped.size() <= idx)
+			{
+				looped.resize(seq.rt.events.size(), -1);
+			}
+
+			if (looped[idx] < 0)
+			{
+				VoiceSpec v;
+				bool resolved = seq.rt.arch && resolveEventVoice(*seq.rt.arch, seq.rt.events[idx], v, nullptr);
+				looped[idx] = (resolved && v.looped) ? 1 : 0;
+			}
+
+			return looped[idx] == 1;
+		}
+
+		// Whether the damper holds a spent timed note for good: it is down now and
+		// its last segment (the only one that can still be moving: a parked track
+		// adds none) ends down too.
+		bool PlayVoiceModel::damperHolds(const TrackState& t) const
+		{
+			const ParamCurve& damper = t.timeline.damper;
+
+			return !damper.segs.empty() && (damper.valueAt(seq.sink.currentSample) >= 64.0f) && (damper.segs.back().to >= 64.0f);
+		}
+
+		// A held channel on a looped wave sounds until something releases it, the
+		// way trackHasChannels measures it: an unreleased length-0 note, the open
+		// tie voice, or a spent timed note the damper holds, unless a later mono
+		// note on the track has cut it.
+		bool PlayVoiceModel::trackHoldsForever(int track)
+		{
+			const Runtime& rt = seq.rt;
+			const TrackState& t = rt.tracks[track];
+			uint32_t laterMonoStart = UINT32_MAX;
+
+			for (size_t k = t.channels.size(); k-- > 0;)
+			{
+				size_t idx = t.channels[k];
+				const NoteEvent& ev = rt.events[idx];
+				bool tieVoice = (t.tieRegion >= 0) && (rt.tieRegions[static_cast<size_t>(t.tieRegion)].eventIndex == idx);
+				bool held = tieVoice || (ev.gateOpen && (ev.lengthZero || ((ev.lengthTicks == 0) && damperHolds(t))));
+
+				if (held && (laterMonoStart == UINT32_MAX) && eventLooped(idx))
+				{
+					return true;
+				}
+
+				if (ev.mono)
+				{
+					laterMonoStart = ev.startSample;
+				}
+			}
+
+			return false;
+		}
+
+		// The first tick after `after` whose frame sample is at or past `sample`:
+		// from the ticks the run stepped, then, past them, by counting the clock on
+		// at the tempo the run left. UINT64_MAX when the clock's bound comes first.
+		uint64_t PlayVoiceModel::firstTickAtOrPast(uint64_t after, uint32_t sample) const
+		{
+			const vector<uint32_t>& ticks = seq.tickSamples;
+			const size_t from = static_cast<size_t>(after) + 1;
+
+			if (from < ticks.size())
+			{
+				auto it = lower_bound(ticks.begin() + static_cast<ptrdiff_t>(from), ticks.end(), sample);
+
+				if (it != ticks.end())
+				{
+					return static_cast<uint64_t>(it - ticks.begin());
+				}
+			}
+
+			TickClock clock = seq.clock;
+
+			while (clock.advance())
+			{
+				uint64_t tick = clock.ticks - 1;
+
+				if ((tick > after) && (clock.currentSample >= sample))
+				{
+					return tick;
+				}
+			}
+
+			return UINT64_MAX;
+		}
+
+		vector<SeqZeroLengthNote> PlayVoiceModel::zeroLengthNotes()
+		{
+			const Runtime& rt = seq.rt;
+			const uint64_t lastTick = (seq.clock.ticks > 0) ? (seq.clock.ticks - 1) : 0;
+			const uint64_t heldTicks = 4ull * timebase();
+
+			vector<SeqZeroLengthNote> out;
+			out.reserve(zeros.size());
+
+			for (const ZeroNote& z : zeros)
+			{
+				SeqZeroLengthNote r;
+				r.track = z.track;
+				r.tick = z.tick;
+				r.offset = z.offset;
+
+				if (z.event < 0)
+				{
+					r.endTick = z.tick + 1;
+					out.push_back(r);
+					continue;
+				}
+
+				const NoteEvent& ev = rt.events[static_cast<size_t>(z.event)];
+				VoiceSpec v;
+
+				r.sounds = true;
+				r.resolved = rt.arch && resolveEventVoice(*rt.arch, ev, v, nullptr);
+
+				// The note-off is the release, as in MIDI (a one-shot that ran out
+				// before it ran out in the SoundFont too): the stamp of
+				// releaseChannels (or of closeTie, for a tie's voice), or a later
+				// mono note's cut.
+				const bool open = (ev.tieRegion >= 0) ? (rt.tracks[ev.track].tieRegion == ev.tieRegion) : ev.gateOpen;
+				uint64_t end = open ? UINT64_MAX : ev.releaseTick;
+
+				if (z.cut && (z.cutTick < end))
+				{
+					end = z.cutTick;
+				}
+
+				// With no release, where the sound ends on its own, under the pitch
+				// curves as the run left them (the ones the render follows). A voice
+				// that does not resolve has no channel: it ends at once.
+				if (end == UINT64_MAX)
+				{
+					end = z.tick + 1;
+
+					if (r.resolved)
+					{
+						VoiceMod mod = eventMod(rt, ev);
+						uint32_t heldGate = (rt.renderCap > ev.startSample) ? (rt.renderCap - ev.startSample) : 0;
+						uint32_t ends = voiceEndSample(v, ev.startSample, heldGate, rt.renderCap, &mod);
+
+						end = (ends < rt.renderCap) ? firstTickAtOrPast(z.tick, ends) : UINT64_MAX;
+					}
+				}
+
+				if (end == UINT64_MAX)
+				{
+					r.endless = true;
+					end = max(lastTick, z.tick + heldTicks);
+				}
+
+				r.endTick = max(end, z.tick + 1);
+				out.push_back(r);
+			}
+
+			return out;
+		}
+
+		// The voice models of one archive: one borrowed LoadedArchive, so every
+		// bank is parsed once per archive however many sequences use it.
+		class PlayVoiceModels : public SeqVoiceModels
+		{
+		public:
+			explicit PlayVoiceModels(unique_ptr<LoadedArchive> borrowed) : arch(std::move(borrowed)) {}
+
+			unique_ptr<SeqVoiceModel> make(uint32_t bankIndex) override
+			{
+				if (!getBank(*arch, bankIndex))
+				{
+					return nullptr;
+				}
+
+				return make_unique<PlayVoiceModel>(*arch, bankIndex);
+			}
+
+		private:
+			unique_ptr<LoadedArchive> arch;
+		};
+
+		class PlayVoiceModelFactory : public SeqVoiceModelFactory
+		{
+		public:
+			unique_ptr<SeqVoiceModels> forArchive(Csar& csar) const override
+			{
+				return make_unique<PlayVoiceModels>(borrowArchive(csar));
+			}
+		};
+	}
+
+	const SeqVoiceModelFactory& voiceModelFactory()
+	{
+		static const PlayVoiceModelFactory factory;
+
+		return factory;
 	}
 }

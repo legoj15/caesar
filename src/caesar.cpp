@@ -1,3 +1,4 @@
+#include "CaesarPlay.hpp"
 #include "Common.hpp"
 #include "Csar.hpp"
 #include "Options.hpp"
@@ -23,6 +24,10 @@ static const double DefaultPadSustain = 3.5;
 int main(int argc, char* argv[])
 {
 	Options opts;
+
+	// The player's voice models measure what the command stream cannot: how long
+	// a note of length 0 sounds, and how long its track waits for it.
+	opts.VoiceModels = &play::voiceModelFactory();
 	string outputDir;
 	bool haveInput = false;
 

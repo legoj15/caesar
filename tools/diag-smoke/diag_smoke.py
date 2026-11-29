@@ -90,7 +90,7 @@ GROUP_SEQUENCE_FILE_ID = 7
 # ---------------------------------------------------------------------------
 
 
-def build_cwav_pcm8(samples=b"\x20\x60\xA0\xE0", sample_rate=16384):
+def build_cwav_pcm8(samples=b"\x20\x60\xA0\xE0", sample_rate=16384, looped=False):
     # Cwav::Parse: a header whose fields end at 0x2C (magic, BOM, 0x40 header
     # length, version, the whole-file length Assert'ed against the span, block
     # count 2, the 0x7000 INFO and 0x7001 DATA placements), then INFO, then
@@ -103,12 +103,13 @@ def build_cwav_pcm8(samples=b"\x20\x60\xA0\xE0", sample_rate=16384):
     data_len = 8 + len(samples)
 
     # INFO: magic, own length (Assert'ed against the header word), codec 0,
-    # sample mode 0, a reserved half-word, the rate, the loop points (loopEnd
-    # is the sample count), one channel, a reserved half-word, one (0x7100,
-    # offset) channel entry, then the 16-byte channel record it names.
+    # the sample mode (1 = looped over [loopStart 0, loopEnd), 0 = one-shot),
+    # a reserved half-word, the rate, the loop points (loopEnd is the sample
+    # count), one channel, a reserved half-word, one (0x7100, offset) channel
+    # entry, then the 16-byte channel record it names.
     info = bytearray(b"INFO")
     info += u32(0x38)
-    info += bytes([0, 0]) + u16(0)
+    info += bytes([0, 1 if looped else 0]) + u16(0)
     info += u32(sample_rate) + u32(0) + u32(len(samples)) + u32(0)
     info += u16(1) + u16(0)
     info += u32(0x7100) + u32(0xC)
@@ -210,8 +211,12 @@ def build_cseq(commands=CSEQ_CLEAN, labl_length=None, label_entries=1):
     if len(commands) % 3 != 0:
         raise HarnessError("a sequence's command list must be a multiple of three bytes")
 
+    # The DATA section is the smallest 0x20 multiple that holds the commands with
+    # a multiple of three padding bytes after them (0x20 for the nine-byte lists).
     data_off = 0x40
     data_real = 0x20
+    while data_real - 8 < len(commands) or (data_real - 8 - len(commands)) % 3 != 0:
+        data_real += 0x20
 
     data = bytearray(b"DATA")
     data += u32(data_real)
@@ -356,6 +361,55 @@ def build_cbnk_empty(info_offset=0x20, table_offsets=(16, 20)):
     bank += u32(0x5800) + u32(info_offset) + u32(0x20)
     bank += b"INFO" + u32(0x20) + u32(0x100) + u32(table_offsets[0]) + u32(0x101) + u32(table_offsets[1])
     bank += u32(0) + u32(0)
+    return bytes(bank)
+
+
+def build_cbnk_instruments(wave_count):
+    # Cbnk::Parse, for a bank the player can sound: instrument i is a single-zone
+    # instrument (type 0x6000, one zone over keys 0..127) playing wave i of the
+    # first wave archive at its own rate at key 60 (root key 60, tune 1.0), at
+    # full volume, centred, with an instant attack and release and full sustain.
+    # The layout is the 0x20-byte header, the 24-byte INFO header at 0x20 (its
+    # table offsets relative to INFO + 8), the wave table (a count, then one
+    # (0x5000000 + wave-archive position, wave index) pair a wave), the
+    # instrument table (a count, then one (0x5900, offset) entry an instrument,
+    # the offset relative to the end of the INFO header), then each instrument:
+    # its type, the 0x8 word, its one (0x5901, 8) note-table entry and, eight
+    # bytes past the entry, the 64-byte note body Parse reads field by field.
+    tables = bytearray()
+    wave_table_off = len(tables) + 16          # relative to INFO + 8
+    tables += u32(wave_count)
+
+    for i in range(wave_count):
+        tables += u32(0x5000000) + u32(i)
+
+    inst_table_off = 16 + len(tables)
+    tables += u32(wave_count)
+    body_rel = len(tables) + 8 * wave_count         # bodies follow the table; relative to INFO + 24
+    bodies = bytearray()
+
+    for i in range(wave_count):
+        tables += u32(0x5900) + u32(body_rel + len(bodies))
+
+        bodies += u32(0x6000) + u32(0x8) + u32(0x5901) + u32(8)
+        bodies += u32(0x6000) + u32(0x8) + u32(0) + u32(0)        # note id, 0x8, words 0x08 and 0x0C
+        bodies += u32(i) + u32(0x21F)                              # the wave-table index, the flags
+        bodies += u32(60) + u32(127) + u32(64)                     # root key, volume, pan
+        bodies += struct.pack("<f", 1.0) + u16(0) + bytes([0, 0])  # tune, word 0x28, interpolation, 0
+        bodies += u32(0) + u32(0) + u32(0)                         # words 0x2C, 0x30, 0x34
+        bodies += bytes([127, 127, 127, 0, 127]) + bytes(3)        # attack, decay, sustain, hold, release
+
+    info = bytearray(b"INFO")
+    info += u32(0)                                  # chunk length, patched below
+    info += u32(0x100) + u32(wave_table_off) + u32(0x101) + u32(inst_table_off)
+    info += tables + bodies
+    pad32(info)
+    info[4:8] = u32(len(info))
+
+    bank = bytearray(b"CBNK")
+    bank += b"\xFF\xFE" + u16(0x20) + u32(0x01000100) + u32(0x20 + len(info)) + u32(1)
+    bank += u32(0x5800) + u32(0x20) + u32(len(info))
+    bank += info
     return bytes(bank)
 
 
@@ -611,6 +665,88 @@ def build_archive(bank=False, file_with_embedded=False, group_wars=None, direct_
     struct.pack_into("<III", header, 44, 0x2002, file_off, len(file_block))
 
     return bytearray(header + strg + info + file_block), layout
+
+
+def build_playable_archive(sequence, bank, war, track_mask=0xFFFF):
+    """An archive both caesar and caesar-play take the whole way: one sequence
+    (build_cseq bytes) bound to one bank (build_cbnk_instruments) whose waves sit
+    in one wave archive (build_bcwar), each an internal file of the archive (file
+    ids 0, 1 and 2). The sequence record is the one build_archive writes, with the
+    sound's track allocation mask set; the bank and the sequence are both named
+    "A" (the one string) and the wave archive WARC_2."""
+    files = [sequence, bank, war]
+
+    strg = bytearray(b"STRG")
+    strg += u32(0)
+    strg += u32(0x2400) + u32(0x10)
+    strg += u32(0x2401) + u32(0x24)
+    strg += u32(1)
+    strg += u32(0x1F01) + u32(0x10) + u32(2)
+    strg += b"A\0"
+    pad32(strg)
+    strg[4:8] = u32(len(strg))
+
+    strg_off = 0x40
+    info_off = strg_off + len(strg)
+
+    # Each file starts on a 0x20 boundary after the FILE block's 0x20-byte head;
+    # the file records carry offsets relative to FILE + 8.
+    rel_offsets = []
+    cursor = 0x18
+    for blob in files:
+        rel_offsets.append(cursor)
+        cursor += len(blob) + (-len(blob) % 0x20)
+
+    # The sequence record (see build_archive): the bank reference at 0x44, the
+    # track mask at 0x4C, the start offset at 0x54, the bank's index at 0x60.
+    seq_record = bytearray(0x64)
+    seq_record[0:28] = (u32(0) + u32(0) + u32(0x7F) + u32(0x2203)
+                        + u32(0x44) + u32(0) + u32(0))
+    seq_record[0x4C:0x50] = u32(track_mask)
+
+    tables = dict((table_id, u32(0)) for table_id in INFO_TABLE_IDS)
+    tables[INFO_CSEQ_ID] = info_table(0x2200, [bytes(seq_record)])
+    tables[INFO_CBNK_ID] = info_table(0x2206, [u32(1) + u32(0) + u32(0) + u32(0) + u32(0)])
+    tables[INFO_CWAR_ID] = info_table(0x2207, [u32(2) + u32(0) + u32(0)])
+    tables[INFO_FILE_ID] = info_table(0x220A, [
+        u32(0x220C) + u32(0xC) + u32(0) + u32(0) + u32(rel) + u32(len(blob))
+        for rel, blob in zip(rel_offsets, files)])
+
+    refs = bytearray()
+    body = bytearray()
+    cursor = INFO_REFS_SIZE
+    for table_id in INFO_TABLE_IDS:
+        refs += u32(table_id) + u32(cursor)
+        body += tables[table_id]
+        cursor += len(tables[table_id])
+    refs += u32(INFO_END_ID) + u32(cursor)
+
+    info = bytearray(b"INFO")
+    info += u32(0)
+    info += refs + body
+    pad32(info)
+    info[4:8] = u32(len(info))
+
+    file_off = info_off + len(info)
+    file_block = bytearray(b"FILE") + u32(0) + b"\0" * 24
+    for blob in files:
+        file_block += blob
+        pad32(file_block)
+    file_block[4:8] = u32(len(file_block))
+
+    total = 0x40 + len(strg) + len(info) + len(file_block)
+    header = bytearray(0x40)
+    header[0:4] = b"CSAR"
+    header[4:6] = b"\xFF\xFE"
+    header[6:8] = u16(0x40)
+    struct.pack_into("<I", header, 8, 0x02030100)
+    struct.pack_into("<I", header, 12, total)
+    struct.pack_into("<I", header, 16, 3)
+    struct.pack_into("<III", header, 20, 0x2000, strg_off, len(strg))
+    struct.pack_into("<III", header, 32, 0x2001, info_off, len(info))
+    struct.pack_into("<III", header, 44, 0x2002, file_off, len(file_block))
+
+    return bytes(header + strg + info + file_block)
 
 
 def put32(data, offset, value):

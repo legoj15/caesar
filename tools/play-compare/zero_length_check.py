@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Check that the converter waits for a zero-length note the way the player does.
+
+    zero_length_check.py --caesar CAESAR --play PLAY [--keep DIR] [-v]
+
+With note-wait on, a note of length 0 holds its track until every sound the track
+started has ended. caesar-play schedules that wait; this check builds small
+synthetic archives (the builders of tools/diag-smoke, with a bank the player can
+sound: one-shot and looped PCM8 waves of known length), converts and traces each
+with mid_trace_compare.py's own functions, and asserts per case:
+
+  * every note of the .mid lies on the track and tick the player schedules it
+    on (the checker's verdict is "match");
+  * the zero-length note is written with the length the player gives it: from
+    its tick to its release (a Fin), or, for a sound on a looped wave that
+    nothing releases, to the end of the sequence and at least four beats.
+
+The cases:
+  a  note-wait on: a zero-length note, then a timed note, then Fin;
+  b  the same with note-wait off (nothing waits, the Fin releases the note);
+  c  track 0 parks on a zero-length note while track 1, opened first, plays on;
+  d  track 0 parks on a looped wave for good while track 1 plays and ends.
+
+Exit codes: 0 every case passed, 1 a case failed, 2 the check could not run.
+Standard library only.
+"""
+
+import argparse
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE.parent / 'diag-smoke'))
+
+import diag_smoke                      # noqa: E402  (the archive builders)
+import mid_trace_compare as mtc        # noqa: E402  (pairing, the verdicts, the MIDI reader)
+
+TIMEBASE = 48                          # the converter's and the player's default
+ONE_SHOT_SAMPLES = 5000                # at the native rate: about 14.7 ticks at 120 BPM
+
+
+def varlen(value):
+    out = [value & 0x7F]
+    value >>= 7
+    while value:
+        out.insert(0, (value & 0x7F) | 0x80)
+        value >>= 7
+    return bytes(out)
+
+
+def note(key, length, velocity=100):
+    return bytes([key, velocity]) + varlen(length)
+
+
+def rest(ticks):
+    return b'\x80' + varlen(ticks)
+
+
+def program(index):
+    return b'\x81' + varlen(index)
+
+
+def note_wait(on):
+    return bytes([0xC7, 1 if on else 0])
+
+
+def open_track(track, offset):
+    return bytes([0x88, track]) + offset.to_bytes(3, 'big')
+
+
+FIN = b'\xFF'
+
+
+def assemble(track0, track1=None):
+    """Track 0's commands, then (when given) track 1's, which track0 is a
+    function of: it receives track 1's offset. A rest of 0 is put before the
+    last Fin until the list is a multiple of three bytes (build_cseq's rule)."""
+    if track1 is None:
+        body = track0(0)
+    else:
+        length0 = len(track0(0))
+        body = track0(length0) + track1
+    while len(body) % 3:
+        body = body[:-1] + rest(0) + FIN
+    return body
+
+
+def archive_bytes(commands):
+    waves = [diag_smoke.build_cwav_pcm8(bytes([0x40]) * ONE_SHOT_SAMPLES, sample_rate=32728),
+             diag_smoke.build_cwav_pcm8(bytes([0x40]) * 64, sample_rate=32728, looped=True)]
+    return diag_smoke.build_playable_archive(
+        diag_smoke.build_cseq(commands), diag_smoke.build_cbnk_instruments(len(waves)),
+        diag_smoke.build_bcwar(waves), track_mask=0x3)
+
+
+def midi_note_spans(data):
+    """Every note of a .mid as (track, start tick, end tick or None, key): a
+    note-on paired with the next note-off of its key and channel in the same
+    MTrk chunk (None when no note-off follows it)."""
+    spans, pos, chunk = [], 0, -1
+    while pos + 8 <= len(data):
+        tag, length = data[pos:pos + 4], int.from_bytes(data[pos + 4:pos + 8], 'big')
+        body = data[pos + 8:pos + 8 + length]
+        pos += 8 + length
+        if tag != b'MTrk':
+            continue
+        chunk += 1
+        tick = i = 0
+        runnable = None
+        sounding = {}
+        while i < len(body):
+            delta, i = mtc.read_vlq(body, i)
+            tick += delta
+            if body[i] & 0x80:
+                status = body[i]
+                i += 1
+                runnable = status if status < 0xF0 else None
+            else:
+                status = runnable
+            kind = status & 0xF0
+            if status == 0xFF:
+                meta = body[i]
+                length, i = mtc.read_vlq(body, i + 1)
+                i += length
+                if meta == 0x2F:
+                    break
+            elif status in (0xF0, 0xF7):
+                length, i = mtc.read_vlq(body, i)
+                i += length
+            elif kind in (0x80, 0x90):
+                key, vel = body[i], body[i + 1]
+                i += 2
+                slot = (status & 0x0F, key)
+                if kind == 0x90 and vel > 0:
+                    sounding.setdefault(slot, []).append(len(spans))
+                    spans.append([chunk, tick, None, key])
+                elif sounding.get(slot):
+                    spans[sounding[slot].pop(0)][2] = tick
+            elif kind in (0xA0, 0xB0, 0xE0):
+                i += 2
+            else:
+                i += 1
+    return [tuple(s) for s in spans]
+
+
+def trace_notes(play, archive):
+    run = subprocess.run([play, '--trace', str(archive)], capture_output=True)
+    if run.returncode != 0:
+        raise RuntimeError('caesar-play --trace exited %d: %s' % (
+            run.returncode, run.stderr.decode('utf-8', 'replace').strip()))
+    seqs = mtc.read_trace(run.stdout.decode('utf-8', 'replace'))
+    if len(seqs) != 1:
+        raise RuntimeError('the trace lists %d sequences, not one' % len(seqs))
+    return seqs[0]['notes']
+
+
+def tick_of(notes, track, key):
+    ticks = [t for tr, t, k in notes if tr == track and k == key]
+    return ticks[0] if len(ticks) == 1 else None
+
+
+CASES = [
+    ('a', 'note-wait on: a zero-length note, then a timed note',
+     lambda: assemble(lambda _: note(60, 0) + note(62, 24) + FIN),
+     lambda tr: (tick_of(tr, 0, 62) + 24) if tick_of(tr, 0, 62) is not None else None),
+    ('b', 'note-wait off: the same, released by the Fin 30 ticks on',
+     lambda: assemble(lambda _: note_wait(False) + note(60, 0) + note(62, 24) + rest(30) + FIN),
+     lambda tr: 30),
+    ('c', 'track 0 parks while track 1, opened first, plays on',
+     lambda: assemble(lambda t1: open_track(1, t1) + note(60, 0) + note(62, 12) + FIN,
+                      note(64, 6) + note(65, 6) + note(67, 6) + note(69, 6) + FIN),
+     lambda tr: (tick_of(tr, 0, 62) + 12) if tick_of(tr, 0, 62) is not None else None),
+    ('d', 'track 0 parks for good on a looped wave while track 1 plays and ends',
+     lambda: assemble(lambda t1: open_track(1, t1) + program(1) + note(60, 0) + note(62, 12) + FIN,
+                      note(64, 6) + note(65, 6) + note(67, 6) + note(69, 6) + FIN),
+     lambda tr: 4 * TIMEBASE),
+]
+
+
+def run_case(case, caesar, play, work, verbose):
+    name, what, build, expected_length = case
+    folder = work / name
+    shutil.rmtree(folder, ignore_errors=True)
+    folder.mkdir(parents=True)
+    archive = folder / ('zero_%s.bcsar' % name)
+    archive.write_bytes(archive_bytes(build()))
+
+    problems = []
+    result = mtc.convert_and_compare(caesar, play, str(archive), str(folder / 'out'))
+    if result['skipped']:
+        return ['the player gave no trace: %s' % result['skipped']]
+    rows = result['results']
+    if len(rows) != 1:
+        return ['%d sequences compared, not one' % len(rows)]
+    row = rows[0]
+    if row['verdict'] != 'match':
+        problems.append('verdict %s (%s)' % (row['verdict'], mtc.sequence_line(row).strip()))
+
+    traced = trace_notes(play, archive)
+    mid = folder / 'out' / archive.stem / 'A' / 'A.mid'
+    spans = midi_note_spans(mid.read_bytes())
+    zero = [s for s in spans if s[0] == 0 and s[3] == 60]
+    want = expected_length(traced)
+    if len(zero) != 1:
+        problems.append('the .mid has %d notes of key 60 on track 0, not one' % len(zero))
+    elif want is None:
+        problems.append('the trace does not place the note after the zero-length one')
+    else:
+        _, start, end, _ = zero[0]
+        got = None if end is None else end - start
+        if got is None:
+            problems.append('zero-length note written with no note-off after its note-on; '
+                            'the player gives it %d ticks' % want)
+        elif got != want:
+            problems.append('zero-length note written %d ticks long; the player gives it %d' % (got, want))
+    if verbose:
+        print('   trace: %s' % sorted(traced))
+        print('   .mid:  %s' % sorted(spans, key=lambda s: (s[0], s[1], s[3])))
+    return problems
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('--caesar', required=True, help='caesar executable')
+    ap.add_argument('--play', required=True, help='caesar-play executable')
+    ap.add_argument('--keep', help='keep the archives and outputs in this directory')
+    ap.add_argument('-v', '--verbose', action='store_true', help='print both note lists per case')
+    args = ap.parse_args(argv)
+
+    for exe in (args.caesar, args.play):
+        if not Path(exe).is_file():
+            sys.stderr.write('zero_length_check: no executable %s\n' % exe)
+            return 2
+    caesar, play = str(Path(args.caesar).resolve()), str(Path(args.play).resolve())
+    work = Path(args.keep) if args.keep else Path(tempfile.mkdtemp(prefix='zero_length_check_'))
+
+    failed = 0
+    try:
+        for case in CASES:
+            try:
+                problems = run_case(case, caesar, play, work, args.verbose)
+            except (Exception, SystemExit) as exc:   # any error is "could not run" (2), never a failed case (1)
+                sys.stderr.write('zero_length_check: case %s could not run: %s\n' % (case[0], exc))
+                return 2
+            print('%s  %s: %s' % ('PASS' if not problems else 'FAIL', case[0], case[1]))
+            for problem in problems:
+                print('      ' + problem)
+            failed += bool(problems)
+    finally:
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+
+    print('%d of %d cases passed' % (len(CASES) - failed, len(CASES)))
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

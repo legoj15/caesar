@@ -329,6 +329,10 @@ public:
 	// Whether a track has reached Fin (it cannot be opened again).
 	bool trackFinished(int track) const { return (finishedMask & (1u << track)) != 0; }
 
+	// Whether a track is parked after a length-0 note under note-wait, reading
+	// nothing until SeqVmSink::trackSounding says its channels have stopped.
+	bool trackParked(int track) const { return tracks[track].active && tracks[track].finishWait; }
+
 	// Ticks stepped so far; during step(), the index of the tick being stepped.
 	uint64_t ticks() const { return tick; }
 

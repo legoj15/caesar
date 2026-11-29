@@ -415,6 +415,15 @@ House rules:
 
 ### Changed
 
+- **A zero-length note now lasts as long as its sound (#51).** With note-wait
+  on, a note written with length 0 holds its track until the note's sound
+  ends, measured by the player's own voice model, and the `.mid` note gets
+  that length instead of none. Sounds the console holds until the game stops
+  them end at the last tick (at least four beats), with a notice; notes whose
+  wave or bank is not in the archive keep a short or zero length, also with a
+  notice. `.mid` changes in sequences that run a zero-length note (13,255
+  files in the corpus); every other output, and the player, output-identical.
+
 - **The MIDI exporter converts from the same sequencing VM the player runs.**
   `Cseq::Export` used to walk the command data itself, one track at a time
   from its start to its end, with its own copy of the sequencing rules. It now

@@ -1,6 +1,7 @@
 #include "Cseq.hpp"
 #include "Common.hpp"
 #include "SeqVm.hpp"
+#include "VoiceModel.hpp"
 
 #include "libsmfc/libsmfc.h"
 #include "libsmfc/libsmfcx.h"
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <set>
 #include <stdexcept>
 #include <string>
@@ -23,6 +25,11 @@ using namespace std;
 // whole-song loop, which loop-aware players (e.g. foobar2000's foo_midi) honor
 // and DAWs display on the timeline.
 static constexpr int SMF_META_MARKER = 0x06;
+
+// The notices about notes of length 0, which only a voice model can measure.
+static const char* const kZeroHeldCategory = "sounds held until the game stops them (written to the end of the sequence)";
+static const char* const kZeroUnknownCategory = "zero-length notes of unknown length (no bank in the archive to measure them; written with length 0)";
+static const char* const kZeroNoWaveCategory = "zero-length notes whose wave is not in the archive (they end at their release, or after one tick)";
 
 // The value the sequencing VM reads from a variable the sequence never wrote:
 // all three scopes (player, global, track) start at 0 (see SeqVm). This is a
@@ -953,7 +960,19 @@ namespace
 		// (rest time, OpenTrack, Jump, Call, note-wait, Return, AllocTrack, Fin,
 		// the variable ops and comparisons) come here too and emit only what they
 		// share with every command (the _t notice, a negative-length notice).
-		void command(int track, uint32_t tick, CseqCmdIt it, int32_t arg, bool noteWait);
+		// zeroLengthAs, when positive, is the length in ticks a note of length 0
+		// is written with (what a voice model measured for it).
+		void command(int track, uint32_t tick, CseqCmdIt it, int32_t arg, bool noteWait, int32_t zeroLengthAs = 0);
+
+		// Whether `track` is in tie mode (its notes are tie segments, whatever
+		// their length).
+		bool tieMode(int track) const { return emit[track].tieOn; }
+
+		// `track` is still running when the conversion stops at endTick, held by
+		// a sound only the game would stop: a held tie closes at endTick, and at
+		// least minHold ticks after it began, with a notice. Returns the tick the
+		// track's end timing has to cover.
+		uint32_t closeHeld(int track, uint32_t endTick, uint32_t minHold);
 
 		// Close the open tie segment of `track` at `end`.
 		void closeTie(int track, uint32_t end);
@@ -1181,6 +1200,24 @@ namespace
 		}
 	}
 
+	uint32_t CseqMidiSink::closeHeld(int track, uint32_t endTick, uint32_t minHold)
+	{
+		const TrackEmit& e = emit[track];
+
+		if (!e.tieHeld)
+		{
+			return endTick;
+		}
+
+		Ctx.Warning(dataOffset + 8 + e.tieCmdOffset, "tied sound held until the game stops it; written to the end of the sequence",
+			kZeroHeldCategory);
+
+		uint32_t end = max(endTick, e.tieStart + minHold);
+		closeTie(track, end);
+
+		return end;
+	}
+
 	void CseqMidiSink::closeTieAtRelease(int track, uint32_t release)
 	{
 		if (emit[track].tieHeld)
@@ -1280,7 +1317,7 @@ namespace
 		smfWriteFile(smf, path.c_str());
 	}
 
-	void CseqMidiSink::command(int track, uint32_t tick, CseqCmdIt it, int32_t arg, bool noteWait)
+	void CseqMidiSink::command(int track, uint32_t tick, CseqCmdIt it, int32_t arg, bool noteWait, int32_t zeroLengthAs)
 	{
 		// The names the arms below were written against: the command, its tick,
 		// its DATA-relative position, the track's MIDI channel, and the track's
@@ -1380,6 +1417,9 @@ namespace
 				// the velocity is genuinely out of MIDI range, not merely zero.
 				else
 				{
+					// A note of length 0 sounds until something releases it or
+					// its wave runs out; a voice model gives that length.
+					//
 					// The console releases a sounding note the instant its track
 					// is opened again (the re-open closes the track, releasing
 					// every channel it owns), so a note whose written gate crosses
@@ -1389,7 +1429,7 @@ namespace
 					// range cannot turn into a negative length. The track's wait
 					// still uses the full length, like the engine's wait counter;
 					// the 0x88 then ends the routine.
-					int32_t emitLen = len;
+					int32_t emitLen = ((len == 0) && (zeroLengthAs > 0)) ? zeroLengthAs : len;
 
 					if (runCutOffActive && (emitLen > 0))
 					{
@@ -1411,7 +1451,7 @@ namespace
 
 					// A note the track does not wait for goes on sounding after
 					// this command, so a later Fin may have to end it (see
-					// unwaitedNotes). A zero-length note has no span to cut.
+					// unwaitedNotes). A note written with length 0 has no span to cut.
 					if (written && !noteWait && (emitLen > 0))
 					{
 						if (unwaitedNotes.size() >= unwaitedSweepAt)
@@ -2115,11 +2155,13 @@ namespace
 	};
 
 	// Pass 1 of Cseq::Export: runs the VM and writes nothing, only logging every
-	// open and every stop in the order they happen.
+	// open and every stop in the order they happen, and counting the notes of
+	// length 0.
 	class SeqEventRecorder : public SeqVmSink
 	{
 	public:
 		vector<SeqEvent> events;
+		size_t zeroLengthNotes = 0;
 
 		void opened(const SeqVmOpenReport& report) override
 		{
@@ -2130,7 +2172,98 @@ namespace
 		{
 			events.push_back(SeqEvent::stop(track, tick, why));
 		}
+
+		void note(int /*track*/, const SeqVmNote& n) override
+		{
+			if (n.length == 0)
+			{
+				++zeroLengthNotes;
+			}
+		}
 	};
+
+	// One VM run feeding two sinks: a voice model, which answers the note-finish
+	// wait, and the pass's own sink. Every report reaches the model first.
+	class SeqVmTee : public SeqVmSink
+	{
+	public:
+		SeqVmTee(SeqVoiceModel& voices, SeqVmSink& pass) : model(voices), sink(pass) {}
+
+		void beforeTrackTick(int track, uint64_t tick) override { model.beforeTrackTick(track, tick); sink.beforeTrackTick(track, tick); }
+		void openClosesTrack(const SeqVmOpen& open) override { model.openClosesTrack(open); sink.openClosesTrack(open); }
+		void trackOpened(const SeqVmOpen& open) override { model.trackOpened(open); sink.trackOpened(open); }
+		void opened(const SeqVmOpenReport& report) override { model.opened(report); sink.opened(report); }
+		void trackStopped(int track, SeqVmStop why, uint64_t tick) override { model.trackStopped(track, why, tick); sink.trackStopped(track, why, tick); }
+		void stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt cmd) override { model.stopped(track, tick, why, cmd); sink.stopped(track, tick, why, cmd); }
+		void reached(int track, uint64_t tick, SeqVmCmdIt cmd) override { model.reached(track, tick, cmd); sink.reached(track, tick, cmd); }
+		void executed(const SeqVmExec& exec) override { model.executed(exec); sink.executed(exec); }
+		void note(int track, const SeqVmNote& n) override { model.note(track, n); sink.note(track, n); }
+		void command(int track, const SeqVmCommand& c) override { model.command(track, c); sink.command(track, c); }
+		bool trackSounding(int track) override { return model.trackSounding(track); }
+
+		void commandDropped(int track, uint64_t tick, uint32_t offset, const CseqCmd& cmd) override
+		{
+			model.commandDropped(track, tick, offset, cmd);
+			sink.commandDropped(track, tick, offset, cmd);
+		}
+
+		void diag(int track, uint64_t tick, SeqVmCmdIt cmd, SeqVmDiag kind, int32_t detail) override
+		{
+			model.diag(track, tick, cmd, kind, detail);
+			sink.diag(track, tick, cmd, kind, detail);
+		}
+
+	private:
+		SeqVoiceModel& model;
+		SeqVmSink& sink;
+	};
+
+	// How a run the voice model clocked came to an end.
+	struct SteppedRun
+	{
+		bool held = false;          // every running track was parked on a sound that never ends
+		bool capped = false;        // the model's clock reached its bound
+		uint64_t lastTick = 0;      // the last tick stepped
+	};
+
+	// Step the VM one tick at a time on the model's clock until no track runs,
+	// every track still running is parked for good (nothing is left that could
+	// open it again), or the clock reaches its bound.
+	SteppedRun runStepped(SeqVm& vm, SeqVoiceModel& model)
+	{
+		SteppedRun run;
+
+		while (vm.anyActive())
+		{
+			bool allHeld = true;
+
+			for (int t = 0; (t < 16) && allHeld; ++t)
+			{
+				if (vm.trackActive(t) && (!vm.trackParked(t) || !model.trackHoldsForever(t)))
+				{
+					allHeld = false;
+				}
+			}
+
+			if (allHeld)
+			{
+				run.held = true;
+				break;
+			}
+
+			if (!model.advanceTick())
+			{
+				run.capped = true;
+				break;
+			}
+
+			vm.step();
+		}
+
+		run.lastTick = (vm.ticks() > 0) ? (vm.ticks() - 1) : 0;
+
+		return run;
+	}
 
 	// Pass 2 of Cseq::Export: runs the VM again and turns what it reports into
 	// the .mid (through CseqMidiSink) and into the converter's notices.
@@ -2154,6 +2287,20 @@ namespace
 
 		// Called after the VM has run: every logged event must have been met.
 		void finish();
+
+		// The lengths a voice model measured for the notes of length 0, in the
+		// order the VM plays them (the model's run of pass 1); each such note is
+		// written with its length.
+		void measureZeroLength(const vector<SeqZeroLengthNote>& notes) { measured = &notes; }
+
+		// No voice model can measure this sequence's notes of length 0: each is
+		// written with length 0 and a notice saying why.
+		void zeroLengthUnknown(const string& why) { unknownWhy = why; }
+
+		// The run stopped at endTick with `track` still running (parked for good,
+		// or at the clock's bound): its routine ends there. A held tie lasts at
+		// least minHold ticks.
+		void endUnfinished(int track, uint32_t endTick, uint32_t minHold);
 
 		// The positions of the 0x88s that found their track finished, in the
 		// order they came.
@@ -2205,6 +2352,14 @@ namespace
 		bool budgetSpent[16] = { false };
 
 		vector<uint32_t> gone;
+
+		// The voice model's measurements (see measureZeroLength), the next one to
+		// use, and whether they stopped matching the notes this run plays.
+		const vector<SeqZeroLengthNote>* measured = nullptr;
+		size_t nextMeasured = 0;
+		bool measuredLost = false;
+
+		string unknownWhy;
 	};
 
 	CseqExportDriver::CseqExportDriver(ParseContext& ctx, CseqMidiSink& midi, const map<uint32_t, CseqCmd>& cmds,
@@ -2334,6 +2489,21 @@ namespace
 		r.live = false;
 	}
 
+	void CseqExportDriver::endUnfinished(int track, uint32_t endTick, uint32_t minHold)
+	{
+		Routine& r = routines[track];
+
+		if (r.live && r.executed)
+		{
+			tag(track);
+
+			sink.foldEnd(track, sink.closeHeld(track, endTick, minHold));
+			sink.setEndTiming(track);
+		}
+
+		r.live = false;
+	}
+
 	void CseqExportDriver::opened(const SeqVmOpenReport& report)
 	{
 		const size_t at = logPos;
@@ -2411,7 +2581,55 @@ namespace
 
 		tag(exec.track);
 
-		sink.command(exec.track, tick, exec.cmd, exec.primary, exec.noteWait);
+		// A note the VM plays with length 0 (a negative length counts as 0).
+		const bool zeroLength = !cmd.Extended && (cmd.Cmd < 0x80) && (exec.primary <= 0);
+		const SeqZeroLengthNote* m = nullptr;
+		int32_t zeroLengthAs = 0;
+
+		if (zeroLength && (measured != nullptr) && !measuredLost)
+		{
+			if (nextMeasured < measured->size())
+			{
+				const SeqZeroLengthNote& z = (*measured)[nextMeasured++];
+
+				if ((z.track == exec.track) && (z.tick == exec.tick) && (z.offset == exec.cmd->first))
+				{
+					m = &z;
+				}
+			}
+
+			if (m == nullptr)
+			{
+				measuredLost = true;
+
+				Ctx.Warning(pos(exec.cmd), "the voice model's runs disagree; notes of length 0 written with length 0 from here",
+					"internal: voice model runs disagreed (zero-length notes written with length 0)");
+			}
+			else
+			{
+				zeroLengthAs = static_cast<int32_t>(min<uint64_t>(m->endTick - m->tick, INT32_MAX));
+			}
+		}
+
+		sink.command(exec.track, tick, exec.cmd, exec.primary, exec.noteWait, zeroLengthAs);
+
+		if (zeroLength && !unknownWhy.empty())
+		{
+			Ctx.Warning(pos(exec.cmd), unknownWhy, kZeroUnknownCategory);
+		}
+		else if ((m != nullptr) && !sink.tieMode(exec.track))
+		{
+			if (m->endless)
+			{
+				Ctx.Warning(pos(exec.cmd), "zero-length note on a sound only the game would stop; written to the end of the sequence",
+					kZeroHeldCategory);
+			}
+			else if (m->sounds && !m->resolved)
+			{
+				Ctx.Warning(pos(exec.cmd), "zero-length note whose wave is not in the archive; it ends at its release, or after one tick",
+					kZeroNoWaveCategory);
+			}
+		}
 
 		// The last command of the data, if the track waits on it, leaves the
 		// track to run off the end once the wait runs out (see closeRoutine).
@@ -2549,7 +2767,7 @@ namespace
 	}
 }
 
-bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
+bool Cseq::Export(uint32_t startOffset, uint32_t allocMask, const SeqVoiceBinding* voices)
 {
 	// Nothing here reads through the context; the scope keeps a read added later
 	// held to this sequence's own buffer.
@@ -2594,16 +2812,96 @@ bool Cseq::Export(uint32_t startOffset, uint32_t allocMask)
 		}
 	}
 
-	// Pass 2: write the .mid and raise the notices.
-	CseqExportDriver driver(Ctx, sink, commands, dataOffset, recorder.events);
+	// A note of length 0 holds its track, under note-wait, until every sound the
+	// track started has ended, and sounds itself until it is released or its
+	// wave runs out: both take the voices of the sequence's bank, which a voice
+	// model has. With one, pass 1 runs again with the model and parking on, so
+	// the log comes from the run pass 2 repeats, and pass 2 does the same, each
+	// on a fresh model. A sequence with no such note is converted as before.
+	unique_ptr<SeqVoiceModel> pass1Model;
+	unique_ptr<SeqVoiceModel> pass2Model;
 
+	if ((recorder.zeroLengthNotes > 0) && (voices != nullptr) && (voices->models != nullptr))
 	{
-		ParseContext::DeferredWarningsScope deferred(Ctx);
-		SeqVm vm(commands, allocMask, SeqVmPolicy::exporter(), driver);
+		pass1Model = voices->models->make(voices->bankIndex);
+		pass2Model = voices->models->make(voices->bankIndex);
+	}
+
+	const bool parkedRuns = (pass1Model != nullptr) && (pass2Model != nullptr);
+
+	SeqVmPolicy parking = SeqVmPolicy::exporter();
+	parking.zeroLengthNoteParks = true;
+
+	vector<SeqZeroLengthNote> measured;
+	uint32_t heldTicks = 0;
+
+	if (parkedRuns)
+	{
+		SeqEventRecorder parkedRecorder;
+		SeqVmTee tee(*pass1Model, parkedRecorder);
+		SeqVm vm(commands, allocMask, parking, tee);
 
 		if (vm.start(startOffset))
 		{
-			vm.run();
+			runStepped(vm, *pass1Model);
+		}
+
+		measured = pass1Model->zeroLengthNotes();
+		heldTicks = 4 * pass1Model->timebase();
+		recorder.events = std::move(parkedRecorder.events);
+	}
+
+	// Pass 2: write the .mid and raise the notices.
+	CseqExportDriver driver(Ctx, sink, commands, dataOffset, recorder.events);
+
+	if (parkedRuns)
+	{
+		driver.measureZeroLength(measured);
+	}
+	else if ((recorder.zeroLengthNotes > 0) && (voices != nullptr))
+	{
+		driver.zeroLengthUnknown((voices->models == nullptr)
+			? "zero-length note in a sequence no INFO entry binds to a bank; its length is unknown, written with length 0"
+			: "zero-length note whose bank cannot be loaded from the archive; its length is unknown, written with length 0");
+	}
+
+	{
+		ParseContext::DeferredWarningsScope deferred(Ctx);
+
+		if (parkedRuns)
+		{
+			SeqVmTee tee(*pass2Model, driver);
+			SeqVm vm(commands, allocMask, parking, tee);
+
+			if (vm.start(startOffset))
+			{
+				SteppedRun run = runStepped(vm, *pass2Model);
+
+				// The tracks still running are parked for good (or the clock gave
+				// out): the sequence ends here for them.
+				for (int t = 0; t < 16; ++t)
+				{
+					if (vm.trackActive(t))
+					{
+						driver.endUnfinished(t, static_cast<uint32_t>(run.lastTick), heldTicks);
+					}
+				}
+
+				if (run.capped)
+				{
+					Ctx.Warning(dataOffset + 8, "the voice model's clock reached its bound (an hour, or 2^24 ticks); conversion stopped there",
+						"internal: voice model clock bound reached (conversion stopped there)");
+				}
+			}
+		}
+		else
+		{
+			SeqVm vm(commands, allocMask, SeqVmPolicy::exporter(), driver);
+
+			if (vm.start(startOffset))
+			{
+				vm.run();
+			}
 		}
 
 		driver.finish();
