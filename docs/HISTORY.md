@@ -7752,6 +7752,14 @@ and the notice tallies to be counted once. No diagnostics golden covers a
 sequence whose `-w` order changed, so a later ordering regression would pass
 the gate.
 
+### #9: INFX is the group's item list, and skipping it is settled (2026-11-28)
+
+**Decision: INFX (`0x7802` in a `.bcgrp`) is not extracted, and that is a settled skip, not a gap.** The default notice ("INFX metadata chunks skipped") stays as the honest report that the chunk was seen and passed over; the chunk stays an opaque span in the model, and a stage-1 writer copies it through verbatim (its offsets are relative to the chunk, so a verbatim copy stays valid wherever the chunk lands).
+
+**What the chunk is.** A scan of the 433 standalone `.bcgrp` files in the dumps folder (read-only, scripts kept in the session scratchpad as `infx/structure.py`, `infx/xtab.py`): 432 carry the chunk, and in all 432 the size word inside equals the chunk length from the header's table. The body is a reference table of N pairs (kind `0x7901`, chunk-relative offset; N from 1 to 32, 1,237 pairs in all), each pointing at an 8-byte record. Read as two little-endian words, a record is `type << 24 | index` followed by a flag word: types 1, 2 and 3 only, flag `0xFFFFFFFF` in about four records of five and otherwise 1 or 4. That is the shape of the NintendoWare group "item info ex" table: an item id (sound = 1, sound group = 2, bank = 3, in the index space of those tables, which is why about 1,177 of the indices match no file id of the group's INFO) and the load flags the group was built with (all, sequence = 1, bank = 4). In 431 files the pair count equals the record count but not the INFO file count, which fits: a group lists the items it was authored from, and one item pulls in several files.
+
+**Why nothing is extracted.** It holds no audio, no names, no timing and no lengths; it is the authoring recipe of the group. Everything the converter writes from a group comes from INFO's file table and the files themselves, and the names come from the archive's string table. The one thing it could add, "which sounds this group was built for", is reachable from the archive's own sound records. The "47 INFX chunks" figure in the migrated roadmap text was the notice count of one run, not a corpus total.
+
 ### Delegation log (2026-11-26)
 
 - `scout` x25 (sweep readers and issue auditors), x18 and x43 (verifiers): good.
@@ -7939,3 +7947,4 @@ the gate.
 - `impl-opus` on stage 1b step 3 (the driver swap), the same agent continued: complete in one pass, 63 changed files all classified, with its own flagged build to attribute causes. It restarted its A/B once after editing a comment mid-run and reported that itself.
 - `review_fast` on step 3: degraded. glm-flash approve after about 95 synthetic sequences through old and new, three lows; one taken by the orchestrator (6 lines), one checked by a run and left, one already guarded. shop26 was killed by its container (exit 137) while building.
 - `review_single` (dgx) on step 3: request changes, all of it documentation or comment. No behavioural finding after about 640 synthetic archives through old and new. One medium (a stale changelog sentence) and two smaller points, all taken by the orchestrator (about 15 lines); its note on the doubled VM cost is the follow-up already recorded.
+- orchestrator: #9 (INFX), a docs-only decision from the scout's corpus scan, re-run before writing.
