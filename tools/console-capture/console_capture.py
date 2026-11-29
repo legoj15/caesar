@@ -736,6 +736,29 @@ def screens_from_image(img) -> dict:
     raise ValueError(f"not a 3DS frame: {w}x{h} (expected 400x480, 400x240 or 320x240)")
 
 
+_REFERENCE_CACHE: dict[str, object] = {}
+
+
+def load_reference_template(ref: str):
+    """The reference picture a ``template`` hint names, as an RGB image.
+
+    A relative path resolves against :data:`REFERENCE_DIR`. Loaded once and
+    cached. Raises OSError (missing/unreadable) or whatever PIL raises for a bad
+    file. Shared by :class:`RegionMeanVerifier` and the session's pre-flight, so
+    "the pre-flight loaded it" and "the verifier will find it" are one fact.
+    """
+    path = Path(ref)
+    if not path.is_absolute():
+        path = REFERENCE_DIR / path
+    key = str(path)
+    if key not in _REFERENCE_CACHE:
+        from PIL import Image
+        img = Image.open(path)
+        img.load()
+        _REFERENCE_CACHE[key] = img.convert("RGB")
+    return _REFERENCE_CACHE[key]
+
+
 class RegionMeanVerifier:
     """Concrete verifier: checks a region of the frame against ``expect.hints``.
 
@@ -760,19 +783,9 @@ class RegionMeanVerifier:
 
     def __init__(self, fallback: Optional[ScreenVerifier] = None) -> None:
         self._fallback = fallback or AcceptingVerifier()
-        self._templates: dict[str, object] = {}
 
     def _template(self, ref: str):
-        path = Path(ref)
-        if not path.is_absolute():
-            path = REFERENCE_DIR / path
-        key = str(path)
-        if key not in self._templates:
-            from PIL import Image
-            img = Image.open(path)
-            img.load()
-            self._templates[key] = img.convert("RGB")
-        return self._templates[key]
+        return load_reference_template(ref)
 
     def _verify_template(self, exp: "ExpectScreen", img) -> tuple[bool, str]:
         from PIL import ImageChops, ImageStat
@@ -844,6 +857,10 @@ class RosalinaMenuDriver:
         self._ic = input_client
         self._reader = reader
         self._combo = tuple(menu_combo)
+        # Every open chord reaches the app under the overlay, DDOWN included (see
+        # open()); the caller that must leave the app as it found it undoes one
+        # DDOWN per chord sent.
+        self.chords_sent = 0
 
     # -- primitives --------------------------------------------------------- #
     def read(self, timeout_s: float = 4.0) -> RosalinaScreen:
@@ -912,6 +929,7 @@ class RosalinaMenuDriver:
             return scr
         deadline = time.monotonic() + timeout_s
         resend_at = time.monotonic() + timeout_s / 2.0
+        self.chords_sent += 1
         self._ic.press(list(self._combo), hold_ms=150)
         while time.monotonic() < deadline:
             # Poll only up to the resend point so a quiet channel can't hold
@@ -924,6 +942,7 @@ class RosalinaMenuDriver:
                 # UDP input is fire-and-forget; one lost chord packet must not
                 # fail the walk. Re-send once at half the deadline.
                 resend_at = deadline
+                self.chords_sent += 1
                 self._ic.press(list(self._combo), hold_ms=150)
             time.sleep(0.1)
         raise RuntimeError("Rosalina overlay did not open on the menu chord")
@@ -1589,6 +1608,12 @@ QUICK_PLAZA_EXPECT = ExpectScreen(
 # (:data:`SYSTEM_PROCESS_NAMES`); a suspended plaza adds "MEET" and "nfc".
 HOME_CLEAR_CHECK = "no-suspended-software"
 
+# One of these per overlay chord the check sent, after the overlay has closed:
+# the chord's DDOWN reaches the HOME menu underneath (see
+# ConsoleCaptureSession.check_no_suspended_software). The wait is the settle
+# before the next input, which is the path's HOME press.
+HOME_CHORD_REANCHOR_TAP = Tap(("DUP",), hold_ms=80, wait_ms=500)
+
 
 def plaza_entry_steps(
     *,
@@ -2123,9 +2148,34 @@ class ConsoleCaptureSession:
         console. If the list cannot be read at all the answer is also no -- the
         path's next tap is the HOME press that resumes suspended software, so
         "could not tell" must stop it too.
+
+        **Re-anchor.** The overlay's open chord (L+DDOWN+SELECT) reaches the app
+        underneath, DDOWN included, and on the HOME menu a leaked DDOWN can leave
+        the cursor a row lower -- while the plaza prefix that follows (12 DLEFT,
+        2 DRIGHT) is row-relative. So whatever the verdict, and however the read
+        ended, the check finishes by sending one compensating DUP per chord it
+        sent (:attr:`RosalinaMenuDriver.chords_sent`), through the shared input
+        client, after the overlay has closed. Safe whether or not the leak
+        landed, given what the path already assumes -- that the cursor starts on
+        the plaza tile's row, the TOP row: if the DDOWN moved the cursor down one
+        row, the DUP moves it back; if the DDOWN did nothing (a one-row HOME
+        menu), a DUP from the top row does nothing either. (That DUP is a no-op
+        from the top row is the owner's account of the HOME menu; it has not been
+        measured. A HOME layout with the plaza on a lower row needs the prefix
+        made row-absolute instead; see the README.)
         """
+        driver = self.rosalina_driver()
+        chords_before = getattr(driver, "chords_sent", 0)
         try:
-            processes = self.rosalina_driver().list_processes()
+            return self._home_verdict(driver)
+        finally:
+            leaked = getattr(driver, "chords_sent", 0) - chords_before
+            if leaked > 0:
+                self._run_taps([HOME_CHORD_REANCHOR_TAP] * leaked)
+
+    def _home_verdict(self, driver) -> tuple[bool, str]:
+        try:
+            processes = driver.list_processes()
         except Exception as exc:
             return False, (
                 f"could not read the Rosalina process list ({exc}); not starting, "
@@ -2142,8 +2192,11 @@ class ConsoleCaptureSession:
                 "does not know, add its name to SYSTEM_PROCESS_NAMES.")
         return True, f"no software under the HOME menu ({len(processes)} system processes)"
 
+    def _state_checks(self) -> dict:
+        return {HOME_CLEAR_CHECK: self.check_no_suspended_software}
+
     def _run_state_check(self, name: str) -> tuple[bool, str]:
-        checks = {HOME_CLEAR_CHECK: self.check_no_suspended_software}
+        checks = self._state_checks()
         if name not in checks:
             raise ValueError(f"unknown state check {name!r}; known: {sorted(checks)}")
         return checks[name]()
@@ -2393,6 +2446,37 @@ class ConsoleCaptureSession:
                     "Add hints={'mean_rgb': ...} (or a 'template'; see "
                     "RegionMeanVerifier) or set repeat_until_max=0.")
 
+    def _preflight_path(self, path: Sequence[NavStep]) -> None:
+        """Refuse, BEFORE any tap, a path that cannot run to its end.
+
+        Everything a later step needs that can be checked now is checked now: a
+        closed-loop step needs a real predicate; a ``template`` hint's picture
+        must load and match the region it is compared with; a ``state_check``
+        must name a check this session has. Any of them failing mid-path would
+        stop it after the earlier steps had already pressed. Raises ValueError
+        naming the step."""
+        self._require_closed_loop_predicates(path)
+        known = self._state_checks()
+        for i, step in enumerate(path):
+            if step.state_check is not None and step.state_check not in known:
+                raise ValueError(
+                    f"step '{step.name}' (#{i}) names an unknown state check "
+                    f"{step.state_check!r}; known: {sorted(known)}")
+            exp = step.expect
+            if exp is not None and "template" in exp.hints:
+                ref = exp.hints["template"]
+                try:
+                    picture = load_reference_template(ref)
+                except Exception as exc:
+                    raise ValueError(
+                        f"step '{step.name}' (#{i}) names a template picture that "
+                        f"cannot be loaded ({ref!r}): {exc}") from exc
+                if exp.region is not None and picture.size != (exp.region[2], exp.region[3]):
+                    raise ValueError(
+                        f"step '{step.name}' (#{i}): template {ref!r} is "
+                        f"{picture.size[0]}x{picture.size[1]} but its region is "
+                        f"{exp.region[2]}x{exp.region[3]}")
+
     def navigate(self, path: Sequence[NavStep], *,
                  verifier: Optional[ScreenVerifier] = None) -> StageResult:
         """Drive a data-driven navigation path, verifying a frame at each step.
@@ -2417,7 +2501,7 @@ class ConsoleCaptureSession:
         A step with a ``state_check`` asks the session instead of the eye (see
         :class:`NavStep`); the check runs before the step's taps.
         """
-        self._require_closed_loop_predicates(path)
+        self._preflight_path(path)
         verifier = verifier or self._verifier
         checkpoints: list[dict] = []
         for i, step in enumerate(path):

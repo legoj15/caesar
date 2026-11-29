@@ -997,7 +997,9 @@ def test_path_refuses_before_any_navigation_input_when_software_is_suspended(
     res = sess.navigate(path)
     assert not res.ok
     assert res.data["failed_step"] == "home-ready"
-    assert sink.press_log == [] and sink.touch_log == []   # no HOME, no DLEFT, no touch
+    # no HOME, no DLEFT, no touch: the only thing the shared client sent is the
+    # re-anchor that undoes the chord's leaked DDOWN
+    assert all(keys == ("DUP",) for keys in sink.press_log) and sink.touch_log == []
     assert eye.grabs == 0                                   # and it never looked at a screen
     # the only input was the overlay's own: the chord and the menu's presses
     assert all("HOME" not in keys for keys in menu.press_log)
@@ -1012,7 +1014,7 @@ def test_path_starts_when_nothing_is_suspended(tmp_path, monkeypatch):
     sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
     res = sess.navigate(path[:1])
     assert res.ok, res.message
-    assert sink.press_log == [] and sink.touch_log == []
+    assert all(keys == ("DUP",) for keys in sink.press_log) and sink.touch_log == []
     assert res.data["checkpoints"][0]["step"] == "home-ready"
 
 
@@ -1136,11 +1138,11 @@ def test_a_state_check_runs_before_its_steps_taps(tmp_path, monkeypatch):
     sess, menu, eye, sink = _home_sess(tmp_path, REAL_PLAZA_SUSPENDED_PROCESSES)
     res = sess.navigate([gate])
     assert not res.ok
-    assert sink.press_log == []          # the refused step pressed nothing
+    assert ("A",) not in sink.press_log  # the refused step pressed none of its own taps
     sess, menu, eye, sink = _home_sess(tmp_path, REAL_HOME_PROCESSES)
     res = sess.navigate([gate])
     assert res.ok, res.message
-    assert sink.press_log == [("A",)]    # and a passed one then acts
+    assert sink.press_log[-1] == ("A",)  # and a passed one then acts, after the check
 
 
 def test_the_fixed_count_override_keeps_the_home_check():
@@ -1179,6 +1181,166 @@ def test_a_missing_frame_is_an_eye_error_and_presses_nothing(tmp_path, monkeypat
     assert not res.ok and res.data["failed_step"] == "clear-modals"
     assert sink.press_log == []
     assert res.data["checkpoints"][0]["repeats"] == 0
+
+
+# --- the overlay chord's leaked DDOWN is undone, in PRODUCTION wiring ----------
+# The open chord (L+DDOWN+SELECT) reaches the app under the overlay, DDOWN
+# included, and RosalinaMenuDriver.open() says callers must re-anchor. On the HOME
+# menu a leaked DDOWN can leave the cursor a row down, and the plaza prefix
+# (HOME, 12 DLEFT, 2 DRIGHT) is row-relative. These tests use the session's OWN
+# shared input client (the one navigation uses), wired to the fake overlay, and
+# read what that client sent -- not the fake menu's private press log.
+class WiredSink(CountingSink):
+    """A shared input client wired to the fake overlay: every press is recorded
+    with the overlay's state at that moment and forwarded, so the overlay walks
+    as it would on the console while the test counts what the client sent."""
+
+    def __init__(self, menu) -> None:
+        super().__init__()
+        self.menu = menu
+        self.trace: list[tuple[tuple[str, ...], str]] = []   # (buttons, overlay state)
+
+    def press(self, buttons, hold_ms=80) -> None:
+        self.trace.append((tuple(buttons), self.menu.state))
+        super().press(buttons, hold_ms)
+        self.menu.press(buttons, hold_ms)
+
+    def set_state(self, *a, **k) -> None:
+        self.menu.set_state(*a, **k)
+
+    def neutral(self) -> None:
+        self.menu.neutral()
+
+
+def _wired_sess(tmp_path, monkeypatch, processes, menu_cls=FakeRosalinaMenu, **menu_kw):
+    """A session in production wiring: it builds its own RosalinaMenuDriver over
+    its shared input client (the sink) and a reader (the fake overlay)."""
+    _no_deadzone(monkeypatch)
+    menu = menu_cls(processes=processes, **menu_kw)
+    sink = WiredSink(menu)
+    monkeypatch.setattr(cc, "RosalinaReader", lambda ip, port: menu)
+    sess = ConsoleCaptureSession(_cfg(tmp_path), input_client=sink,
+                                 screen_sources={"ntr": ScriptedEye([_plaza_frame("plaza")])})
+    return sess, menu, sink
+
+
+def _chord_indexes(sink):
+    return [i for i, (keys, _) in enumerate(sink.trace) if set(keys) == {"L", "DDOWN", "SELECT"}]
+
+
+def _reanchor_indexes(sink):
+    return [i for i, (keys, _) in enumerate(sink.trace) if keys == ("DUP",)]
+
+
+def _assert_reanchored(sink):
+    chords, dups = _chord_indexes(sink), _reanchor_indexes(sink)
+    assert chords, "the overlay was never opened through the shared client"
+    # one compensating DUP per chord sent, each sent after the overlay had closed
+    # and after every press the overlay consumed, as the very last input
+    assert len(dups) == len(chords)
+    assert all(sink.trace[i][1] == "closed" for i in dups)
+    assert dups == list(range(len(sink.trace) - len(dups), len(sink.trace)))
+
+
+def test_a_passing_home_check_undoes_the_chords_leaked_ddown(tmp_path, monkeypatch):
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, REAL_HOME_PROCESSES)
+    ok, note = sess.check_no_suspended_software()
+    assert ok, note
+    _assert_reanchored(sink)
+
+
+def test_a_refused_or_failed_home_check_undoes_it_too(tmp_path, monkeypatch):
+    # The chord leaked whatever the verdict: a refusal that left the HOME cursor
+    # a row lower would add up over refused runs.
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, REAL_PLAZA_SUSPENDED_PROCESSES)
+    ok, _ = sess.check_no_suspended_software()
+    assert not ok
+    _assert_reanchored(sink)
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, REAL_PLAZA_SUSPENDED_PROCESSES,
+                                   menu_cls=FlakyListMenu, drop_dright=2)
+    ok, _ = sess.check_no_suspended_software()
+    assert not ok                                  # the read failed half way
+    _assert_reanchored(sink)
+
+
+class LostChordMenu(FakeRosalinaMenu):
+    """The first open chord never arrives, so open() sends a second one."""
+
+    def __init__(self, *a, **k):
+        super().__init__(*a, **k)
+        self._chord_lost = False
+
+    def press(self, buttons, hold_ms: int = 120) -> None:
+        if {str(b).upper() for b in buttons} >= {"L", "DDOWN", "SELECT"} and not self._chord_lost:
+            self._chord_lost = True
+            self.press_log.append(frozenset(str(b).upper() for b in buttons))
+            return
+        super().press(buttons, hold_ms)
+
+
+def test_every_chord_sent_is_undone_even_when_the_first_was_lost(tmp_path, monkeypatch):
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, REAL_HOME_PROCESSES,
+                                   menu_cls=LostChordMenu)
+    ok, note = sess.check_no_suspended_software()
+    assert ok, note
+    assert len(_chord_indexes(sink)) == 2       # the driver re-sent it
+    _assert_reanchored(sink)                    # one compensating DUP per chord sent
+
+
+def test_the_path_re_anchors_before_its_row_relative_prefix(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    sess, menu, sink = _wired_sess(tmp_path, monkeypatch, REAL_HOME_PROCESSES)
+    res = sess.navigate(plaza_path_for_track("Entrance")[:2])   # home-ready, select-plaza-tile
+    assert res.ok, res.message
+    first_nav = next(i for i, (keys, _) in enumerate(sink.trace) if keys == ("HOME",))
+    assert _reanchor_indexes(sink) and max(_reanchor_indexes(sink)) < first_nav
+
+
+# --- a path that cannot run is refused before its first tap -------------------
+def _tap_then(step):
+    """A path whose FIRST step presses: the proof that a bad later step was
+    caught before any input, not when reached."""
+    return [NavStep("tap", (Tap(("A",), wait_ms=0),), settle_ms=0), step]
+
+
+def test_a_missing_template_file_is_refused_before_any_input(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
+    look = NavStep("look", (), ExpectScreen("x", "top", region=(0, 0, 4, 4),
+                                            hints={"template": "no_such_reference.png"}),
+                   settle_ms=0)
+    with pytest.raises(ValueError):
+        sess.navigate(_tap_then(look))
+    assert sink.press_log == [] and eye.grabs == 0
+
+
+def test_a_template_of_the_wrong_size_is_refused_before_any_input(tmp_path, monkeypatch):
+    from PIL import Image
+    _no_settle(monkeypatch)
+    ref = tmp_path / "ref.png"
+    Image.new("RGB", (4, 4), (1, 2, 3)).save(ref)
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
+    look = NavStep("look", (), ExpectScreen("x", "top", region=(0, 0, 9, 9),
+                                            hints={"template": str(ref)}), settle_ms=0)
+    with pytest.raises(ValueError):
+        sess.navigate(_tap_then(look))
+    assert sink.press_log == []
+
+
+def test_an_unknown_state_check_is_refused_before_any_input(tmp_path, monkeypatch):
+    _no_settle(monkeypatch)
+    sess, eye, sink = _eye_sess(tmp_path, [_plaza_frame("plaza")])
+    with pytest.raises(ValueError):
+        sess.navigate(_tap_then(NavStep("look", (), settle_ms=0, state_check="no-such-check")))
+    assert sink.press_log == [] and eye.grabs == 0
+
+
+def test_every_template_the_plaza_paths_name_loads(tmp_path):
+    # the committed references are what the real paths point at: a path builder
+    # must never ship one the pre-flight cannot load
+    sess, eye, sink = _eye_sess(tmp_path, [])
+    for name in cc.PLAZA_PROFILE.tracks:
+        sess._preflight_path(cc.PLAZA_PROFILE.path_for_track(name))
 
 
 def _plaza_bottom_frame(view: str):
@@ -1343,10 +1505,8 @@ def _dark_room_row():
 
 @pytest.mark.parametrize("state, white", [
     ("title_card", False),
-    ("title_card_walkable_entry", False),
     ("announcement_card", False),
     ("walkable_plaza", True),
-    ("walkable_plaza_2", True),
     ("quick_plaza", True),
 ])
 def test_plaza_main_predicate_on_real_frames(state, white):
@@ -1357,7 +1517,7 @@ def test_plaza_main_predicate_on_real_frames(state, white):
 
 
 @pytest.mark.parametrize("view, quick", [
-    ("walkable_plaza", False), ("walkable_plaza_2", False), ("quick_plaza", True),
+    ("walkable_plaza", False), ("quick_plaza", True),
 ])
 def test_quick_plaza_predicate_on_real_frames(view, quick):
     ok, note = cc.RegionMeanVerifier().verify(

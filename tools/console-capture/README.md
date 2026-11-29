@@ -22,7 +22,7 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
 | --- | --- | --- |
 | 1. preflight | `preflight()` | File service reachable + NTR stream healthy; re-applies the Rosalina volume-override pin **closed-loop against the text readout** (every press verified from the cursor text, the value read back from the `Value: [NN%]` row). |
 | 2. deploy | `deploy(bcsar)` | **Verify-first**, straight over the file service (`/luma/titles/` content lane, port 4952 — **no ftpd**): `ftp_get` the remote back and sha256-compare — identical bytes = "already deployed, verified" with no write; differing bytes are pushed then re-verified. Refuses a >16 MiB cartridge **before** transferring, and names a missing LayeredFS directory (the lane has no MKD). |
-| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed; a frame that never arrives (the eye timed out) is an eye error there and sends no press. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame, BEFORE its own taps (the path's first step: is software suspended under HOME?). |
+| 3. navigate | `navigate(path, verifier)` | Data-driven plaza navigation; sends input + grabs an NTR frame per step, aborts at the first checkpoint the verifier rejects. A step with `repeat_until_max > 0` is **closed-loop**: it verifies first, repeats its taps until the expectation holds (at most that many times), and its checkpoint records how many repeats were pressed; a frame that never arrives (the eye timed out) is an eye error there and sends no press. A step with a `state_check` asks the session a question no screen answers reliably instead of grabbing a frame, BEFORE its own taps (the path's first step: is software suspended under HOME?). Before the first tap the whole path is pre-flighted and refused with a `ValueError` naming the step if a closed-loop step has no predicate, a `template` picture will not load or does not match its region, or a `state_check` name is unknown. |
 | 4. record | `record(out, passes, ...)` | ffmpeg/dshow capture of N passes' seconds, then a **level/noise assertion** (peak window, noise floor, both channels present; loud fail on clipping/silence). |
 | 5. verdict | `verdict(capture, render)` | Runs `console_tolerance.py`; maps exit 0/1/2 → PASS / out-of-tolerance / harness-error. |
 | 6. perturbation A/B | `perturbation_ab(...)` | Records the same pass twice, NTR streaming **on** then **off**, and reports whether the audio moved beyond noise (proves the stream doesn't perturb the DAC). |
@@ -102,8 +102,12 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   path still behind a modal (whose input swallows the toggle touches) fails
   there after two touches instead of reaching `Y`.
   `tests/fixtures/real/` holds crops of REAL frames at the predicate regions
-  (cut with `frame_tool.py`) and the tests run the predicates and the clear
-  loop on them, for both views, the title card and the announcement card.
+  (cut with `frame_tool.py`; four distinct name-label crops: title card,
+  announcement card, walkable view, quick plaza; two tab crops: walkable,
+  quick; three track rows) and the tests run the predicates and the clear
+  loop on them. A second frame of the title card and of the walkable view,
+  from another day, cut crops byte-identical to the first (the regions are
+  uniform there) and was dropped, not counted.
   **Two plaza views (measured 2026-11-26).** The plaza opens either in the
   walkable view (the crowd; top-right "Y Mii Filter") or in the quick plaza
   (your Mii alone; a "Y Switch Icons" tab on the bottom screen), and it
@@ -165,7 +169,25 @@ Each stage is independently callable on `ConsoleCaptureSession` and returns a
   open), then DDOWN, A and DRIGHT presses the overlay consumes, then the close
   pulse. It sends no HOME press and no touch, so a refusal leaves a suspended
   title suspended. The step is a state check evaluated before any tap of its
-  own. The check is **on by default, also under the fixed-count
+  own.
+  **Re-anchor after the look.** The chord's DDOWN reaches the HOME menu, and
+  the prefix that follows (HOME, 12 DLEFT, 2 DRIGHT) is row-relative: a cursor
+  left a row down would launch the wrong tile, and the banner checkpoint only
+  proves a frame arrived. The check therefore finishes by sending ONE
+  COMPENSATING `DUP` PER CHORD it sent (`RosalinaMenuDriver.chords_sent`, so a
+  re-sent chord is undone twice), through the shared input client, after the
+  overlay has closed, whatever the verdict (a refusal that left the cursor
+  lower would add up over refused runs). Why this and not a row-absolute
+  prefix: the prefix would need the plaza tile's absolute row, and the HOME
+  layout is user-mutable. Why it is safe whether or not the leak landed, given
+  what the prefix already assumes (the cursor starts on the plaza tile's row,
+  the top row): if the DDOWN moved the cursor down a row, the DUP moves it
+  back; if the DDOWN did nothing (a one-row HOME menu), a DUP from the top
+  row does nothing either. That a DUP is a no-op from the top row is the
+  owner's account of the HOME menu and has **not been measured**; a HOME
+  with the plaza on a lower row needs the prefix made row-absolute instead.
+  The preflight's volume walk opens the same chord and has the same leak; it
+  is not re-anchored here. The check is **on by default, also under the fixed-count
   `modal_clear_a_presses` override** (it needs no eye); `--no-home-check` (or
   `home_check=False` on the path builders, `SoundTestProfile.home_check`) skips
   it, and the path then starts with the HOME press, so you own that
@@ -362,7 +384,11 @@ start check** (page reading and wrap, real process rows of a clean and a
 suspended console, refusal of a suspended plaza, a lost page press / a torn,
 truncated or unparsable readout refused rather than read short, the check
 run before a step's own taps and kept under the fixed-count override, the
-`--no-home-check` opt-out, refusal before any navigation input), a **frame
+`--no-home-check` opt-out, refusal before any navigation input, the chord's
+leaked DDOWN undone by one DUP per chord sent — counted on the session's own
+shared input client, not the fake overlay's private sink), the **pre-flight**
+(missing or wrong-sized template, unknown state check: refused before the first
+tap), a **frame
 that never arrives presses nothing** in a closed-loop step, the **plaza predicates on real-frame
 crops** (`tests/fixtures/real/`), the **title checkpoint** on the Dark Room
 row (a neighbouring row stops the path before the play), the `template`
