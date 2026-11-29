@@ -336,9 +336,9 @@ bool Cgrp::Export()
 		// apart the way UniqueNames suffixes a colliding record, against the
 		// kind's settled names (folded, as that pass compares); a fallback
 		// nothing shares keeps its name, so only a colliding archive changes.
-		// One file id held by two groups is one file and keeps one fallback; a
-		// fallback handed out joins the taken names, so another id's cannot land
-		// on it.
+		// One file id held by two groups is one file and keeps one fallback (the
+		// memo below). A fallback handed out also joins the taken names, which keeps
+		// the set an exact record of the kind's folders.
 		const string key = type + ":" + to_string(id);
 
 		if (FallbackNames != nullptr)

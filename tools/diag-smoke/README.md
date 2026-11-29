@@ -237,7 +237,7 @@ an exit 0 still wrote the rest.
   the last group's copy. `direct-wsd-war-in-later-group` is its counterpart: the archive's own
   wave sound file plays a wave archive that only a later group holds, and still resolves.
 
-The `*-symbol-*` fixtures and `warc-fallback-collision` use a sixth base, built by `build_named_archive`: an archive
+The `*-symbol-*` fixtures (except `bank-symbol-index-out-of-range`) and `warc-fallback-collision` use a sixth base, built by `build_named_archive`: an archive
 whose INFO records carry symbols the fixture picks (wave archives of different waves, empty
 banks, a bank record whose file lives in an extra group, groups), each record with its own
 file id. They check the one thing the output names must do whatever the symbols are: every

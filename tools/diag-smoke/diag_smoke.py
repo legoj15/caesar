@@ -1152,8 +1152,9 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
     `wars` are (symbol, samples) pairs, each a wave archive of the archive's own (one
     PCM8 wave of those samples); `absent_wars` are symbols of wave-archive records
     whose file is not in the archive's FILE table, listed AHEAD of `wars` so the
-    external record is the first claimant of a symbol an internal one shares (the
-    internal record is the one whose folder the run writes); `banks` are symbols of
+    external record is the first claimant of a symbol an internal one shares (it
+    keeps the bare name; whether anything is written under it depends on a group
+    holding its file); `banks` are symbols of
     banks of its own (an empty bank, converted to a .sf2); `absent_banks` are symbols
     of bank records whose file is not in the archive's FILE table, the bank itself
     living in an extra group (called "G") under the record's file id, as a real
