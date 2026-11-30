@@ -1,4 +1,6 @@
-# caesar
+<p align="center"><img src="assets/logo/caesar-salad.svg" width="180" alt="caesar salad logo: a bowl of greens with two orange slices"></p>
+
+<h1 align="center">caesar salad</h1>
 
 [![CI](https://github.com/legoj15/caesar/actions/workflows/build.yml/badge.svg)](https://github.com/legoj15/caesar/actions/workflows/build.yml)
 

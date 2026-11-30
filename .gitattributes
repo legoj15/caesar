@@ -1,6 +1,11 @@
 # Normalize line endings on commit; check out with the platform's native style.
 * text=auto
 
+# Shell scripts keep LF everywhere: bash cannot run a CRLF script, and Git for Windows checks
+# text out as CRLF by default.
+*.sh        text eol=lf
+.githooks/** text eol=lf
+
 # Exclude vendored third-party libraries from GitHub language stats and diffs.
 src/libsmfc/**     linguist-vendored
 src/sf2cute-0.2/** linguist-vendored

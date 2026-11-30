@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- caesar salad, small-size drawing: for 16 to 32 px only.
+       caesar-salad.svg redrawn to survive at that size: no back leaves and no foot, one front
+       leaf, larger slices, a wider bowl in a darker grey. Flat fills, back to front. -->
+
+  <ellipse id="rim" cx="256" cy="270" rx="232" ry="74" fill="#ECE9E3"/>
+
+  <g id="greens">
+    <ellipse fill="#3F8F3A" cx="256" cy="236" rx="200" ry="128"/>
+  </g>
+
+  <g id="slices">
+    <path fill="#F08A1C" transform="translate(176 204) rotate(-48)" d="M-112 0A112 112 0 0 1 112 0Z"/>
+    <path fill="#FFA940" transform="translate(336 214) rotate(14)" d="M-112 0A112 112 0 0 1 112 0Z"/>
+  </g>
+
+  <ellipse id="greens-front" fill="#A3D15C" cx="256" cy="318" rx="150" ry="56"/>
+
+  <g id="bowl-front">
+    <path id="body" fill="#BAB5AA" d="M24 270A232 74 0 0 0 488 270C478 380 384 460 256 460C128 460 34 380 24 270Z"/>
+    <path id="rim-front" fill="#ECE9E3" d="M24 270A232 74 0 0 0 488 270L460 268A204 52 0 0 1 52 268Z"/>
+  </g>
+</svg>

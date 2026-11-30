@@ -18,7 +18,7 @@ The plan is big; each goal is its own large step.
 | # | Goal | Status |
 |---|------|--------|
 | 1 | Get the caesar MIDI/SF2 converter debugged to the best effort — fix the known bugs, apply the obvious UX fixes, ship it | ✅ Shipped: v0.5.0 (2026-07-10) and the v0.5.1 fidelity patch (2026-07-12). Everything still open converter-side is the next two sections |
-| 2 | Rebrand the repo as **"caesar salad"**, a play on the mix of things this repo strives to bring | Not started |
+| 2 | Rebrand the repo as **"caesar salad"**, a play on the mix of things this repo strives to bring | Logo (`assets/logo/`, built with `logo.sh`) and README header in, 2026-11-30. The rest is tracked in #31 |
 | 3 | Make an honest, **accurate-to-console player** | Design settled (this document); suite stages 0–4 (issues) |
 | 4 | Make said player play at a **higher fidelity than console** *(ultimate goal)* | After goal 3 — a genuinely second pipeline clocked at the output rate (see the Nyquist correction in the design doc) |
 | 5 | Add **PC-compatible tracker export** (best format, or several) | Format chosen: `.it`, with `.mptm` as a one-flag upgrade; suite stage 5 |
