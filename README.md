@@ -4,7 +4,7 @@
 
 [![CI](https://github.com/legoj15/caesar/actions/workflows/build.yml/badge.svg)](https://github.com/legoj15/caesar/actions/workflows/build.yml)
 
-A command-line tool that extracts the contents of Nintendo 3DS **BCSAR** sound
+A tool suite that extracts the contents of Nintendo 3DS **BCSAR** sound
 archives (`.bcsar`), converting the instrument banks into **SoundFont 2** (`.sf2`)
 files and the music sequences into **MIDI** (`.mid`) files, and dumping the raw
 wave archives it finds along the way.
