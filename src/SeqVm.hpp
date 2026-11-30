@@ -465,10 +465,11 @@ private:
 		std::vector<LoopFrame> loopStack;
 
 		// How many notes, OpenTrack commands (whether or not one opened a track)
-		// and plain commands that bear no time the track has run. Not counted:
-		// the loop commands 0xD4/0xFC, rests, flow, a command dropped for a bad
-		// variable index, and every extended command (the variable ones, and the
-		// mod2-4 family, which the converter drops). A loop frame keeps the count it
+		// and plain commands the sink hears as commands the track has run. Not
+		// counted: the loop commands 0xD4/0xFC, rests, flow, the two commands the
+		// VM consumes itself (note-wait 0xC7, AllocTrack 0xFE), a command dropped
+		// for a bad variable index, and every extended command (the variable ones,
+		// and the mod2-4 family, which the converter drops). A loop frame keeps the count it
 		// opened at, so its end can tell a body that did something from one that
 		// only waited.
 		uint64_t activity = 0;

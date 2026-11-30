@@ -565,18 +565,22 @@ bool SeqVm::takeEscapeOnce(int track, Track& t, uint32_t from, uint32_t here, Se
 {
 	for (auto g = t.gatedExits.lower_bound(from); g != t.gatedExits.end() && g->first <= here; ++g)
 	{
+		if (g->second.second || t.gatedExitUsed.count(g->first) || !commands.count(g->second.first))
+		{
+			continue;
+		}
+
+		// The reading is the costly test, so it is kept for a jump that would
+		// otherwise be taken.
 		if (mustLeave && ((g->second.first >= from && g->second.first <= here) || runsIntoLoopEnd(g->second.first)))
 		{
 			continue;
 		}
 
-		if (!g->second.second && !t.gatedExitUsed.count(g->first) && commands.count(g->second.first))
-		{
-			t.gatedExitUsed.insert(g->first);
-			sink.diag(track, tick, it, SeqVmDiag::RerollExitTaken, static_cast<int32_t>(g->second.first));
-			t.cursor = commands.find(g->second.first);
-			return true;
-		}
+		t.gatedExitUsed.insert(g->first);
+		sink.diag(track, tick, it, SeqVmDiag::RerollExitTaken, static_cast<int32_t>(g->second.first));
+		t.cursor = commands.find(g->second.first);
+		return true;
 	}
 
 	return false;

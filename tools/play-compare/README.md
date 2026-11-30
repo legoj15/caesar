@@ -102,11 +102,17 @@ EMIDI loop markers that carry the count. So the player is run with
 `--trace --no-counted-repeats` (the first form adds the flag itself; for the
 second, make `TRACE.tsv` with it), which schedules each loop body once, as the
 converter's `.mid` has it. Without the flag 1,115 of the 38,507 sequences of the
-65 archives whose schedule changes would move verdict (2026-11-29): 529 `match`
-to `fewer`, 211 `more` to `fewer`, 166 `match` to `more`, 109 `more` to `differs`,
-99 `match` to `differs`, 1 `match` to `extra`. The moves to `more` come from
-loops that never end (count 0): the player now ends the track at their `0xFC`,
-and the converter still writes the code after it.
+65 archives whose schedule changes would move verdict (2026-11-29, measured
+before the converter's count-0 change): 529 `match` to `fewer`, 211 `more` to
+`fewer`, 166 `match` to `more`, 109 `more` to `differs`, 99 `match` to `differs`,
+1 `match` to `extra`. The moves to `more` came from loops that never end
+(count 0): the player ended the track at their `0xFC` and the converter still
+wrote the code after it. Since #76 the converter ends the track there too, and
+with the flag so does the player, so the two agree at such a loop: over the 93
+archives 274 sequences moved to `match` and none left it (2026-11-30; 31,122
+match, 3 differs, 3,344 more, 192 extra of 34,661 compared). They still part
+where the converter takes a loop's conditional exit once, which the player
+never does; such a sequence reads `more`.
 
 A sequence is paired with its `.mid` through its name, its start offset and
 the bank it binds to, which is the folder the converter writes it into; the
