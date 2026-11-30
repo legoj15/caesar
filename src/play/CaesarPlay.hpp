@@ -679,9 +679,14 @@ namespace play
 		// fit in the default cap.
 		uint32_t loops = 0;
 
-		// false: the loop commands 0xD4/0xFC do nothing, as in the converter, which
-		// writes them as EMIDI loop markers and does not unroll a loop. The notes
-		// scheduled are then the ones the converter's .mid carries.
+		// false: the loop commands 0xD4/0xFC do not repeat, as in the converter,
+		// which writes them as EMIDI loop markers and does not unroll a loop; only
+		// a loop whose count is 0 (it never ends) ends the track at its 0xFC, as
+		// the converter ends it there. The notes scheduled are then the ones the
+		// converter's .mid carries, except where the converter takes a loop's
+		// conditional exit once, at a jump back or at the end of a count-0 loop
+		// (it writes the code after such a loop; the player never takes one and
+		// ends the track at the loop).
 		bool countedRepeats = true;
 	};
 

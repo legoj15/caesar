@@ -47,8 +47,12 @@ The cases:
   runaway        the same shape inside a whole-song loop with `--loops 1000`: the
                  per-track execution ceiling ends it, not a thousand passes;
   subroutine     a counted loop inside a subroutine runs its count in every call;
-  old-schedule   `--no-counted-repeats` is the old player: the loop body once and on
-                 (what mid_trace_compare.py compares the converter's .mid against).
+  old-schedule   `--no-counted-repeats` is the converter's schedule (what
+                 mid_trace_compare.py compares the converter's .mid against): the
+                 loop body once and on;
+  old-schedule-forever
+                 with the same flag a count-0 loop still ends the track at its
+                 0xFC, the note after it never plays.
 
 Exit codes: 0 every case passed, 1 a case failed, 2 the check could not run.
 Standard library only.
@@ -315,9 +319,13 @@ def build_cases():
                   subroutine(),
                   [([], on_track(0, (60, [0, 4, 8, 12]), (62, [16])))]))
 
-    cases.append(('old-schedule', '--no-counted-repeats: the loop body once and on, as the old player ran it',
+    cases.append(('old-schedule', "--no-counted-repeats: the converter's schedule, the loop body once and on",
                   assemble(lambda _: loop_start(3) + note(60, 6) + LOOP_END + note(62, 6) + FIN),
                   [(['--no-counted-repeats'], on_track(0, (60, [0]), (62, [6])))]))
+
+    cases.append(('old-schedule-forever', '--no-counted-repeats: a count-0 loop still ends the track at its 0xFC',
+                  assemble(lambda _: loop_start(0) + note(60, 6) + LOOP_END + note(62, 6) + FIN),
+                  [(['--no-counted-repeats'], on_track(0, (60, [0])))]))
     return cases
 
 

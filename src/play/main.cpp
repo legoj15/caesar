@@ -119,9 +119,11 @@ namespace
 			"                      loop over different lengths each repeat their own length. At\n"
 			"                      most 1000.\n"
 			"  --no-counted-repeats  with --render/--trace: run counted loops (0xD4 loop start, 0xFC\n"
-			"                      loop end) as the old player did, the body once and on. The\n"
+			"                      loop end) as the converter does, the body once and on (a loop\n"
+			"                      whose count is 0 ends the track at its loop end). The\n"
 			"                      converter writes them as EMIDI loop markers and does not unroll\n"
-			"                      them, so this is the schedule its .mid files carry\n"
+			"                      them, so this is the schedule its .mid files carry (but for a\n"
+			"                      loop's conditional exit, which only the converter takes)\n"
 			"  --version           print version and exit\n";
 	}
 

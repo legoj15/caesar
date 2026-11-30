@@ -43,14 +43,19 @@ House rules:
   render, so raise it for a long song. Output impact: `caesar-play` renders only,
   and only with the flag; the converter and every `.mid`/`.sf2` it writes are
   output-identical.
-- **`caesar-play --no-counted-repeats`** runs counted loops as the player did
-  before, the body once and on (see Changed). It exists for
-  `tools/play-compare/mid_trace_compare.py`, which compares the converter's
-  `.mid` files with the player's schedule and now passes it, because the
-  converter writes a counted loop once with EMIDI loop markers and does not
-  unroll it. With the flag the player's `--trace` is identical to the previous
-  build's over every sequence of the corpus (45,150 sequences, 93 archives).
-- `tools/play-compare/loop_check.py`: twenty-one synthetic cases that hold the
+- **`caesar-play --no-counted-repeats`** runs counted loops the way the
+  converter writes them: the body once and on, and a loop whose count is 0 ends
+  the track at its loop end (#76; see Changed for the repeats themselves). It
+  exists for `tools/play-compare/mid_trace_compare.py`, which compares the
+  converter's `.mid` files with the player's schedule and now passes it,
+  because the converter writes a counted loop once with EMIDI loop markers and
+  does not unroll it. When the flag was added the player's `--trace` with it was
+  identical to the previous build's over every sequence of the corpus (45,150
+  sequences, 93 archives); the count-0 rule came after that measurement. The
+  one place the two schedules part is a loop's conditional exit, at a jump back
+  or at the end of a count-0 loop, which the converter takes once and the
+  player never does.
+- `tools/play-compare/loop_check.py`: twenty-two synthetic cases that hold the
   player's loops to the track, tick and key of every note (counted loops, nested,
   forever, `--loops`, the per-track rule, a loop in a subroutine, a return out of
   a loop, a variable count and its clamps, a track opened again, jumps to code an
@@ -613,9 +618,10 @@ House rules:
   16-command body, 1.04M commands, finishes), and a ceiling of 16M commands per
   track that nothing refills ends a track that nests counts too deep, or takes a
   thousand passes of a body that takes no time; the render summary then counts the
-  tracks that ended there (no corpus sequence reaches either limit). The converter is
-  unchanged: it still writes a counted loop once, with EMIDI loop markers (CC116
-  holds the count). Output impact: `caesar-play` renders and `--trace` change for
+  tracks that ended there (no corpus sequence reaches either limit). This entry
+  leaves the converter as it was: it still writes a counted loop once, with EMIDI
+  loop markers (CC116 holds the count); what it does at a loop whose count is 0 is
+  #76 under Fixed. Output impact: `caesar-play` renders and `--trace` change for
   the sequences that execute a counted loop; 2,915 of the corpus's 34,661 traced
   sequences execute one and 1,721 of the 45,150 listed ones schedule differently
   (1,264 only finite counts, 295 only count-0 loops, 162 both); the ten
@@ -861,11 +867,49 @@ House rules:
 ### Fixed
 
 - **Two sequences whose names differ only in the case of their A-Z letters no
-  longer write one `.mid` on Windows and macOS (#81).** An archive holding sequences named, say, `Bgm` and
-  `bgm` wrote both to one file there, the second replacing the first, while Linux
+  longer write one `.mid` on Windows and macOS (#81).** An archive holding
+  sequences named, say, `Bgm` and `bgm` wrote both to one file there, the second replacing the first, while Linux
   kept both; the second is now named apart on every system, as banks and wave
   archives already were. Output impact: output-identical over the 93-archive
   corpus (no archive in it has such a pair).
+
+- **A converted `.mid` no longer contains the code after a loop that repeats
+  forever (#76).** A counted loop start (`0xD4`) whose count is 0 never ends on
+  the console: its loop end (`0xFC`) is the track's whole-song loop point, and
+  nothing after it on that track plays. caesar wrote the loop markers and
+  walked on, so the `.mid` held whatever followed the `0xFC` -- most often the
+  next sound's commands in a bank several sounds share, which could also open
+  tracks of its own and cut the sound's real ones short. The track now ends at
+  that `0xFC` as it does at a jump back, with the loop span marked (`loopStart`
+  at the `0xD4`, `loopEnd` at the `0xFC`); a loop whose count is not 0 is
+  unchanged (written once with its markers, the code after it converted). Three
+  cases are told apart at the `0xFC`:
+  - A conditional jump out of the loop that the walk did not take is the
+    loop's exit. It is taken once, as at a jump back, so the code after such a
+    loop is still written, under the same "re-roll loop exits taken once"
+    notice.
+  - A conditional jump that stays inside the loop, or goes to another variant
+    of its body that ends in a loop end of its own, is not an exit: one pass is
+    written.
+  - A loop whose body only waits (how a track sits out the rest of a song) ends
+    the track with no loop span. Players that read these markers disagree on a
+    second pair beside the song's real one: one loops from the earliest start
+    to the latest end, one takes the last pair, one refuses the loop.
+
+  Output impact: changes `.mid` for sequences with a count-0 loop, and the
+  run's notices where the code past the loop was what raised them;
+  `caesar-play --no-counted-repeats` ends a track at a count-0 loop too. Over
+  the 93-archive corpus 1,865 `.mid` change. 1,434 only gain the
+  loopStart/loopEnd markers, whole songs among them (the 8-bit music of Tri
+  Force Heroes loops this way and had no loop points). 393 also lose the code
+  past the loop; 81 of those end a sounding note at the loop end and 4 lose a
+  track only that code opened. The other 38: in 34 the code past the loop
+  had also disturbed a track before its loop end, which now runs to it, and 4
+  have their loop start marked at the `0xD4` where a jump back after the loop
+  used to mark the start of the sound. Notice counts drop in 58 archives, by the
+  notices that code raised (8,200 "conditional loops broken (revisit budget
+  exhausted)" become 0, 4,104 "MIDI loop repeat counts clamped" become 23).
+  No `.sf2`, `.wav` or other output changes.
 
 - **A group's files no longer take a name from another kind of record, and two
   group sequences of one symbol no longer write one `.mid` (#72).** A group's

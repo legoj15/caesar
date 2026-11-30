@@ -177,12 +177,36 @@ The `seq-*` fixtures are loose `.bcseq` files whose commands are written inline
 (`cseq_note`, `cseq_rest`, `cseq_padded`) and whose check (`check_midi_events`, with
 `read_midi_events`) reads the `.mid` back as events: the exact notes (channel, key,
 velocity, start and end tick) and the events of the controllers it names, each on the
-channel the expectation gives. They hold the sequence commands that decide what a `.mid`
+channel the expectation gives. `seq-counted-loop-*` also read where the track's timing
+ends (`check_midi_track_end`, with `read_midi_track_ends`: the end-of-track meta event
+of the first track chunk, which says the conversion stopped there and not only that no
+note is left). They hold the sequence commands that decide what a `.mid`
 says about a track's notes:
 
 - velocity range (`0xB3`, a velocity scaled by range/127; one that changes under a tie
   must not split the tie's segment; one that scales a velocity to 0 leaves the note out
   and reports it);
+- counted loops (`0xD4` loop start, `0xFC` loop end): a count of 0 never ends on
+  hardware -- the `0xFC` is the track's whole-song loop point -- so the track ends
+  there (`seq-counted-loop-forever`: the note inside the body is written, the one after
+  the `0xFC` -- which is how the next entry's code looks in a shared bank -- is not, the
+  track's end timing stops at the `0xFC`, the loop commands still come out as the
+  EMIDI pair CC116/CC117, and the span carries the `loopStart`/`loopEnd` markers a
+  jump-back loop gets). A nonzero count is unchanged (`seq-counted-loop-finite`): the
+  loop is written once with its markers and the code after it plays. A conditional
+  jump the walk did not take decides the rest. One that goes to the code after the
+  `0xFC` is the loop's exit, which the console takes once its condition comes true,
+  so it is taken once and that code is written (`seq-counted-loop-forever-exit`: the
+  note after the loop is there and the track ends at its Fin, with no loop span).
+  One that lands inside the loop is a branch of the body, so the track ends at the
+  `0xFC` with the body written once (`seq-counted-loop-forever-branch`: taking it
+  as an exit wrote the end of the body twice and stretched the loop span). One that
+  goes past the `0xFC` to a second variant of the body, which ends in a `0xFC` of
+  its own, is not a way out either (`seq-counted-loop-forever-variant`: one variant
+  is written, not both). And a loop whose body is only a rest, which is how a track
+  waits out the rest of a song, ends the track without a loop span
+  (`seq-counted-loop-forever-idle`: `CC116`/`CC117` are there, the
+  `loopStart`/`loopEnd` markers are not);
 - track mute (`0xDD`): one fixture per mode, 1 to 4, plus mode 2 over a held tie. Mode 3
   also expects All Sound Off (CC120), but only while a note has started since the track's
   channels were last released, so there is one fixture for a mode 3 after a mode 2 and
@@ -196,14 +220,19 @@ says about a track's notes:
   the tie is already off) and where mono turns on and not where it turns off
   (`seq-release-at-mono-on`, with `-tie` for a held tie).
 
-Each fails on a build without its rule, except four that pass on a build lacking the
+Each fails on a build without its rule, except six that pass on a build lacking the
 feature they sit beside, by design: `seq-fin-release` (the Fin rule was already in),
 `seq-mute-mode-4` (a value of 4 or more must not mute, which a build that mutes nothing
 passes; it is the guard against reading the mode as a boolean), `seq-tie-velocity-range`
 (it guards against a velocity-range implementation that splits ties, which a build
-without `0xB3` also passes) and `seq-mute-mode-3-track9` (a regression guard: the All
+without `0xB3` also passes), `seq-mute-mode-3-track9` (a regression guard: the All
 Sound Off was already written on the channel the track was moved to, and this fixture
-holds it there; it passes on `400d07a`, before the fixture existed).
+holds it there; it passes on `400d07a`, before the fixture existed),
+`seq-counted-loop-finite` (a regression guard: a nonzero count must pass through
+untouched, which a build that walks past every `0xFC` also passes) and
+`seq-counted-loop-forever-exit` (a regression guard: the code after the loop must
+still be written, which a build that walks past every `0xFC` also does; it fails on
+a build that ends the track at every count-0 `0xFC`).
 
 More (`standalone-*-over-its-own-*`, `-name-collision`, `-is-another-input`,
 `-is-a-hard-link-of-the-input`, `-folder-is-an-input`, `-archive-over-a-loose-input`,

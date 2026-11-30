@@ -32,6 +32,11 @@ namespace
 	// early: only a sequence nested 33 deep or broken that way gets there. The
 	// corpus nests two deep at most.
 	constexpr size_t kLoopDepthMax = 32;
+
+	// How far runsIntoLoopEnd reads before it gives up: commands, and jumps
+	// followed. A variant of a loop's body is a handful of commands.
+	constexpr size_t kExitScanSteps = 512;
+	constexpr size_t kExitScanHops = 16;
 }
 
 SeqVm::SeqVm(const map<uint32_t, CseqCmd>& cmds, uint32_t mask, const SeqVmPolicy& rules, SeqVmSink& out)
@@ -539,6 +544,112 @@ bool SeqVm::takeWholeSongLoop(Track& t, size_t mark)
 	return true;
 }
 
+// LoopBack::EscapeOnce at a whole-song loop point spanning [from, here]: the
+// first gated exit in that range (by offset) whose comparison read only
+// sequence-written state, that was not taken yet in this routine, and whose own
+// target is a command. Takes it (moves the cursor there) and returns true, or
+// returns false when there is none. Whether an exit was taken is its own fact:
+// an exit may lead back to this very loop point, which then runs again (and,
+// the exit being used, ends the track that time).
+//
+// With `mustLeave` only a jump that leaves the loop counts, and two kinds do
+// not. One lands inside [from, here]: a counted loop's span is its own, its
+// 0xD4 to its 0xFC, so that is a branch of the body. The other lands past the
+// 0xFC on code that runs into a 0xFC of its own with no loop opened on the way
+// (runsIntoLoopEnd): a second variant of the body, closing the same loop, in a
+// sound that plays one variant or another each pass. Taking either as an exit
+// wrote more than one pass (one variant twice, or two variants, under a loop
+// span of both). A jump back has no such span of its own to judge by and keeps
+// the rule it had.
+bool SeqVm::takeEscapeOnce(int track, Track& t, uint32_t from, uint32_t here, SeqVmCmdIt it, bool mustLeave)
+{
+	for (auto g = t.gatedExits.lower_bound(from); g != t.gatedExits.end() && g->first <= here; ++g)
+	{
+		if (mustLeave && ((g->second.first >= from && g->second.first <= here) || runsIntoLoopEnd(g->second.first)))
+		{
+			continue;
+		}
+
+		if (!g->second.second && !t.gatedExitUsed.count(g->first) && commands.count(g->second.first))
+		{
+			t.gatedExitUsed.insert(g->first);
+			sink.diag(track, tick, it, SeqVmDiag::RerollExitTaken, static_cast<int32_t>(g->second.first));
+			t.cursor = commands.find(g->second.first);
+			return true;
+		}
+	}
+
+	return false;
+}
+
+// Reads the code at `from` in a straight line and says whether it runs into a
+// loop end (0xFC) that closes a loop opened before it. Loops opened on the way
+// are followed to their own ends, and one that counts 0 stops the reading
+// there (it never ends, so nothing past it runs). A Fin or a Return ends it,
+// an unconditional jump is followed (one to no command is read past, as the VM
+// skips it), and anything gated by [If] is read past. So is a call: its
+// subroutine is not read, so one that ends the track is not seen.
+// It is a reading of the bytes, not a run: variables are not consulted, a
+// variable count is taken for a loop that ends, and the reading gives up
+// (false) after kExitScanSteps commands or kExitScanHops jumps.
+bool SeqVm::runsIntoLoopEnd(uint32_t from) const
+{
+	std::vector<bool> forever;   // the loops opened on the way: does each count 0
+	size_t steps = 0;
+	size_t hops = 0;
+	auto s = commands.find(from);
+
+	while (s != commands.end() && ++steps <= kExitScanSteps)
+	{
+		const CseqCmd& c = s->second;
+
+		if (!c.Extended && c.Suffix3 != SuffixType::If)
+		{
+			if (c.Cmd == 0xD4)
+			{
+				forever.push_back(c.Suffix1 == SuffixType::None && !c.Args.empty() && c.Args[0] == 0);
+			}
+			else if (c.Cmd == 0xFC)
+			{
+				if (forever.empty())
+				{
+					return true;
+				}
+
+				if (forever.back())
+				{
+					return false;
+				}
+
+				forever.pop_back();
+			}
+			else if (c.Cmd == 0xFF || c.Cmd == 0xFD)
+			{
+				return false;
+			}
+			else if (c.Cmd == 0x89 && !c.Args.empty())
+			{
+				if (++hops > kExitScanHops)
+				{
+					return false;
+				}
+
+				const auto to = commands.find(static_cast<uint32_t>(c.Args[0]));
+
+				if (to != commands.end())
+				{
+					s = to;
+					continue;
+				}
+			}
+		}
+
+		++s;
+	}
+
+	return false;
+}
+
 // Run one track until it blocks (sets waitTicks > 0) or ends.
 void SeqVm::runTrack(int track)
 {
@@ -675,6 +786,7 @@ void SeqVm::runTrack(int track)
 			// runs only while wait == 0).
 			SeqVmNote n{ tick, here, cmd, static_cast<int>(c), cmd.Args.empty() ? 0 : cmd.Args[0], len, t.noteWait };
 			sink.note(track, n);
+			++t.activity;
 
 			++t.cursor;
 
@@ -729,6 +841,7 @@ void SeqVm::runTrack(int track)
 		if (c == 0x88)
 		{
 			openTrack(track, it);
+			++t.activity;
 
 			++t.cursor;
 			continue;
@@ -786,29 +899,10 @@ void SeqVm::runTrack(int track)
 				// target and this jump (by offset) whose comparison read only
 				// sequence-written state, that was not taken yet in this routine,
 				// and whose own target is a command.
-				if (policy.loopBack == SeqVmPolicy::LoopBack::EscapeOnce)
+				if (policy.loopBack == SeqVmPolicy::LoopBack::EscapeOnce
+					&& takeEscapeOnce(track, t, target, here, it, false))
 				{
-					// Whether an exit was taken is its own fact: an exit may lead
-					// back to this very jump, which then runs again (and, the
-					// exit being used, ends the track that time).
-					bool escaped = false;
-
-					for (auto g = t.gatedExits.lower_bound(target); g != t.gatedExits.end() && g->first <= here; ++g)
-					{
-						if (!g->second.second && !t.gatedExitUsed.count(g->first) && commands.count(g->second.first))
-						{
-							t.gatedExitUsed.insert(g->first);
-							sink.diag(track, tick, it, SeqVmDiag::RerollExitTaken, static_cast<int32_t>(g->second.first));
-							t.cursor = commands.find(g->second.first);
-							escaped = true;
-							break;
-						}
-					}
-
-					if (escaped)
-					{
-						continue;
-					}
+					continue;
 				}
 
 				// Backward to already-played code: the format's whole-song loop.
@@ -900,8 +994,11 @@ void SeqVm::runTrack(int track)
 		// holds a byte: a negative value, which only a variable can give, is 0 as
 		// in the converter's clamp, and one past a byte is 255); 0xFC closes the
 		// innermost loop of this call level, which plays `count` times in all, and
-		// a count of 0 never ends (a whole-song loop point).
-		if (policy.countedRepeats && c == 0xD4)
+		// a count of 0 never ends (a whole-song loop point). The stack is kept
+		// under both policies: a walk that does not run the repeats still needs
+		// the nesting, because the 0xFC of a loop that counted 0 is a whole-song
+		// loop point for it too (see the converter's 0xFC below).
+		if (c == 0xD4)
 		{
 			auto after = it;
 			++after;
@@ -909,11 +1006,17 @@ void SeqVm::runTrack(int track)
 			if (after != commands.end() && t.loopStack.size() < kLoopDepthMax)
 			{
 				const uint32_t count = static_cast<uint32_t>(std::clamp<int32_t>(primary, 0, 255));
-				t.loopStack.push_back({ t.reachLog.size(), after->first, count, t.callStack.size() });
+				t.loopStack.push_back({ t.reachLog.size(), after->first, count, t.callStack.size(), here, t.activity });
 			}
 
-			++t.cursor;
-			continue;
+			if (policy.countedRepeats)
+			{
+				++t.cursor;
+				continue;
+			}
+
+			// The converter writes the loop start itself (CC116) and walks on;
+			// the frame above only serves the 0xFC below.
 		}
 
 		if (policy.countedRepeats && c == 0xFC)
@@ -955,6 +1058,69 @@ void SeqVm::runTrack(int track)
 			continue;
 		}
 
+		// The converter's counted loops (countedRepeats false): it does not
+		// unroll one -- the sink hears both commands and the .mid's loop markers
+		// are the reader's to take -- but the loop is still closed on the stack,
+		// so a later 0xFC matches the loop around it as the counting path's
+		// stack would. A loop whose matching 0xD4 counted 0 never ends, so
+		// nothing after that 0xFC on the track runs on hardware unless a jump
+		// inside the loop goes there (most often what follows is the next
+		// entry's code in a shared bank): the track ends at the 0xFC exactly as
+		// at a jump back, after the same offer of a conditional exit, and the
+		// loop point is marked the same way.
+		if (!policy.countedRepeats && c == 0xFC
+			&& !t.loopStack.empty() && t.loopStack.back().depth == t.callStack.size())
+		{
+			const uint32_t start = t.loopStack.back().start;
+			const uint32_t open = t.loopStack.back().open;
+			const size_t mark = t.loopStack.back().mark;
+			const bool idle = (t.activity == t.loopStack.back().activity);
+
+			if (t.loopStack.back().left == 0)
+			{
+				// The 0xFC is reported every time it runs, like any command that
+				// bears no time, whichever way the track goes from here.
+				SeqVmCommand sc{ tick, here, cmd, primary, false, rampTicks(track, cmd) };
+				sink.command(track, sc);
+
+				// A gated exit is offered first, as at a jump back
+				// (LoopBack::EscapeOnce): the loop is the same whole-song loop
+				// point, only spelled with a 0xFC. Only a jump that leaves the
+				// loop is an exit here (see takeEscapeOnce). The frame stays
+				// open when one is taken, as any jump out of a loop leaves it
+				// (a jump pops nothing; not checked on the console): a later
+				// 0xFC with no loop of its own then closes this one, and the
+				// track ends there. Popping it instead would let the walk run
+				// past that 0xFC into whatever follows, which is what this
+				// branch exists to stop.
+				if (policy.loopBack == SeqVmPolicy::LoopBack::EscapeOnce
+					&& takeEscapeOnce(track, t, open, here, it, true))
+				{
+					continue;
+				}
+
+				const auto body = commands.find(start);
+
+				// A whole-song loop point, taken under the track's budget
+				// (SeqVmPolicy::wholeSongLoops): the converter's policy grants
+				// none, so the body has played once and the track ends here.
+				if (takeWholeSongLoop(t, mark))
+				{
+					t.cursor = body;
+					continue;
+				}
+
+				// The span is marked before the stop: a 0xFC names no target of
+				// its own, so the 0xD4's offset travels with the report.
+				sink.countedLoopEnd(track, tick, it, open, idle);
+
+				stopTrack(track, SeqVmStop::LoopBack, it);
+				return;
+			}
+
+			t.loopStack.pop_back();   // the loop's one play in the walk is done
+		}
+
 		// Note-wait toggle.
 		if (c == 0xC7)
 		{
@@ -978,6 +1144,13 @@ void SeqVm::runTrack(int track)
 		// it (or skips it). The cursor never desyncs.
 		SeqVmCommand sc{ tick, here, cmd, primary, false, rampTicks(track, cmd) };
 		sink.command(track, sc);
+
+		// The two loop commands come this way under the converter's policy; they
+		// are the loop, not something its body does.
+		if (c != 0xD4 && c != 0xFC)
+		{
+			++t.activity;
+		}
 
 		++t.cursor;
 	}

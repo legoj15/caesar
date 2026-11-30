@@ -2236,6 +2236,74 @@ def build_velocity_range_to_zero_sequence():
         bytes([0xB3, 1]) + cseq_note(60, 100, 12) + cseq_note(62, 127, 12) + b"\xFF"), labels=[])
 
 
+def build_counted_loop_sequence(count):
+    # A counted loop (0xD4 loop start, 0xFC loop end) round one note, with the
+    # note after the 0xFC that a shared bank's next entry would sit at. A count
+    # of 0 never ends on hardware -- the 0xFC is the track's whole-song loop
+    # point -- so the converter ends the track there (note 60 written 0..12,
+    # note 64 not written, the .mid's first track ending at the 0xFC's tick)
+    # while the loop commands still come out as the EMIDI pair (CC116 carrying
+    # the count, CC117 at the loop end). A finite count is unchanged: the loop
+    # is written once with its markers and the code after it plays.
+    return build_cseq(cseq_padded(
+        bytes([0xD4, count]) + cseq_note(60, 100, 12) + bytes([0xFC])
+        + cseq_note(64, 100, 12) + b"\xFF"), labels=[])
+
+
+def build_counted_loop_gated_jump_sequence(shape):
+    # A loop that never ends (count 0) holding a conditional jump the walk does
+    # not take: variable 0 is set to 0, and the jump is gated on it being 1.
+    # Where the jump goes decides what the converter does with it at the loop end.
+    #
+    # "exit": the jump goes to the code after the 0xFC, which runs to a Fin. That
+    # is the loop's exit, which the console takes once the condition comes true,
+    # so the converter takes it once instead of ending the track: note 60
+    # (0..12) in the loop, then note 64 (12..24) after it, and the track ends at
+    # its Fin.
+    #
+    # "branch": the jump goes to a later command of the same loop (it skips note
+    # 62). That is a branch inside the body, not a way out; the track ends at
+    # the 0xFC with the body written once (60, 62, 65) and note 64, after the
+    # loop, never written.
+    #
+    # "variant": the jump goes past the 0xFC to a second variant of the body
+    # (note 62) that ends in a 0xFC of its own, which closes the same loop: the
+    # sound plays one variant or the other each pass. Not a way out either; the
+    # track ends at the first 0xFC with one variant written (60).
+    setvar = bytes([0xF0, 0x80, 0, 0, 0])
+    compare = bytes([0xF0, 0x90, 0, 0, 1])
+
+    def gated_jump(target):
+        return bytes([0xA2, 0x89, 0, 0, target])
+
+    if shape == "exit":
+        head = setvar + bytes([0xD4, 0]) + cseq_note(60, 100, 12) + compare
+        body = head + gated_jump(len(head) + 5 + 1) + bytes([0xFC])
+    elif shape == "branch":
+        head = setvar + bytes([0xD4, 0]) + cseq_note(60, 100, 12) + compare
+        body = (head + gated_jump(len(head) + 5 + 3) + cseq_note(62, 100, 12)
+                + cseq_note(65, 100, 12) + bytes([0xFC]))
+    else:
+        head = setvar + bytes([0xD4, 0]) + compare
+        body = (head + gated_jump(len(head) + 5 + 3 + 1) + cseq_note(60, 100, 12) + bytes([0xFC])
+                + cseq_note(62, 100, 12) + bytes([0xFC]))
+
+    return build_cseq(cseq_padded(body + cseq_note(64, 100, 12) + bytes([0xFF])), labels=[])
+
+
+def build_counted_loop_idle_sequence():
+    # A track that plays its part (note 60, 0..12) and then waits in a loop that
+    # never ends and holds nothing but a rest: how a track of a song sits out the
+    # rest of it. The track ends at the 0xFC like any count-0 loop (note 64, after
+    # it, is not written) and the loop commands still come out as CC116/CC117, but
+    # the span is not marked: there is nothing in it to repeat, and a second
+    # loopStart/loopEnd pair beside the song's real one makes players loop the
+    # wrong stretch or none.
+    return build_cseq(cseq_padded(
+        cseq_note(60, 100, 12) + bytes([0xD4, 0]) + cseq_rest(12) + bytes([0xFC])
+        + cseq_note(64, 100, 12) + bytes([0xFF])), labels=[])
+
+
 def build_standalone_cbnk_empty():
     # A bank that names no sample needs no wave archive, so ExtractChild converts it.
     return build_cbnk_empty()
@@ -2649,6 +2717,103 @@ def read_midi_events(path):
             else:
                 i += 1
     return [tuple(note) for note in notes], controls
+
+
+def read_midi_track_ends(path):
+    """The end-of-track tick of every MTrk chunk of a .mid, in chunk order.
+
+    The same walk as read_midi_events, kept to the end-of-track meta event: it
+    says where the converter ended a track's timing, which the notes alone do
+    not (a track can stop before its last note would have ended).
+    """
+    return [metas[-1][0] for metas in read_midi_metas(path) if metas and metas[-1][1] == 0x2F]
+
+
+def read_midi_metas(path):
+    """The meta events of every MTrk chunk of a .mid, in chunk order: per chunk a
+    list of (tick, meta type, data bytes), up to and including the end of track."""
+    with open(path, "rb") as handle:
+        data = handle.read()
+
+    def vlq(body, i):
+        value = 0
+        while True:
+            byte = body[i]
+            i += 1
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                return value, i
+
+    chunks, pos = [], 14
+    while pos + 8 <= len(data):
+        tag, length = data[pos:pos + 4], struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        body = data[pos + 8:pos + 8 + length]
+        pos += 8 + length
+        if tag != b"MTrk":
+            continue
+        tick = i = 0
+        running = None
+        metas = []
+        chunks.append(metas)
+        while i < len(body):
+            delta, i = vlq(body, i)
+            tick += delta
+            if body[i] & 0x80:
+                status = body[i]
+                i += 1
+                running = status if status < 0xF0 else None
+            else:
+                status = running
+            if status == 0xFF:
+                meta = body[i]
+                size, i = vlq(body, i + 1)
+                metas.append((tick, meta, bytes(body[i:i + size])))
+                i += size
+                if meta == 0x2F:
+                    break
+            elif status in (0xF0, 0xF7):
+                size, i = vlq(body, i)
+                i += size
+            elif (status & 0xF0) in (0xC0, 0xD0):
+                i += 1
+            else:
+                i += 2
+    return chunks
+
+
+def check_midi_markers(relative, expected):
+    """A check that a written .mid's first track chunk carries exactly the marker
+    meta events (type 6) `expected`, a list of (tick, text): the loopStart/loopEnd
+    pair that marks a whole-song loop span."""
+    def check(out_dir, stem):
+        path = os.path.join(out_dir, relative.format(stem=stem))
+        if not os.path.isfile(path):
+            return "%s was not written" % relative.format(stem=stem)
+        chunks = read_midi_metas(path)
+        if not chunks:
+            return "%s holds no track chunk" % relative.format(stem=stem)
+        got = [(tick, data.decode("latin-1")) for tick, meta, data in chunks[0] if meta == 6]
+        if got != list(expected):
+            return "markers %s, expected %s" % (got, list(expected))
+        return None
+    return check
+
+
+def check_midi_track_end(relative, low, high):
+    """A check that a written .mid's first track chunk ends (its end-of-track
+    meta event) between `low` and `high` ticks: the conversion stopped the
+    track there rather than running on."""
+    def check(out_dir, stem):
+        path = os.path.join(out_dir, relative.format(stem=stem))
+        if not os.path.isfile(path):
+            return "%s was not written" % relative.format(stem=stem)
+        ends = read_midi_track_ends(path)
+        if not ends:
+            return "%s holds no track chunk" % relative.format(stem=stem)
+        if not low <= ends[0] <= high:
+            return "the first track ends at tick %d, expected %d..%d" % (ends[0], low, high)
+        return None
+    return check
 
 
 def check_midi_events(relative, notes, controls=None):
@@ -3127,6 +3292,49 @@ CASES = [
     Case("seq-velocity-range-to-zero", "a loose .bcseq: a velocity range that scales a velocity to 0 leaves that note out and says so",
          build_velocity_range_to_zero_sequence, 0, r"content skipped or approximated", r"ERROR IN",
          ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 62, 1, 12, 24)])),
+    Case("seq-counted-loop-forever", "a loose .bcseq: a counted loop (0xD4) whose count is 0 never ends, so the track ends at its 0xFC and nothing after it is written",
+         lambda: build_counted_loop_sequence(0), 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_both(check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12)],
+                                            {116: [(0, 0, 0)], 117: [(0, 12, 127)]}),
+                          check_midi_track_end("{stem}.mid", 12, 13),
+                          check_midi_markers("{stem}.mid", [(0, "loopStart"), (12, "loopEnd")]))),
+    Case("seq-counted-loop-finite", "a loose .bcseq: a counted loop of a nonzero count is written once with its EMIDI markers and the code after it plays",
+         lambda: build_counted_loop_sequence(2), 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_both(check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12), (0, 64, 100, 12, 24)],
+                                            {116: [(0, 0, 2)], 117: [(0, 12, 127)]}),
+                          check_midi_track_end("{stem}.mid", 24, 25),
+                          check_midi_markers("{stem}.mid", []))),
+    Case("seq-counted-loop-forever-exit", "a loose .bcseq: a conditional jump out of a loop that never ends is its exit, taken once, so the code after the loop is written",
+         lambda: build_counted_loop_gated_jump_sequence("exit"), 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_both(check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12), (0, 64, 100, 12, 24)],
+                                            {116: [(0, 0, 0)], 117: [(0, 12, 127)]}),
+                          check_midi_track_end("{stem}.mid", 24, 25),
+                          check_midi_markers("{stem}.mid", []))),
+    Case("seq-counted-loop-forever-branch", "a loose .bcseq: a conditional jump that stays inside a loop that never ends is not an exit, so the body is written once and the track ends at the 0xFC",
+         lambda: build_counted_loop_gated_jump_sequence("branch"), 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_both(check_midi_events("{stem}.mid",
+                                            [(0, 60, 100, 0, 12), (0, 62, 100, 12, 24), (0, 65, 100, 24, 36)],
+                                            {116: [(0, 0, 0)], 117: [(0, 36, 127)]}),
+                          check_midi_track_end("{stem}.mid", 36, 37),
+                          check_midi_markers("{stem}.mid", [(0, "loopStart"), (36, "loopEnd")]))),
+    Case("seq-counted-loop-forever-variant", "a loose .bcseq: a conditional jump to another variant of the body, which ends in a 0xFC of the same loop, is not an exit, so one variant is written",
+         lambda: build_counted_loop_gated_jump_sequence("variant"), 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_both(check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12)],
+                                            {116: [(0, 0, 0)], 117: [(0, 12, 127)]}),
+                          check_midi_track_end("{stem}.mid", 12, 13),
+                          check_midi_markers("{stem}.mid", [(0, "loopStart"), (12, "loopEnd")]))),
+    Case("seq-counted-loop-forever-idle", "a loose .bcseq: a loop that never ends and holds only a rest ends the track but marks no loop span",
+         build_counted_loop_idle_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_both(check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12)],
+                                            {116: [(0, 12, 0)], 117: [(0, 24, 127)]}),
+                          check_midi_track_end("{stem}.mid", 24, 25),
+                          check_midi_markers("{stem}.mid", []))),
     Case("standalone-cbnk-empty", "a loose .bcbnk that names no sample converts to a .sf2",
          build_standalone_cbnk_empty, 0, r"\S", r"ERROR IN",
          ext=".bcbnk", check=check_written("{stem}.sf2")),

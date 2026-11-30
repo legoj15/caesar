@@ -999,9 +999,13 @@ namespace
 		// waiting for it that would still sound ends here instead.
 		void releaseNotes(int track, uint32_t tick);
 
-		// `track` ended at the whole-song loop closed by the jump at `jump`, at
-		// `tick`: mark the loop span.
-		void wholeSongLoop(int track, uint32_t tick, CseqCmdIt jump);
+		// `track` ended at a whole-song loop point at `tick`: mark the loop span.
+		// `start` is the offset the loop begins at -- the target a jump back
+		// names, or the 0xD4 itself of a counted loop whose count is 0 (its 0xFC
+		// names nothing). Marked only when the routine's record
+		// holds that command's tick; the EMIDI pair a counted loop writes is a
+		// loop marker without the span.
+		void wholeSongLoop(int track, uint32_t tick, uint32_t start);
 
 		// A routine of `track` ended at endTick: fold it into the index's end-tick
 		// maximum.
@@ -1319,15 +1323,20 @@ namespace
 		}
 	}
 
-	void CseqMidiSink::wholeSongLoop(int track, uint32_t tick, CseqCmdIt jump)
+	void CseqMidiSink::wholeSongLoop(int track, uint32_t tick, uint32_t start)
 	{
 		// The format's whole-song loop. A MIDI file cannot loop on
-		// its own, so mark the loop span (target..here) with
+		// its own, so mark the loop span (start..here) with
 		// "loopStart"/"loopEnd"; the VM ends the track instead of
-		// following the jump.
-		uint32_t target = jump->second.Args[0];
+		// following the loop point.
+		const auto began = emit[track].offsetTime.find(start);
 
-		smfInsertMetaText(smf, emit[track].offsetTime[target], track, SMF_META_MARKER, "loopStart");
+		if (began == emit[track].offsetTime.end())
+		{
+			return;
+		}
+
+		smfInsertMetaText(smf, began->second, track, SMF_META_MARKER, "loopStart");
 		smfInsertMetaText(smf, tick, track, SMF_META_MARKER, "loopEnd");
 	}
 
@@ -2425,6 +2434,7 @@ namespace
 		void executed(const SeqVmExec& exec) override { model.executed(exec); sink.executed(exec); }
 		void note(int track, const SeqVmNote& n) override { model.note(track, n); sink.note(track, n); }
 		void command(int track, const SeqVmCommand& c) override { model.command(track, c); sink.command(track, c); }
+		void countedLoopEnd(int track, uint64_t tick, SeqVmCmdIt at, uint32_t start, bool idle) override { model.countedLoopEnd(track, tick, at, start, idle); sink.countedLoopEnd(track, tick, at, start, idle); }
 		bool trackSounding(int track) override { return model.trackSounding(track); }
 
 		void commandDropped(int track, uint64_t tick, uint32_t offset, const CseqCmd& cmd) override
@@ -2536,6 +2546,7 @@ namespace
 		void reached(int track, uint64_t tick, SeqVmCmdIt cmd) override;
 		void executed(const SeqVmExec& exec) override;
 		void diag(int track, uint64_t tick, SeqVmCmdIt cmd, SeqVmDiag kind, int32_t detail) override;
+		void countedLoopEnd(int track, uint64_t tick, SeqVmCmdIt at, uint32_t start, bool idle) override;
 		void stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt cmd) override;
 
 	private:
@@ -2946,6 +2957,22 @@ namespace
 		}
 	}
 
+	// The end of a counted loop whose count is 0 (it never ends), where the VM
+	// ends the track: the same whole-song loop span a jump back marks, with its
+	// start handed over (a 0xFC names no target of its own). A loop whose body
+	// did nothing gets no span: it is a track waiting out the rest of the song,
+	// with nothing in it to repeat, and players that read these markers take a
+	// second pair beside the song's real one badly (one loops from the earliest
+	// start to the latest end, one takes the last pair, one refuses the loop).
+	// The track still ends here.
+	void CseqExportDriver::countedLoopEnd(int track, uint64_t tick, SeqVmCmdIt /*at*/, uint32_t start, bool idle)
+	{
+		if (!idle)
+		{
+			sink.wholeSongLoop(track, static_cast<uint32_t>(tick), start);
+		}
+	}
+
 	void CseqExportDriver::stopped(int track, uint64_t tick, SeqVmStop why, SeqVmCmdIt cmd)
 	{
 		const uint32_t endTick = static_cast<uint32_t>(tick);
@@ -2961,7 +2988,16 @@ namespace
 				break;
 
 			case SeqVmStop::LoopBack:
-				sink.wholeSongLoop(track, endTick, cmd);
+				// A jump back names its own loop target; the 0xFC of a counted
+				// loop that never ends names nothing, and its span was marked as
+				// the loop ended (countedLoopEnd, which the VM hands the 0xD4's
+				// offset to).
+				if (!cmd->second.Extended && (cmd->second.Cmd == 0xFC))
+				{
+					break;
+				}
+
+				sink.wholeSongLoop(track, endTick, static_cast<uint32_t>(cmd->second.Args[0]));
 				break;
 
 			case SeqVmStop::StrayReturn:
