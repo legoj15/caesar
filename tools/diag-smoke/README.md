@@ -309,7 +309,11 @@ gives two group-resident sequences one INFO symbol: a group sequence writes
 claimed the name (the claimed-name suffixing lived in the archive's own sequence pass,
 and `SEQ` is not one of the kinds the group's fallback check knows), so the second
 entry's files replaced the first's; both `.mid` must be written, each starting on its own
-note (`read_first_midi_note`).
+note (`read_first_midi_note`). `direct-seq-case-collision` gives two sequences the
+archive holds itself the symbols `Bgm` and `bgm`: the archive's own pass claimed paths
+by exact string, so on Windows and macOS both wrote one `Bgm.mid`; with case-folded
+claim keys both `.mid` are written on every system (#81). The case catches the old
+behavior only where the file system ignores case (it passed on Linux before the fix).
 `bank-symbol-empty` gives two banks an empty symbol, which used to make the bank's folder
 the archive's own, both banks writing one loose `.bcbnk` and `.sf2`.
 `bank-symbol-reserved-device` (CON, NUL, COM1, aux.x) and `bank-symbol-trailing-dot-space`

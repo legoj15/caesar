@@ -509,9 +509,9 @@ bool Cgrp::Export()
 				// one symbol apart. A symbol can itself spell a suffixed name, so a
 				// name still taken after both suffixes gets _2, _3, ... until free.
 				//
-				// A group's claim is compared folded, as Windows and macOS compare
-				// file names. The archive's own entries keep exact keys; the two
-				// never meet, because a direct sequence sits inside its bank's
+				// Claims are compared folded, as Windows and macOS compare file
+				// names, here and in the archive's own pass. The two never
+				// meet, because a direct sequence sits inside its bank's
 				// folder, one path component deeper than a group's (TypedName keeps
 				// separators out of a record's name).
 				if (ClaimedSeqFiles != nullptr)

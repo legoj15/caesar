@@ -860,6 +860,13 @@ House rules:
 
 ### Fixed
 
+- **Two sequences whose names differ only in the case of their A-Z letters no
+  longer write one `.mid` on Windows and macOS (#81).** An archive holding sequences named, say, `Bgm` and
+  `bgm` wrote both to one file there, the second replacing the first, while Linux
+  kept both; the second is now named apart on every system, as banks and wave
+  archives already were. Output impact: output-identical over the 93-archive
+  corpus (no archive in it has such a pair).
+
 - **A group's files no longer take a name from another kind of record, and two
   group sequences of one symbol no longer write one `.mid` (#72).** A group's
   wave archive could be handed the symbol of a bank record with the same file id

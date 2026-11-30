@@ -1179,7 +1179,8 @@ def build_wave_sound_archive(cwsd, in_group=False, group_repeats=(), extra_files
     return build_wsd_archive([war, bytes(cwsd)] + list(extra_files), [], [0], 1 if sound_file is None else sound_file)
 
 
-def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wars=(), seqs=()):
+def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wars=(), seqs=(),
+                        direct_seqs=()):
     """An archive whose INFO records carry the given symbols, so a name the archive
     format lets a record choose can be chosen: Csar::Parse reads each record's symbol
     index into the STRG table, and every output directory and file is named from it.
@@ -1195,9 +1196,11 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
     living in an extra group (called "G") under the record's file id, as a real
     archive's group-resident banks do; `seqs` are (symbol, commands) pairs, the same
     shape for sequences (a minimal CSEQ of those commands, so the group converts it
-    and writes a .mid); `groups` are (symbol, [(file id, blob)]) pairs,
+    and writes a .mid); `direct_seqs` are (symbol, commands) pairs for sequences the
+    archive holds itself (Csar::Export's own pass converts them, against bank record 0,
+    so pass at least one bank with them); `groups` are (symbol, [(file id, blob)]) pairs,
     each an embedded group. File ids follow the file table: absent wave archives, wave
-    archives, banks, absent banks, sequences, then groups.
+    archives, banks, absent banks, sequences, direct sequences, then groups.
     """
     files = []          # blobs, None for an absent file
     war_records = []
@@ -1242,6 +1245,15 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
         seq_records.append(u32(file_id) + u32(0) + u32(0x7F) + u32(0x2203)
                            + u32(0x44) + u32(0) + u32(symbol_index(symbol)))
         files.append(None)
+
+    # A sequence the archive holds: the record build_archive describes (the bank
+    # reference at 0x44, track mask and start offset zero, bank index 0 at 0x60).
+    for symbol, commands in direct_seqs:
+        record = bytearray(0x64)
+        record[0:28] = (u32(len(files)) + u32(0) + u32(0x7F) + u32(0x2203)
+                        + u32(0x44) + u32(0) + u32(symbol_index(symbol)))
+        seq_records.append(bytes(record))
+        files.append(build_cseq(commands))
 
     group_blobs = [(symbol, build_bcgrp(group_files)[0]) for symbol, group_files in groups]
     if absent_ids:
@@ -1961,6 +1973,15 @@ def build_group_seq_symbol_collision():
     # so the second sequence's files replaced the first's. The claim table is
     # shared with the archive's own pass now, so the second keeps its own files.
     return build_named_archive(seqs=[("S", SEQ_LOW), ("S", SEQ_HIGH)])
+
+
+def build_direct_seq_case_collision():
+    # Csar::Export's own sequence pass claimed output paths by exact string, so two
+    # sequences the archive holds whose symbols differ only in case ("Bgm", "bgm")
+    # wrote one Bgm.mid on Windows and macOS (the second replacing the first) while
+    # Linux kept two. The claim keys are case-folded now, as the other passes' are,
+    # so the second is suffixed apart on every system (#81).
+    return build_named_archive(banks=["B"], direct_seqs=[("Bgm", SEQ_LOW), ("bgm", SEQ_HIGH)])
 
 
 def build_bank_symbol_reserved_device():
@@ -3270,6 +3291,10 @@ CASES = [
          None, 0, r"\S", r"ERROR IN",
          check=check_distinct_mids(2),
          inputs=named_input("group-seq-symbol-collision", build_group_seq_symbol_collision)),
+    Case("direct-seq-case-collision", "two archive sequences whose symbols differ only in case: both .mid are written, each starting on its own note",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_distinct_mids(2),
+         inputs=named_input("direct-seq-case-collision", build_direct_seq_case_collision)),
     Case("bank-symbol-reserved-device", "banks named CON, NUL, COM1 and aux.x are written like any other",
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_contained, check_count(".bcbnk", 4), check_count(".sf2", 4)),

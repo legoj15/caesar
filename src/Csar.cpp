@@ -971,6 +971,9 @@ bool Csar::Export(const string& archiveDir)
 	// which seqFile path each distinct (id, startOffset) pair has claimed so a
 	// later collision can be suffixed apart instead of overwriting what is
 	// already on disk.
+	// Keys are case-folded (FoldedName), as the wave-archive, bank and group
+	// passes fold theirs: two symbols differing only in case (Bgm, bgm) would
+	// otherwise share one file on Windows and macOS while Linux kept both.
 	//
 	// The same table is handed to every group below (Cgrp::ClaimedSeqFiles), so a
 	// group-resident sequence claims its output path against these entries and
@@ -1064,7 +1067,7 @@ bool Csar::Export(const string& archiveDir)
 					string seqName = cseq.FileName;
 					string seqFile = (bankDir / (seqName + ".bcseq")).string();
 
-					auto claimed = claimedSeqFiles.find(seqFile);
+					auto claimed = claimedSeqFiles.find(FoldedName(seqFile));
 
 					if (claimed != claimedSeqFiles.end() && claimed->second != make_pair(cseq.Id, cseq.StartOffset))
 					{
@@ -1073,7 +1076,7 @@ bool Csar::Export(const string& archiveDir)
 						seqName = suffixed.str();
 						seqFile = (bankDir / (seqName + ".bcseq")).string();
 
-						claimed = claimedSeqFiles.find(seqFile);
+						claimed = claimedSeqFiles.find(FoldedName(seqFile));
 
 						if (claimed != claimedSeqFiles.end() && claimed->second != make_pair(cseq.Id, cseq.StartOffset))
 						{
@@ -1085,7 +1088,7 @@ bool Csar::Export(const string& archiveDir)
 							for (int n = 2;; ++n)
 							{
 								seqFile = (bankDir / (seqName + ".bcseq")).string();
-								claimed = claimedSeqFiles.find(seqFile);
+								claimed = claimedSeqFiles.find(FoldedName(seqFile));
 
 								if (claimed == claimedSeqFiles.end() || claimed->second == make_pair(cseq.Id, cseq.StartOffset))
 								{
@@ -1097,17 +1100,17 @@ bool Csar::Export(const string& archiveDir)
 						}
 					}
 
-					claimedSeqFiles[seqFile] = make_pair(cseq.Id, cseq.StartOffset);
+					claimedSeqFiles[FoldedName(seqFile)] = make_pair(cseq.Id, cseq.StartOffset);
 
 					// Track 0 is kept whatever the word says: the sound starts on it,
 					// later SDKs force its bit on, and no corpus sound clears it (the
 					// player does the same; docs/NW4C-disasm-handoff.md, Session 8 Q1).
 					uint32_t seqMask = cseq.AllocateTrackFlags | 1u;
-					auto firstMask = claimedSeqMasks.find(seqFile);
+					auto firstMask = claimedSeqMasks.find(FoldedName(seqFile));
 
 					if (firstMask == claimedSeqMasks.end())
 					{
-						claimedSeqMasks[seqFile] = seqMask;
+						claimedSeqMasks[FoldedName(seqFile)] = seqMask;
 					}
 					else if (firstMask->second != seqMask)
 					{
