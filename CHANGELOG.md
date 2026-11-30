@@ -860,6 +860,18 @@ House rules:
 
 ### Fixed
 
+- **A group's files no longer take a name from another kind of record, and two
+  group sequences of one symbol no longer write one `.mid` (#72).** A group's
+  wave archive could be handed the symbol of a bank record with the same file id
+  and write its `.bcwar` over a wave archive the archive itself named that; a
+  group now reuses a symbol only from a record of the same kind, else the
+  numeric fallback. Group sequences now claim their output names the way the
+  archive's own sequences do, so two of one symbol (or one landing on a name
+  already used) are suffixed apart instead of the second overwriting the first,
+  and a symbol that itself spells a suffixed name can no longer take another
+  sequence's file. Output impact: output-identical over the 93-archive corpus;
+  only a crafted or future archive changes.
+
 - **A drum kit whose keys start above 0 converts (#73).** A kit's key table
   holds its first and last key, a byte each; the converter read the two as one
   big-endian count, which is right only when the first key is 0 (every kit in the

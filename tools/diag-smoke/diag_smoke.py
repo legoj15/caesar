@@ -1179,7 +1179,7 @@ def build_wave_sound_archive(cwsd, in_group=False, group_repeats=(), extra_files
     return build_wsd_archive([war, bytes(cwsd)] + list(extra_files), [], [0], 1 if sound_file is None else sound_file)
 
 
-def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wars=()):
+def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wars=(), seqs=()):
     """An archive whose INFO records carry the given symbols, so a name the archive
     format lets a record choose can be chosen: Csar::Parse reads each record's symbol
     index into the STRG table, and every output directory and file is named from it.
@@ -1193,13 +1193,16 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
     banks of its own (an empty bank, converted to a .sf2); `absent_banks` are symbols
     of bank records whose file is not in the archive's FILE table, the bank itself
     living in an extra group (called "G") under the record's file id, as a real
-    archive's group-resident banks do; `groups` are (symbol, [(file id, blob)]) pairs,
+    archive's group-resident banks do; `seqs` are (symbol, commands) pairs, the same
+    shape for sequences (a minimal CSEQ of those commands, so the group converts it
+    and writes a .mid); `groups` are (symbol, [(file id, blob)]) pairs,
     each an embedded group. File ids follow the file table: absent wave archives, wave
-    archives, banks, absent banks, then groups.
+    archives, banks, absent banks, sequences, then groups.
     """
     files = []          # blobs, None for an absent file
     war_records = []
     bank_records = []
+    seq_records = []
     group_records = []
     symbols = []
 
@@ -1226,9 +1229,25 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
         bank_records.append(u32(len(files)) + u32(0) + u32(0) + u32(0) + u32(symbol_index(symbol)))
         files.append(None)
 
+    # A sequence record whose file is absent: Csar::Parse reads the record's seven
+    # words (the type 0x2203 and the bank-reference offset 0x44 among them) and
+    # reads nothing through the bank reference, because the file is not there, so
+    # no bank tail is needed. The sequence itself lives in the extra group below,
+    # under the record's file id, and Cgrp::Export converts it (Csar's own pass
+    # skips a file it does not hold).
+    seq_group_files = []
+    for symbol, commands in seqs:
+        file_id = len(files)
+        seq_group_files.append((file_id, build_cseq(commands)))
+        seq_records.append(u32(file_id) + u32(0) + u32(0x7F) + u32(0x2203)
+                           + u32(0x44) + u32(0) + u32(symbol_index(symbol)))
+        files.append(None)
+
     group_blobs = [(symbol, build_bcgrp(group_files)[0]) for symbol, group_files in groups]
     if absent_ids:
         group_blobs.append(("G", build_bcgrp([(file_id, build_cbnk_empty()) for file_id in absent_ids])[0]))
+    if seq_group_files:
+        group_blobs.append(("G", build_bcgrp(seq_group_files)[0]))
 
     for symbol, blob in group_blobs:
         group_records.append(u32(len(files)) + u32(0x1) + u32(symbol_index(symbol)))
@@ -1275,6 +1294,8 @@ def build_named_archive(wars=(), banks=(), absent_banks=(), groups=(), absent_wa
         tables[INFO_CWAR_ID] = info_table(0x2207, war_records)
     if bank_records:
         tables[INFO_CBNK_ID] = info_table(0x2206, bank_records)
+    if seq_records:
+        tables[INFO_CSEQ_ID] = info_table(0x2200, seq_records)
     if group_records:
         tables[INFO_CGRP_ID] = info_table(0x2208, group_records)
     tables[INFO_FILE_ID] = info_table(0x220A, file_records)
@@ -1905,6 +1926,41 @@ def build_group_warc_symbol_collision():
         absent_wars=["W"], wars=[("W", FIRST_SAMPLES)],
         groups=[("G", [(0, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])],
     )
+
+
+def build_group_warc_takes_bank_symbol():
+    # Cgrp::Export's nameFor, the kind half of the lookup: a bank record of file
+    # id 1 carries the symbol "X" and a group holds a wave archive under that same
+    # file id, while the direct wave archive of symbol "X" is file 0. The name
+    # table Csar hands a group was keyed by file id alone and the bank table is
+    # filled after the wave-archive one, so the group's wave archive was handed
+    # the bank's "X" and wrote X/X.bcwar over the direct wave archive's. Keyed by
+    # kind, the group finds no WARC record for the id, falls back to WARC_1, and
+    # both wave archives survive (the group-resident bank of the second group
+    # still takes "X", the name its own kind's record chose).
+    return build_named_archive(
+        wars=[("X", FIRST_SAMPLES)],
+        absent_banks=["X"],
+        groups=[("G", [(1, build_bcwar([build_cwav_pcm8(samples=SECOND_SAMPLES)]))])],
+    )
+
+
+# The commands of the two group sequences below: the same shape (two notes, a
+# rest, a Fin) whose FIRST notes differ, key 60 against key 64, so the two .mid
+# files they convert to are told apart by read_first_midi_note.
+SEQ_LOW = bytes([0x3C, 0x64, 0x18, 0x3E, 0x64, 0x18, 0x80, 0x18, 0xFF])
+SEQ_HIGH = bytes([0x40, 0x64, 0x18, 0x41, 0x64, 0x18, 0x80, 0x18, 0xFF])
+
+
+def build_group_seq_symbol_collision():
+    # Cgrp::Export's sequence path: two group-resident sequences whose INFO
+    # records share the symbol "S". A group sequence writes <name>.bcseq straight
+    # into the archive's folder and its .mid beside it, and nothing claimed the
+    # name -- the claimed-name suffixing lived in Csar::Export's own sequence
+    # pass, and SEQ is not one of the kinds the group's fallback check knows --
+    # so the second sequence's files replaced the first's. The claim table is
+    # shared with the archive's own pass now, so the second keeps its own files.
+    return build_named_archive(seqs=[("S", SEQ_LOW), ("S", SEQ_HIGH)])
 
 
 def build_bank_symbol_reserved_device():
@@ -2601,6 +2657,29 @@ def check_waves(*samples):
     return check
 
 
+def check_distinct_mids(count):
+    """A check that the archive's folder holds `count` .mid files that each start on
+    a note, no two the same: a group-resident sequence's .mid is named from its INFO
+    record's symbol, so two records of one symbol must still write two files."""
+    def check(out_dir, stem):
+        mids = []
+        for root, _, names in os.walk(os.path.join(out_dir, stem)):
+            mids += [os.path.join(root, name) for name in names if name.lower().endswith(".mid")]
+        if len(mids) != count:
+            return "%d .mid file(s) written, %d expected" % (len(mids), count)
+
+        notes = [read_first_midi_note(path) for path in mids]
+
+        if None in notes:
+            return "a .mid file holds no note"
+
+        if len(set(notes)) != count:
+            return "the first notes are not distinct (%s), so one entry replaced the other" % ", ".join(
+                str(note) for note in sorted(notes))
+        return None
+    return check
+
+
 # ---------------------------------------------------------------------------
 # The fixture table. `marker` is a regex searched in stdout + stderr; `forbid`
 # (control only) must NOT appear. Markers are the family markers the code
@@ -2876,6 +2955,14 @@ CASES = [
          None, 0, r"\S", r"ERROR IN",
          check=check_waves(FIRST_SAMPLES, SECOND_SAMPLES),
          inputs=named_input("group-warc-symbol-collision", build_group_warc_symbol_collision)),
+    Case("group-warc-takes-bank-symbol", "a bank record's symbol must not name a group's wave archive of the same file id: both wave archives survive",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_both(check_count(".bcwar", 2), check_waves(FIRST_SAMPLES, SECOND_SAMPLES)),
+         inputs=named_input("group-warc-takes-bank-symbol", build_group_warc_takes_bank_symbol)),
+    Case("group-seq-symbol-collision", "two group sequences of one symbol: both .mid are written, each starting on its own note",
+         None, 0, r"\S", r"ERROR IN",
+         check=check_distinct_mids(2),
+         inputs=named_input("group-seq-symbol-collision", build_group_seq_symbol_collision)),
     Case("bank-symbol-reserved-device", "banks named CON, NUL, COM1 and aux.x are written like any other",
          None, 0, r"\S", r"ERROR IN",
          check=check_both(check_contained, check_count(".bcbnk", 4), check_count(".sf2", 4)),

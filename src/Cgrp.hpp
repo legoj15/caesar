@@ -11,6 +11,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct ParseContext;
@@ -65,12 +66,16 @@ struct Cgrp
 	// wave sound file (a lone group built only to be parsed has none).
 	CwsdSet* WaveSounds = nullptr;
 
-	// File id -> the symbol name the CSAR level gave that file. A group-resident
+	// (kind, file id) -> the symbol name the CSAR level gave that KIND's record
+	// for that file (Csar::NamesByKindAndId). A group-resident
 	// bank/wave-archive/sequence carries only a numeric id in the group's own file
 	// table, but the CSAR INFO section names it (and, for banks, leaves an empty
-	// symbol-named directory). Looking the id up here lets the group extract into
-	// that name instead of a numeric duplicate.
-	std::map<int, std::string> NamesFromCsar;
+	// symbol-named directory). Looking the (kind, id) pair up here lets the group
+	// extract into that name instead of a numeric duplicate -- and only for the
+	// kind it asks by, so a bank record's symbol never names a group's wave
+	// archive (the three record tables number their files independently, and an
+	// id can carry a record of each at once).
+	std::map<std::pair<std::string, uint32_t>, std::string> NamesFromCsar;
 
 	// The archive's settled names of each kind a numeric fallback can collide
 	// with ("WARC", "BANK"), folded (Csar::NamesTakenByKind, the UniqueNames
@@ -82,6 +87,18 @@ struct Cgrp
 	std::map<std::string, std::set<std::string>>* NamesTakenByKind = nullptr;
 	// Fallback names already handed out, by "<type>:<id>" (Csar::FallbackNames).
 	std::map<std::string, std::string>* FallbackNames = nullptr;
+
+	// The output paths already claimed by a sequence, and the (file id, start
+	// offset) that claimed each (Csar::Export's claimedSeqFiles, shared with the
+	// archive's own sequence pass so both halves of one extraction agree). A
+	// group-resident sequence writes <name>.bcseq straight into the archive's
+	// folder, and two of one symbol (or one whose symbol lands on a name the
+	// archive's own pass used) composed one path, the later write clobbering the
+	// earlier; a group now claims its path here and is suffixed apart on a
+	// collision with a different (id, offset), exactly as a direct entry is.
+	// Null for a group with no archive above it (Standalone.hpp), whose folder
+	// nothing else writes into.
+	std::map<std::string, std::pair<uint32_t, uint32_t>>* ClaimedSeqFiles = nullptr;
 	Options Opts;
 
 	// True when the group is a file converted on its own rather than a member of
@@ -128,7 +145,7 @@ struct Cgrp
 	// never frees it. The group's own children (Cbnk/Cseq borrow spans into this
 	// Data, i.e. windows into Csar::Data; the group-resident Cwar copies) are all
 	// freed before this borrowed Data would notionally end, so the chain is safe.
-	Cgrp(const std::string& fileName, uint8_t* data, std::streamoff length, WarTable* cwars, const std::map<int, bool>& cseqsFromCsar, const std::map<int, std::string>& namesFromCsar, const Options& opts, ParseContext& ctx);
+	Cgrp(const std::string& fileName, uint8_t* data, std::streamoff length, WarTable* cwars, const std::map<int, bool>& cseqsFromCsar, const std::map<std::pair<std::string, uint32_t>, std::string>& namesFromCsar, const Options& opts, ParseContext& ctx);
 	~Cgrp();
 
 	// Parse the CGRP/INFO headers and the file table into the model. No file

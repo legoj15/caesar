@@ -10,6 +10,7 @@
 #include <map>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct ParseContext;
@@ -244,20 +245,28 @@ struct Csar
 	std::vector<CsarCseq> CseqRecords;
 	std::vector<CsarCgrp> CgrpRecords;
 
-	// File id -> the (type-prefixed) symbol name resolved at this level, for every
-	// wave-archive/bank/sequence the INFO section enumerates. When a file's data
-	// actually lives in a group, this level still names it (banks even get an empty
-	// symbol-named directory), but the group's own file table carries only the
-	// numeric id -- so this map is handed to Cgrp to carry the name across that
-	// boundary and avoid a numeric-named duplicate.
-	std::map<int, std::string> NamesById;
+	// (kind, file id) -> the (type-prefixed) symbol name that KIND's record
+	// resolved to at this level, for every wave-archive/bank/sequence the INFO
+	// section enumerates. The kind is half the key because the three record
+	// tables number their files independently: a bank record and a wave-archive
+	// record can name the same file id, and a group asking after a wave archive
+	// of that id must not be handed the bank's symbol (or the sequence's). When
+	// a file's data actually lives in a group, this level still names it (banks
+	// even get an empty symbol-named directory), but the group's own file table
+	// carries only the numeric id -- so this map is handed to Cgrp to carry the
+	// name across that boundary and avoid a numeric-named duplicate, and Cgrp
+	// reuses an entry only for the kind it asks by.
+	std::map<std::pair<std::string, uint32_t>, std::string> NamesByKindAndId;
 
 	// The names UniqueNames settled on for each kind a group can name a file of
 	// ("WARC", "BANK"), ASCII-case-folded as that pass compares. A group-resident
 	// file the INFO section does not enumerate is named by the numeric fallback
 	// TypedName(id), which never took part in the pass and so can be a name the
 	// pass settled on for a record of the same kind; Cgrp suffixes such a fallback
-	// apart against this table (see Cgrp::NamesTakenByKind).
+	// apart against this table (see Cgrp::NamesTakenByKind). Sequences are not a
+	// kind here: they never went through UniqueNames, so a group's sequence is
+	// kept apart by the claim table Export shares with them instead
+	// (Cgrp::ClaimedSeqFiles).
 	std::map<std::string, std::set<std::string>> NamesTakenByKind;
 	// The fallback name each group-resident file without a record was given
 	// ("WARC:<id>" -> name), so two groups holding one such file agree on it and

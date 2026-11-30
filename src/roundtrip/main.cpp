@@ -272,7 +272,7 @@ namespace
 				CoutSilencer hush;
 				WarTable noCwars;
 				map<int, bool> noSeqs;
-				map<int, string> noNames;
+				map<pair<string, uint32_t>, string> noNames;
 				Cgrp group("<scan-group>", blob, len, &noCwars, noSeqs, noNames, csar.Opts, csar.Ctx);
 
 				if (!group.Parse())
@@ -465,7 +465,7 @@ namespace
 			CoutSilencer hush;
 			WarTable noCwars;
 			map<int, bool> noSeqs;
-			map<int, string> noNames;
+			map<pair<string, uint32_t>, string> noNames;
 			Options opts;
 			Cgrp group("<roundtrip-grp>", data, length, &noCwars, noSeqs, noNames, opts, ctx);
 			if (!group.Parse() || !group.RetainSpans())
@@ -1378,7 +1378,7 @@ namespace
 					CoutSilencer hush;
 					WarTable noCwars;
 					map<int, bool> noSeqs;
-					map<int, string> noNames;
+					map<pair<string, uint32_t>, string> noNames;
 					Cgrp group("<scan-group>", blob, grpLen, &noCwars, noSeqs, noNames, csar.Opts, csar.Ctx);
 					if (!group.Parse())
 					{

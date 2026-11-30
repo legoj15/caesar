@@ -246,7 +246,8 @@ an exit 0 still wrote the rest.
 
 The `*-symbol-*` fixtures (except `bank-symbol-index-out-of-range`) and `warc-fallback-collision` use a sixth base, built by `build_named_archive`: an archive
 whose INFO records carry symbols the fixture picks (wave archives of different waves, empty
-banks, a bank record whose file lives in an extra group, groups), each record with its own
+banks, a bank record whose file lives in an extra group, a sequence record whose file lives
+in an extra group, groups), each record with its own
 file id. They check the one thing the output names must do whatever the symbols are: every
 record's output is written, inside the archive's folder. The checks count files and decode
 waves; they never look at what a file is called. `warc-symbol-dotdot`,
@@ -264,6 +265,19 @@ group's later write replaced the archive's `.bcwar` (both must survive). Its cou
 `group-warc-symbol-collision` gives a group-held wave archive (no file of its own in the
 archive's FILE table) and a direct one the same symbol: the group still writes its wave
 archive, so both must take part in the collision pass and both sets of waves survive.
+`group-warc-takes-bank-symbol` (#72) gives a bank record and a direct wave archive the
+same symbol and puts a wave archive in a group under the bank's file id: the name table a
+group names its files from was keyed by file id alone and was filled bank over wave
+archive, so the group's wave archive took the bank's symbol and its later write replaced
+the direct wave archive's `.bcwar` (both wave sets must survive — the group's under its
+numeric fallback, while the group-resident bank of the other group keeps the bank's
+symbol, which is the name its own kind's record chose). `group-seq-symbol-collision`
+gives two group-resident sequences one INFO symbol: a group sequence writes
+`<name>.bcseq` straight into the archive's folder and its `.mid` beside it, and nothing
+claimed the name (the claimed-name suffixing lived in the archive's own sequence pass,
+and `SEQ` is not one of the kinds the group's fallback check knows), so the second
+entry's files replaced the first's; both `.mid` must be written, each starting on its own
+note (`read_first_midi_note`).
 `bank-symbol-empty` gives two banks an empty symbol, which used to make the bank's folder
 the archive's own, both banks writing one loose `.bcbnk` and `.sf2`.
 `bank-symbol-reserved-device` (CON, NUL, COM1, aux.x) and `bank-symbol-trailing-dot-space`

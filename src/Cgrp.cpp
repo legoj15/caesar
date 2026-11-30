@@ -17,7 +17,7 @@
 using namespace std;
 using namespace filesystem;
 
-Cgrp::Cgrp(const string& fileName, uint8_t* data, streamoff length, WarTable* cwars, const map<int, bool>& cseqsFromCsar, const map<int, string>& namesFromCsar, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Cwars(cwars), CseqsFromCsar(cseqsFromCsar), NamesFromCsar(namesFromCsar), Opts(opts)
+Cgrp::Cgrp(const string& fileName, uint8_t* data, streamoff length, WarTable* cwars, const map<int, bool>& cseqsFromCsar, const map<pair<string, uint32_t>, string>& namesFromCsar, const Options& opts, ParseContext& ctx) : Ctx(ctx), FileName(fileName), Cwars(cwars), CseqsFromCsar(cseqsFromCsar), NamesFromCsar(namesFromCsar), Opts(opts)
 {
 	Length = length;
 
@@ -317,9 +317,13 @@ bool Cgrp::Export()
 	// directory at this level. Prefer that CSAR name so the extraction fills the
 	// empty directory instead of creating a numeric duplicate beside it; fall back
 	// to the numeric type-prefixed name for anything the CSAR did not enumerate.
+	// The lookup is by (type, id), never id alone: the wave-archive, bank and
+	// sequence tables number their files independently, so a bank record of this
+	// id holding symbol 'X' must not name this group's wave archive (which would
+	// write X/X.bcwar over a direct wave archive the archive itself named X).
 	auto nameFor = [&](uint32_t id, const string& type) -> string
 	{
-		auto it = NamesFromCsar.find(id);
+		auto it = NamesFromCsar.find(make_pair(type, id));
 
 		if (it != NamesFromCsar.end() && !it->second.empty())
 		{
@@ -491,6 +495,63 @@ bool Cgrp::Export()
 				Ctx.CheckBounds(pos, cseqLength);
 
 				string seqFile = (baseDir / (name + ".bcseq")).string();
+
+				// Claim the path against the same table the archive's own
+				// sequence pass uses: a group sequence writes straight into the
+				// archive's folder, so two of one symbol (their INFO records can
+				// share one, and SEQ is not one of the kinds the fallback check
+				// above knows) composed one path and the later write clobbered
+				// the earlier's .bcseq and .mid. The first claimant keeps the bare
+				// name, and the same file id met again (two groups holding one
+				// file) keeps it too; a different (id, offset) is suffixed apart as
+				// a direct entry is. A group converts from the top of its data, so
+				// the offset half of that suffix is 0 and the file id tells two of
+				// one symbol apart. A symbol can itself spell a suffixed name, so a
+				// name still taken after both suffixes gets _2, _3, ... until free.
+				//
+				// A group's claim is compared folded, as Windows and macOS compare
+				// file names. The archive's own entries keep exact keys; the two
+				// never meet, because a direct sequence sits inside its bank's
+				// folder, one path component deeper than a group's (TypedName keeps
+				// separators out of a record's name).
+				if (ClaimedSeqFiles != nullptr)
+				{
+					string claimKey = FoldedName(seqFile);
+
+					auto claimed = ClaimedSeqFiles->find(claimKey);
+
+					if (claimed != ClaimedSeqFiles->end() && claimed->second != make_pair(Files[i].Id, 0u))
+					{
+						name += "_0x0";
+						seqFile = (baseDir / (name + ".bcseq")).string();
+						claimKey = FoldedName(seqFile);
+
+						claimed = ClaimedSeqFiles->find(claimKey);
+
+						if (claimed != ClaimedSeqFiles->end() && claimed->second != make_pair(Files[i].Id, 0u))
+						{
+							name += "_" + to_string(Files[i].Id);
+							string stem = name;
+
+							for (int n = 2;; ++n)
+							{
+								seqFile = (baseDir / (name + ".bcseq")).string();
+								claimKey = FoldedName(seqFile);
+								claimed = ClaimedSeqFiles->find(claimKey);
+
+								if (claimed == ClaimedSeqFiles->end() || claimed->second == make_pair(Files[i].Id, 0u))
+								{
+									break;
+								}
+
+								name = stem + "_" + to_string(n);
+							}
+						}
+					}
+
+					(*ClaimedSeqFiles)[claimKey] = make_pair(Files[i].Id, 0u);
+				}
+
 				WriteFileBytes(seqFile, pos, cseqLength);
 
 				// The .bcseq was just written from [pos, pos + cseqLength) into this

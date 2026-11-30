@@ -450,7 +450,7 @@ bool ExtractChild(ChildKind kind, const string& fileName, const Options& opts, P
 			// order, no sequences already converted.
 			OwnedWarTable wars;
 			map<int, bool> cseqsFromCsar;
-			map<int, string> namesFromCsar;
+			map<pair<string, uint32_t>, string> namesFromCsar;
 
 			Cgrp group(childName(groupDir, ".bcgrp"), bytes.data(), length, &wars.Table, cseqsFromCsar, namesFromCsar, opts, ctx);
 			group.Standalone = true;

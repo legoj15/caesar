@@ -467,7 +467,7 @@ bool Csar::Parse()
 
 	for (const CsarCwar& cwar : CwarRecords)
 	{
-		NamesById[cwar.Id] = cwar.FileName;
+		NamesByKindAndId[{ "WARC", cwar.Id }] = cwar.FileName;
 
 		// The kind's settled names, for the groups' numeric fallbacks (see
 		// NamesTakenByKind): every record may be written, directly or by the group
@@ -523,7 +523,7 @@ bool Csar::Parse()
 
 	for (const CsarCbnk& cbnk : CbnkRecords)
 	{
-		NamesById[cbnk.Id] = cbnk.FileName;
+		NamesByKindAndId[{ "BANK", cbnk.Id }] = cbnk.FileName;
 
 		// The kind's settled names for the groups' numeric fallbacks, as above.
 		NamesTakenByKind["BANK"].insert(FoldedName(cbnk.FileName));
@@ -571,7 +571,7 @@ bool Csar::Parse()
 
 		cseq.FileName = TypedName(cseqSymbol, "SEQ");
 
-		NamesById[cseq.Id] = cseq.FileName;
+		NamesByKindAndId[{ "SEQ", cseq.Id }] = cseq.FileName;
 
 		// The skip warning (external stream / CWSD) points here: the type field,
 		// pos - 16 from just after the symbol lookup. Store it span-relative so
@@ -971,6 +971,12 @@ bool Csar::Export(const string& archiveDir)
 	// which seqFile path each distinct (id, startOffset) pair has claimed so a
 	// later collision can be suffixed apart instead of overwriting what is
 	// already on disk.
+	//
+	// The same table is handed to every group below (Cgrp::ClaimedSeqFiles), so a
+	// group-resident sequence claims its output path against these entries and
+	// against the other groups': two of one symbol no longer write one file. The
+	// direct pass has run its course by then, so an archive-named sequence always
+	// keeps the bare name and a group's collision is the one suffixed.
 	map<string, pair<uint32_t, uint32_t>> claimedSeqFiles;
 
 	// The track mask each claimed path was converted with. The mask is part of
@@ -1045,15 +1051,16 @@ bool Csar::Export(const string& archiveDir)
 					// start offset (lowercase hex) so it keeps its own .bcseq/.mid
 					// rather than overwriting the earlier one. If even that collides
 					// (same name and start offset but a different file id), fall back to
-					// the id -- the (name, startOffset, id) triple is unique per distinct
-					// entry, so this always resolves. A repeat of the same (id,
+					// the id, then to _2, _3, ... until the name is free (see below). A
+					// repeat of the same (id,
 					// startOffset) is an exact-duplicate INFO entry and is left to
 					// rewrite identical bytes over the same path, exactly as before.
 					// The suffix is local to this path composition: cseq.FileName and
-					// NamesById[id] keep the bare name, so group naming (Cgrp reads
-					// NamesById) and log/display uses are unaffected. The suffixed
-					// basename does surface in this entry's own per-file notices, which
-					// is what tells the collision siblings apart.
+					// the SEQ entry NamesByKindAndId holds for this id keep the bare
+					// name, so group naming (Cgrp reads that entry) and log/display
+					// uses are unaffected. The suffixed basename does surface in this
+					// entry's own per-file notices, which is what tells the collision
+					// siblings apart.
 					string seqName = cseq.FileName;
 					string seqFile = (bankDir / (seqName + ".bcseq")).string();
 
@@ -1070,8 +1077,23 @@ bool Csar::Export(const string& archiveDir)
 
 						if (claimed != claimedSeqFiles.end() && claimed->second != make_pair(cseq.Id, cseq.StartOffset))
 						{
+							// A symbol can itself spell a suffixed name, so a name
+							// still taken here gets _2, _3, ... until it is free.
 							seqName += "_" + to_string(cseq.Id);
-							seqFile = (bankDir / (seqName + ".bcseq")).string();
+							string stem = seqName;
+
+							for (int n = 2;; ++n)
+							{
+								seqFile = (bankDir / (seqName + ".bcseq")).string();
+								claimed = claimedSeqFiles.find(seqFile);
+
+								if (claimed == claimedSeqFiles.end() || claimed->second == make_pair(cseq.Id, cseq.StartOffset))
+								{
+									break;
+								}
+
+								seqName = stem + "_" + to_string(n);
+							}
 						}
 					}
 
@@ -1161,10 +1183,11 @@ bool Csar::Export(const string& archiveDir)
 			// file. This Cgrp is a stack local, extracted and destroyed here while
 			// Csar::Data is alive, so borrowing is safe -- and the spans it hands
 			// its own Cbnk/Cseq children are windows into this same Csar::Data.
-			Cgrp group(grpFile, pos, cgrpLength, &Cwars, CseqsFromCsar, NamesById, Opts, Ctx);
+			Cgrp group(grpFile, pos, cgrpLength, &Cwars, CseqsFromCsar, NamesByKindAndId, Opts, Ctx);
 			group.WaveSounds = &WaveSounds;
 			group.NamesTakenByKind = &NamesTakenByKind;
 			group.FallbackNames = &FallbackNames;
+			group.ClaimedSeqFiles = &claimedSeqFiles;
 
 			// Parse the group's model, then run its child-dump/recurse walk, back to
 			// back (mirrors the other children): the two-loop deferral inside the
