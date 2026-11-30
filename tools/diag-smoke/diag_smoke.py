@@ -2060,6 +2060,161 @@ def build_standalone_cseq_label_refused():
     return build_cseq(labels=[("A" * 300, 0)])
 
 
+def cseq_note(key, velocity, length):
+    # A note command: the key, a velocity byte and a one-byte variable-length length.
+    assert length < 0x80
+    return bytes([key, velocity, length])
+
+
+def cseq_rest(ticks):
+    assert ticks < 0x80
+    return bytes([0x80, ticks])
+
+
+def cseq_padded(commands):
+    # build_cseq wants a multiple of three bytes; extra Fins after the real one are
+    # parsed and never reached.
+    return commands + b"\xFF" * (-len(commands) % 3)
+
+
+def build_velocity_range_sequence():
+    # Velocity range (0xB3) scales each later note-on velocity by range/127 (the
+    # engine's SeqTrack NoteOn): a range of 64 takes 100 to 50 and 127 to 64, and
+    # 127 puts the next note back as written. One note comes before the command.
+    return build_cseq(cseq_padded(
+        cseq_note(58, 100, 12) + bytes([0xB3, 64])
+        + cseq_note(60, 100, 12) + cseq_note(62, 127, 12)
+        + bytes([0xB3, 127]) + cseq_note(65, 100, 12) + b"\xFF"), labels=[])
+
+
+def build_mute_sequence(mode):
+    # Track mute (0xDD) with the track's note-wait off, so a note goes on sounding
+    # while the track moves on. A (key 60) starts at tick 0 and is written to 48;
+    # the mute command with `mode` runs at tick 12, then B (62, ticks 12..36); the
+    # unmute at 24 and C (64, 24..48) and D (66, 24..84) after it; the Fin at 54.
+    return build_cseq(cseq_padded(
+        bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(12)
+        + bytes([0xDD, mode]) + cseq_note(62, 100, 24) + cseq_rest(12)
+        + bytes([0xDD, 0]) + cseq_note(64, 100, 24) + cseq_note(66, 100, 60) + cseq_rest(30)
+        + b"\xFF"), labels=[])
+
+
+def build_mute_release_tie_sequence():
+    # A tie region's one voice is a sounding note too: the tie (0xC8) holds key 60
+    # from tick 0, the track waits out its length (24), and the mute with mode 2
+    # (release) at tick 24 ends the voice there, 24 ticks before the Fin.
+    return build_cseq(cseq_padded(
+        bytes([0xC8, 1]) + cseq_note(60, 100, 24) + bytes([0xDD, 2])
+        + cseq_rest(24) + b"\xFF"), labels=[])
+
+
+def build_mute_stop_after_release_sequence():
+    # Mute mode 3 stops only the channels still on the track's channel list, and
+    # mode 2 empties that list. So: A (key 60, ticks 0..48) is released by mode 2 at
+    # tick 12; mode 3 at tick 20 has nothing on the list, so the console leaves the
+    # release tail alone and no All Sound Off is written; the unmute at 20 and a new
+    # note B (62) start a voice, and mode 3 at tick 30 stops it: All Sound Off then.
+    return build_cseq(cseq_padded(
+        bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(12)
+        + bytes([0xDD, 2]) + cseq_rest(8)
+        + bytes([0xDD, 3, 0xDD, 0]) + cseq_note(62, 100, 48) + cseq_rest(10)
+        + bytes([0xDD, 3]) + cseq_rest(4) + b"\xFF"), labels=[])
+
+
+def build_mute_stop_after_detach_sequence():
+    # A tie edge (0xC8) and mono on (0xB2) release the track's notes and empty its
+    # channel list, so mode 3 after either finds nothing to stop and writes no All
+    # Sound Off. A (key 60) starts at 0 and the tie edge at 6 releases it (it is
+    # written 0..6), mode 3 at 12; B (62) starts at 12 and mono on at 18 releases it
+    # (12..18), mode 3 at 24.
+    return build_cseq(cseq_padded(
+        bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(6)
+        + bytes([0xC8, 0]) + cseq_rest(6)
+        + bytes([0xDD, 3, 0xDD, 0]) + cseq_note(62, 100, 48) + cseq_rest(6)
+        + bytes([0xB2, 1]) + cseq_rest(6)
+        + bytes([0xDD, 3]) + cseq_rest(4) + b"\xFF"), labels=[])
+
+
+def build_release_at_tie_edge_sequence():
+    # Both edges of the tie command (0xC8) release every note the track is sounding,
+    # and so does a command that changes nothing (a tie off while it is already off).
+    # A (key 60, written to 48) is released by the tie on at tick 12; B (62, written
+    # to 66) starts at 18, after the tie off, and is released by a second tie off at
+    # tick 24.
+    return build_cseq(cseq_padded(
+        bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(12)
+        + bytes([0xC8, 1]) + cseq_rest(6)
+        + bytes([0xC8, 0]) + cseq_note(62, 100, 48) + cseq_rest(6)
+        + bytes([0xC8, 0]) + cseq_rest(4) + b"\xFF"), labels=[])
+
+
+def build_release_at_mono_on_sequence():
+    # Mono on (0xB2) releases every note the track is sounding; mono off releases
+    # nothing. A (key 60, written to 48) is released by mono on at tick 12; B (62,
+    # ticks 18..48) is left alone by mono off at tick 24 and ends at 48 by its own
+    # length.
+    return build_cseq(cseq_padded(
+        bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(12)
+        + bytes([0xB2, 1]) + cseq_rest(6)
+        + bytes([0xB2, 0]) + cseq_note(62, 100, 30) + cseq_rest(6)
+        + bytes([0xB2, 0]) + cseq_rest(30) + b"\xFF"), labels=[])
+
+
+def build_release_at_mono_on_tie_sequence():
+    # Mono on closes a held tie like any release: the tie holds key 60 from tick 0,
+    # the track waits out its length (24), mono on at tick 24 ends the voice there,
+    # 24 ticks before the Fin.
+    return build_cseq(cseq_padded(
+        bytes([0xC8, 1]) + cseq_note(60, 100, 24) + bytes([0xB2, 1])
+        + cseq_rest(24) + b"\xFF"), labels=[])
+
+
+def build_tie_velocity_range_sequence():
+    # A velocity range that changes under a tie does not split it: the player's tie
+    # ignores velocity, so the second note (same key, same velocity as written)
+    # continues the one segment, written with the velocity its first note got.
+    return build_cseq(cseq_padded(
+        bytes([0xC8, 1]) + cseq_note(60, 100, 12) + bytes([0xB3, 64])
+        + cseq_note(60, 100, 12) + b"\xFF"), labels=[])
+
+
+def build_fin_release_sequence():
+    # Note-wait off: the note is not waited for, so it is still sounding when its
+    # track reaches Fin at tick 12, where the console releases it.
+    return build_cseq(cseq_padded(
+        bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(12) + b"\xFF"), labels=[])
+
+
+def build_envelope_reset_sequence():
+    # The envelope reset (0xFB) at tick 12 sends a controller back to 64, the value
+    # that means the instrument's own envelope, when its override had put the
+    # controller somewhere else. The wire value is (arg / 2) + 64, so the argument
+    # does not say: attack (0xD0 -> CC73) with an argument of 64 sits at 96 and is
+    # reset; decay (0xD1 -> CC75) with an argument of 0 sits at 64 already and is
+    # not sent again; release (0xD3 -> CC72) with 16 sits at 72 and is reset.
+    return build_cseq(cseq_padded(
+        bytes([0xD0, 64, 0xD1, 0, 0xD3, 16]) + cseq_note(60, 100, 12) + b"\xFB"
+        + cseq_note(62, 100, 12) + b"\xFF"), labels=[])
+
+
+def build_mute_stop_track9_sequence():
+    # Track 9 is moved off the GM drum channel, to the first channel no track of the
+    # entry uses (1, with only tracks 0 and 9 in use), so its notes and its All Sound
+    # Off (mute mode 3 at tick 12) belong on channel 1, not on 9 and not on 0. Track
+    # 0 opens track 9 (whose commands start at offset 6) and ends.
+    track0 = bytes([0x88, 9, 0, 0, 6]) + b"\xFF"
+    track9 = (bytes([0xC7, 0]) + cseq_note(60, 100, 48) + cseq_rest(12)
+              + bytes([0xDD, 3]) + cseq_rest(4) + b"\xFF")
+    return build_cseq(cseq_padded(track0 + track9), labels=[])
+
+
+def build_velocity_range_to_zero_sequence():
+    # A range of 1 takes velocity 100 to 0, which MIDI cannot write as a note (a
+    # note-on of velocity 0 is a note-off); 127 takes it to 1, which is written.
+    return build_cseq(cseq_padded(
+        bytes([0xB3, 1]) + cseq_note(60, 100, 12) + cseq_note(62, 127, 12) + b"\xFF"), labels=[])
+
+
 def build_standalone_cbnk_empty():
     # A bank that names no sample needs no wave archive, so ExtractChild converts it.
     return build_cbnk_empty()
@@ -2404,6 +2559,100 @@ def read_midi_program_changes(path):
     return changes
 
 
+def read_midi_events(path):
+    """The notes and controls of a .mid: (notes, controls).
+
+    notes is a list of (SMF track, channel, key, velocity, start tick, end tick),
+    each note-on paired with the next note-off (or velocity-0 note-on) of the same
+    track, channel and key; a note never ended has an end of None. controls is a
+    list of (SMF track, tick, channel, controller, value), in file order.
+    """
+    with open(path, "rb") as handle:
+        data = handle.read()
+
+    def vlq(body, i):
+        value = 0
+        while True:
+            byte = body[i]
+            i += 1
+            value = (value << 7) | (byte & 0x7F)
+            if not byte & 0x80:
+                return value, i
+
+    notes, controls, pos, chunk = [], [], 14, -1
+    while pos + 8 <= len(data):
+        tag, length = data[pos:pos + 4], struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        body = data[pos + 8:pos + 8 + length]
+        pos += 8 + length
+        if tag != b"MTrk":
+            continue
+        chunk += 1
+        tick = i = 0
+        running = None
+        open_notes = {}
+        while i < len(body):
+            delta, i = vlq(body, i)
+            tick += delta
+            if body[i] & 0x80:
+                status = body[i]
+                i += 1
+                running = status if status < 0xF0 else None
+            else:
+                status = running
+            kind, channel = status & 0xF0, status & 0x0F
+            if status == 0xFF:
+                meta = body[i]
+                size, i = vlq(body, i + 1)
+                i += size
+                if meta == 0x2F:
+                    break
+            elif status in (0xF0, 0xF7):
+                size, i = vlq(body, i)
+                i += size
+            elif kind in (0x80, 0x90):
+                key, velocity = body[i], body[i + 1]
+                i += 2
+                if kind == 0x90 and velocity > 0:
+                    note = [chunk, channel, key, velocity, tick, None]
+                    notes.append(note)
+                    open_notes.setdefault((channel, key), []).append(note)
+                else:
+                    pending = open_notes.get((channel, key))
+                    if pending:
+                        pending.pop(0)[5] = tick
+            elif kind == 0xB0:
+                controls.append((chunk, tick, channel, body[i], body[i + 1]))
+                i += 2
+            elif kind in (0xA0, 0xE0):
+                i += 2
+            else:
+                i += 1
+    return [tuple(note) for note in notes], controls
+
+
+def check_midi_events(relative, notes, controls=None):
+    """A check that a written .mid (relative to -o; {stem} is the fixture's name)
+    holds exactly `notes`, as (channel, key, velocity, start, end) tuples in any
+    order, and, for each controller named in `controls` ({controller number:
+    [(channel, tick, value), ...]}), exactly those events of it, in time order,
+    each on the channel named. Other controllers are not looked at."""
+    def check(out_dir, stem):
+        path = os.path.join(out_dir, relative.format(stem=stem))
+        if not os.path.isfile(path):
+            return "%s was not written" % relative.format(stem=stem)
+        found_notes, found_controls = read_midi_events(path)
+        got = sorted((n[1], n[2], n[3], n[4], n[5]) for n in found_notes)
+        want = sorted(notes)
+        if got != want:
+            return "notes (channel, key, velocity, start, end) are %s, expected %s" % (got, want)
+        for number, wanted in (controls or {}).items():
+            got_events = [(c[2], c[1], c[4]) for c in found_controls if c[3] == number]
+            if got_events != list(wanted):
+                return "controller %d events (channel, tick, value) are %s, expected %s" % (number, got_events, list(wanted))
+        return None
+    return check
+
+
 def check_ima_pcm(out_dir, stem):
     wav = os.path.join(out_dir, stem + ".wav")
     if not os.path.isfile(wav):
@@ -2679,6 +2928,15 @@ def check_distinct_mids(count):
         return None
     return check
 
+def mute_case(mode, notes, hard_stop):
+    names = {1: "mutes the notes after it only", 2: "mutes and releases the track's sounding notes",
+             3: "mutes and stops them at once (all sound off on the track's channel)",
+             4: "does nothing, a value of 4 or more is no mode"}
+    return Case("seq-mute-mode-%d" % mode, "a loose .bcseq: track mute mode %d %s" % (mode, names[mode]),
+                lambda: build_mute_sequence(mode), 0, r"\S", r"ERROR IN",
+                ext=".bcseq",
+                check=check_midi_events("{stem}.mid", notes, {120: [(0, 12, 0)] if hard_stop else []}))
+
 
 # ---------------------------------------------------------------------------
 # The fixture table. `marker` is a regex searched in stdout + stderr; `forbid`
@@ -2799,6 +3057,55 @@ CASES = [
     Case("standalone-cseq-label-refused", "a loose .bcseq whose label the file system refuses as a name fails that input instead of reporting success",
          build_standalone_cseq_label_refused, 1, r"ERROR IN", None,
          ext=".bcseq", check=check_not_written("{stem}/" + "A" * 300 + ".mid")),
+    Case("seq-velocity-range", "a loose .bcseq: velocity range (0xB3) scales each later note-on velocity by range/127",
+         build_velocity_range_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_midi_events("{stem}.mid", [(0, 58, 100, 0, 12), (0, 60, 50, 12, 24),
+                                                (0, 62, 64, 24, 36), (0, 65, 100, 36, 48)])),
+    mute_case(1, [(0, 60, 100, 0, 48), (0, 64, 100, 24, 48), (0, 66, 100, 24, 54)], False),
+    mute_case(2, [(0, 60, 100, 0, 12), (0, 64, 100, 24, 48), (0, 66, 100, 24, 54)], False),
+    mute_case(3, [(0, 60, 100, 0, 12), (0, 64, 100, 24, 48), (0, 66, 100, 24, 54)], True),
+    mute_case(4, [(0, 60, 100, 0, 48), (0, 62, 100, 12, 36), (0, 64, 100, 24, 48), (0, 66, 100, 24, 54)], False),
+    Case("seq-mute-mode-2-tie", "a loose .bcseq: track mute mode 2 ends a held tie where it runs, not at the Fin",
+         build_mute_release_tie_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 24)])),
+    Case("seq-mute-mode-3-after-release", "a loose .bcseq: track mute mode 3 after a mode 2 finds no channel to stop (no All Sound Off), but does after a new note",
+         build_mute_stop_after_release_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12), (0, 62, 100, 20, 30)],
+                                 {120: [(0, 30, 0)]})),
+    Case("seq-mute-mode-3-after-detach", "a loose .bcseq: track mute mode 3 after a tie edge or mono on finds no channel to stop (no All Sound Off)",
+         build_mute_stop_after_detach_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 6), (0, 62, 100, 12, 18)],
+                                 {120: []})),
+    Case("seq-release-at-tie-edge", "a loose .bcseq: a note not waited for is released at a tie edge, whichever way the tie goes and even when it was already off",
+         build_release_at_tie_edge_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12), (0, 62, 100, 18, 24)])),
+    Case("seq-release-at-mono-on", "a loose .bcseq: a note not waited for is released where mono turns on, and not where it turns off",
+         build_release_at_mono_on_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12), (0, 62, 100, 18, 48)])),
+    Case("seq-release-at-mono-on-tie", "a loose .bcseq: a held tie is closed where mono turns on, not at the Fin",
+         build_release_at_mono_on_tie_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 24)])),
+    Case("seq-tie-velocity-range", "a loose .bcseq: a velocity range changing under a tie does not split the tie's segment",
+         build_tie_velocity_range_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 24)])),
+    Case("seq-fin-release", "a loose .bcseq: a note not waited for is released where its track reaches Fin",
+         build_fin_release_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12)])),
+    Case("seq-envelope-reset", "a loose .bcseq: envelope reset (0xFB) sends the controllers its overrides set back to 64",
+         build_envelope_reset_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq",
+         check=check_midi_events("{stem}.mid", [(0, 60, 100, 0, 12), (0, 62, 100, 12, 24)],
+                                 {73: [(0, 0, 96), (0, 12, 64)], 75: [(0, 0, 64)],
+                                  72: [(0, 0, 72), (0, 12, 64)]})),
+    Case("seq-mute-mode-3-track9", "a loose .bcseq: track 9 is moved off the GM drum channel and its mute mode 3 sends All Sound Off on the channel it moved to",
+         build_mute_stop_track9_sequence, 0, r"\S", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(1, 60, 100, 0, 12)], {120: [(1, 12, 0)]})),
+    Case("seq-velocity-range-to-zero", "a loose .bcseq: a velocity range that scales a velocity to 0 leaves that note out and says so",
+         build_velocity_range_to_zero_sequence, 0, r"content skipped or approximated", r"ERROR IN",
+         ext=".bcseq", check=check_midi_events("{stem}.mid", [(0, 62, 1, 12, 24)])),
     Case("standalone-cbnk-empty", "a loose .bcbnk that names no sample converts to a .sf2",
          build_standalone_cbnk_empty, 0, r"\S", r"ERROR IN",
          ext=".bcbnk", check=check_written("{stem}.sf2")),

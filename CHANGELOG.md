@@ -930,6 +930,63 @@ House rules:
   93-archive corpus (313,739 files, stdout and stderr identical); a run that
   used to succeed while dropping a file now exits 1 naming it.
 
+- **A converted `.mid` ends the notes a track did not wait for at a tie edge
+  and where mono turns on (#80).** On the console either edge of the tie
+  command (`0xC8`, even one that leaves the tie as it was) and mono on (`0xB2`
+  with a nonzero value) release every channel the track owns, so a note written
+  without note-wait that is still sounding there ends there, and a held tie
+  closes there. caesar wrote such a note at its full length; it now ends it at
+  that tick, the same release a Fin and the mute modes 2 and 3 already do (a
+  held tie already closed at a tie edge, and now does at mono on). Mono off
+  releases nothing. A note the damper pedal keeps held past its length is still
+  not ended (approximated). Output impact: output-identical over the 93-archive
+  corpus: no sequence in it has a note it did not wait for still sounding at
+  either command, so this entry changes no `.mid` there (the corpus A/B shows
+  only the entry below's 39 `.mid`, with the same hashes); no other file,
+  stdout or stderr changes either.
+  Synthetic fixtures cover it. `caesar-play` is unaffected (it released at both
+  commands already).
+
+- **A converted `.mid` follows a sequence's track mute, velocity range and
+  envelope reset (#3).** Track mute (`0xDD`) is a mode, as on the console: 0
+  unmutes; 1 mutes, so the notes after it are not written while the notes
+  already sounding keep their length; 2 mutes and ends the notes the track
+  wrote without waiting for, and a held tie, at that tick (a waited note that
+  the damper pedal keeps held past its length is not ended: approximated); 3
+  does the same and, when a note has started since the track's channels were
+  last released, sends All Sound Off (CC120) on the track's channel, which also
+  cuts the release tails of notes it let go earlier (the console's stop reaches
+  only the channels still on the track's list, so a mode 3 after a mode 2, a
+  tie edge, mono on or a re-open writes none; All Sound Off cuts every voice of
+  the channel, so an older released tail still ringing beside a new note is cut
+  too, which MIDI cannot avoid); 4 and above do nothing. A muted track keeps
+  its timing. Velocity range (`0xB3`) scales each later note-on velocity of the
+  track by range/127, and does not split a tie's segment when it changes under
+  a tie; a velocity of 1 to 127 that it scales to 0 is not written (a note-on
+  of velocity 0 is a note-off in MIDI, and raising it to 1 would sound a note
+  the console keeps silent) and is reported. Envelope reset (`0xFB`) sends the
+  attack, decay and release controllers (CC73, CC75, CC72) of a track back to
+  64, the neutral value of the `(arg / 2) + 64` mapping their commands use, for
+  each one the track had moved. These three commands no longer raise a notice
+  of their own, since they no longer drop anything; the main-send (`0xDB`) and
+  fx-send-C (`0xDE`) notices stay and now say why nothing is written (MIDI has
+  no dry-send controller, and the engine ignores fx send C). A note a track has
+  not waited for was already released where the track reaches its Fin. The
+  length-0-note notices are no longer raised for a note that is not written
+  (a muted track's, or one whose velocity is out of range, 0 as written, or
+  scaled to 0); no archive of the corpus has its notices changed by that.
+  Output impact:
+  changes `.mid` only, 39 of the 45,019 `.mid` in the 93-archive corpus (in
+  JokerSound, mgSht and mgZmb: each gains CC72, CC73 or CC75 events at an
+  envelope reset, 103 events in all; a parse of every changed file shows no
+  note, other event or end-of-track time differing). The mute modes 1 to 3 and
+  `0xB3` do not occur in the corpus (the 256 `0xDD` in the two GardenSound
+  archives are all mode 0 on an unmuted track), so synthetic fixtures are what
+  cover them. stderr: the "mute", "velocity range" and "envelope reset"
+  categories disappear and the main-send one is reworded, in 6 archives;
+  stdout and every other file are unchanged. `caesar-play` is unaffected.
+  Evidence in `docs/HISTORY.md`.
+
 - **A drum kit is reachable from any channel of a converted `.mid` (#65).** A
   kit (a bank instrument of type `0x6002`) was written to SoundFont bank 128
   only, but a sequence's program change selects it like any instrument, through

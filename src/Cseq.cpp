@@ -899,6 +899,11 @@ namespace
 	// channel map in CseqMidiSink's constructor).
 	constexpr int DRUM_CHANNEL = 9;
 
+	// The MIDI channel-mode controller "All Sound Off": every voice of the
+	// channel stops at once, release tails included, and nothing else changes
+	// (libsmfcx.h names no constant for it).
+	constexpr int CC_ALL_SOUND_OFF = 120;
+
 	// Roland GS DT1 (F0 41 10 42 12 <addr> <data> <sum> F7): address 40 10 15 is
 	// part 10's "Use for Rhythm Part", data 00 = OFF (a normal melodic part);
 	// checksum 1B = (128 - ((0x40+0x10+0x15+0x00) & 0x7F)) & 0x7F. Emitted lazily
@@ -909,11 +914,13 @@ namespace
 
 	// The plain notes the running routine of a track wrote without waiting for
 	// them (note-wait off): each goes on sounding after the command that wrote
-	// it, so it can still be sounding when the track reaches Fin, where the
-	// console releases it. The Fin's tick is not known when a note is written, so
-	// the note's span is kept here and its end moved at the Fin (see
-	// releaseNotesAtFin). A note the track waits for ends at or before any later
-	// Fin and is not kept. The list starts empty for every routine.
+	// it, so it can still be sounding when the track reaches Fin, a mute that
+	// releases it (0xDD modes 2 and 3), a tie edge (0xC8) or mono on (0xB2),
+	// where the console releases it. That tick
+	// is not known when a note is written, so the note's span is kept here and
+	// its end moved then (see releaseNotes). A note the track waits for ends at
+	// or before any later command and is not kept. The list starts empty for
+	// every routine.
 	struct UnwaitedNote
 	{
 		uint32_t start;
@@ -968,6 +975,12 @@ namespace
 		// their length).
 		bool tieMode(int track) const { return emit[track].tieOn; }
 
+		// Whether the command last handed to command() put a note into the .mid (or
+		// into a tie's voice). False for anything that is not a note, for a note of
+		// a muted track, and for one whose velocity cannot be written (out of range,
+		// or 0 as written or after a velocity range).
+		bool wroteNote() const { return noteWritten; }
+
 		// `track` is still running when the conversion stops at endTick, held by
 		// a sound only the game would stop: a held tie closes at endTick, and at
 		// least minHold ticks after it began, with a notice. Returns the tick the
@@ -981,8 +994,10 @@ namespace
 		// a held tie closes there, one tick later if it only began there.
 		void closeTieAtRelease(int track, uint32_t release);
 
-		// `track` reached Fin at `tick`: the notes it is still sounding end here.
-		void releaseNotesAtFin(int track, uint32_t tick);
+		// The console releases what `track` is sounding at `tick`: a Fin, a mute
+		// that does (0xDD modes 2 and 3), a tie edge (0xC8) or mono on (0xB2). Each note the routine wrote without
+		// waiting for it that would still sound ends here instead.
+		void releaseNotes(int track, uint32_t tick);
 
 		// `track` ended at the whole-song loop closed by the jump at `jump`, at
 		// `tick`: mark the loop span.
@@ -1041,7 +1056,7 @@ namespace
 			// is ignored for audio (NoteOn stores length -1, which never counts down,
 			// so the voice sustains through gates and rests), and the voice releases
 			// only at the next tie command -- BOTH edges release and free the track's
-			// channels -- a Fin, or the track's end (NW4R SeqTrack::NoteOn /
+			// channels -- mono on, a Fin, or the track's end (NW4R SeqTrack::NoteOn /
 			// UpdateChannelLength / MML_SET_TIE; note-wait still advances track time
 			// by the length argument as usual). MIDI has no "retune the sounding
 			// note" event a GM/SF2 player honours, so a tie region flattens to
@@ -1055,9 +1070,40 @@ namespace
 			uint32_t tieStart = 0;
 			uint32_t tieCmdOffset = 0;
 			int32_t tieKey = 0;
+			// The velocity the segment is written with (after the velocity range), and
+			// the velocity its note carried in the sequence: a later tied note with the
+			// same key and the same carried velocity continues the segment. The player's
+			// tie ignores velocity altogether, so a velocity range that changes under a
+			// tie must not split it; only the carried velocity does, as before.
 			int32_t tieVel = 0;
+			int32_t tieRawVel = 0;
+
+			// Velocity range (0xB3, SeqTrack +0x85, 127 until set): every note-on
+			// velocity of the track is scaled by range/127. A re-open keeps it.
+			int32_t velRange = 127;
+
+			// Track mute (0xDD, SeqTrack +0x48): a muted track skips its notes and
+			// keeps their timing. Modes 2 and 3 also end what the track is sounding
+			// when they run. A re-open keeps the flag.
+			bool muted = false;
+
+			// The value the attack (0xD0 -> CC73), decay (0xD1 -> CC75) and release
+			// (0xD3 -> CC72) overrides last put on the wire, in that order; -1 =
+			// never sent. The envelope reset (0xFB) sends the neutral 64 again for
+			// each one that is away from it.
+			int32_t envWire[3] = { -1, -1, -1 };
 
 			// Per routine: reset by beginRun.
+			//
+			// Whether the track has a voice on the console's channel list for it: a note
+			// has started since the last time the list was emptied (a re-open, mute mode
+			// 2 or 3, a tie on or off, mono on). Mute mode 3 stops only the channels on
+			// that list, so it sends All Sound Off only while this holds. It is not
+			// cleared when the last voice ends by itself (a one-shot wave running out,
+			// a timed note whose release has finished), which also frees its channel on
+			// the console; a mode 3 after that sends an All Sound Off with nothing to
+			// cut. Accepted: the converter has no clock for the end of a release.
+			bool voicesAttached = false;
 			vector<UnwaitedNote> unwaitedNotes;
 			// Entries that have ended are swept out when the list has doubled since the
 			// last sweep, so the sweep costs a constant per note however many are
@@ -1081,6 +1127,9 @@ namespace
 
 		int channelOf[16];
 		bool rhythmOffPending = false;
+
+		// See wroteNote.
+		bool noteWritten = false;
 
 		// The highest end tick of any finished routine of each index. Routines of
 		// one index share one SMF track, so this -- not the last end alone -- is
@@ -1155,6 +1204,7 @@ namespace
 	{
 		TrackEmit& e = emit[track];
 
+		e.voicesAttached = false;
 		e.unwaitedNotes.clear();
 		e.unwaitedSweepAt = 64;
 		e.offsetTime.clear();
@@ -1189,6 +1239,7 @@ namespace
 		const uint32_t tieCmdOffset = e.tieCmdOffset;
 		const int32_t tieKey = e.tieKey;
 		const int32_t tieVel = e.tieVel;
+		const int32_t tieRawVel = e.tieRawVel;
 
 		if (!tieHeld)
 		{
@@ -1198,11 +1249,18 @@ namespace
 		tieHeld = false;
 
 		if ((end > tieStart)
-			&& !smfInsertNote(smf, tieStart, channelOf[track], track, tieKey, tieVel, end - tieStart)
-			&& (tieVel > 127))
+			&& !smfInsertNote(smf, tieStart, channelOf[track], track, tieKey, tieVel, end - tieStart))
 		{
-			Ctx.Warning(dataOffset + 8 + tieCmdOffset, "note velocity out of MIDI range; note dropped",
-				"MIDI notes dropped (velocity out of range)");
+			if (tieVel > 127)
+			{
+				Ctx.Warning(dataOffset + 8 + tieCmdOffset, "note velocity out of MIDI range; note dropped",
+					"MIDI notes dropped (velocity out of range)");
+			}
+			else if ((tieRawVel > 0) && (tieVel == 0))
+			{
+				Ctx.Warning(dataOffset + 8 + tieCmdOffset, "note velocity scaled to 0 by the velocity range; note dropped",
+					"MIDI notes dropped (velocity range scaled the velocity to 0)");
+			}
 		}
 	}
 
@@ -1232,17 +1290,17 @@ namespace
 		}
 	}
 
-	// The track has reached Fin: the console closes it and releases every note
-	// it is still sounding, at this tick. Each note the routine wrote without
-	// waiting for it that would still sound now ends here instead. A note that
-	// began in this very tick keeps one tick: a note-off written at its own
-	// note-on tick sorts ahead of it and would leave it sounding. Notes that end
-	// at or before this tick, and notes of earlier routines, are not touched.
-	void CseqMidiSink::releaseNotesAtFin(int track, uint32_t absTime)
+	// The console releases every note the track is sounding, at this tick: its
+	// Fin closes it, and the mute modes 2 and 3 (0xDD), a tie edge (0xC8) and
+	// mono on (0xB2) release the channels it owns. Each note the routine wrote without waiting for it that would still
+	// sound now ends here instead. A note that began in this very tick keeps one
+	// tick: a note-off written at its own note-on tick sorts ahead of it and
+	// would leave it sounding. Notes that end at or before this tick, and notes
+	// of earlier routines, are not touched. A note moved is kept at its new end,
+	// so a later release (a Fin after a mute) finds the end it now has.
+	void CseqMidiSink::releaseNotes(int track, uint32_t absTime)
 	{
-		const vector<UnwaitedNote>& unwaitedNotes = emit[track].unwaitedNotes;
-
-		for (const UnwaitedNote& note : unwaitedNotes)
+		for (UnwaitedNote& note : emit[track].unwaitedNotes)
 		{
 			if (note.end <= absTime)
 			{
@@ -1253,7 +1311,10 @@ namespace
 
 			if (newEnd < note.end)
 			{
-				smfMoveNoteEnd(smf, track, note.channel, note.key, note.end, newEnd);
+				if (smfMoveNoteEnd(smf, track, note.channel, note.key, note.end, newEnd))
+				{
+					note.end = newEnd;
+				}
 			}
 		}
 	}
@@ -1338,6 +1399,8 @@ namespace
 		const uint32_t here = dataOffset + 8 + i->first;
 		const int chan = channelOf[track];
 
+		noteWritten = false;
+
 		TrackEmit& e = emit[track];
 		int32_t& trackPan = e.trackPan;
 		int32_t& trackInitPan = e.trackInitPan;
@@ -1350,6 +1413,7 @@ namespace
 		uint32_t& tieCmdOffset = e.tieCmdOffset;
 		int32_t& tieKey = e.tieKey;
 		int32_t& tieVel = e.tieVel;
+		int32_t& tieRawVel = e.tieRawVel;
 		vector<UnwaitedNote>& unwaitedNotes = e.unwaitedNotes;
 		size_t& unwaitedSweepAt = e.unwaitedSweepAt;
 		const bool runCutOffActive = e.cutOffActive;
@@ -1358,6 +1422,17 @@ namespace
 		auto finalizeTie = [&](uint32_t end)
 		{
 			closeTie(track, end);
+		};
+
+		// An envelope override (0xD0 attack, 0xD1 decay, 0xD3 release) as its
+		// sound controller. What reached the wire is remembered for the envelope
+		// reset (0xFB).
+		auto sendEnvelope = [&](int slot, int controller, int32_t value)
+		{
+			if (emitCtrl(Ctx, smfInsertControl(smf, absTime, chan, track, controller, value), here))
+			{
+				e.envWire[slot] = value;
+			}
 		};
 
 		// A _t ramp commands the engine to glide from the parameter's current
@@ -1388,6 +1463,29 @@ namespace
 					len = 0;
 				}
 
+				// A muted track (0xDD) skips the note: nothing is written, and no
+				// GS rhythm-off SysEx either, since the note that would carry it
+				// never sounds. The track's wait is the VM's and does not change.
+				if (e.muted)
+				{
+					return;
+				}
+
+				// Velocity range (0xB3): the note-on velocity becomes vel * range /
+				// 127 (integer, as the engine's NoteOn computes it). A range of 127
+				// is the identity. A velocity outside 1..127 is left as written, so
+				// it is refused with its notice and a silent 0 stays silent.
+				const int32_t rawVel = i->second.Args[0];
+				const int32_t vel = ((rawVel > 0) && (rawVel <= 127)) ? ((rawVel * e.velRange) / 127) : rawVel;
+
+				// The player starts a voice for any velocity in 1..127 (the range can
+				// scale it to 0 and it still holds a channel), which is what mute
+				// mode 3 looks for.
+				if ((rawVel > 0) && (rawVel <= 127))
+				{
+					e.voicesAttached = true;
+				}
+
 				// This entry saturates all 16 tracks, so track 9 could not be
 				// relocated off the GM drum channel; emit the GS rhythm-part-off
 				// SysEx immediately before track 9's first note. Doing it lazily
@@ -1404,6 +1502,10 @@ namespace
 
 				if (tieOn)
 				{
+					// A tied note joins (or opens) the track's one voice; it is only
+					// absent from the .mid when its velocity cannot be written.
+					noteWritten = ((vel > 0) && (vel <= 127));
+
 					// One continuous voice: a key/velocity change closes the
 					// current segment (its audio ran to this tick) and opens
 					// the next; re-commanding the identical key and velocity
@@ -1411,7 +1513,7 @@ namespace
 					// continues. The length argument plays no audio role here
 					// (the note-wait advance below still uses it, as the
 					// engine does).
-					if (!tieHeld || (i->second.Cmd != tieKey) || (i->second.Args[0] != tieVel))
+					if (!tieHeld || (i->second.Cmd != tieKey) || (rawVel != tieRawVel))
 					{
 						finalizeTie(absTime);
 
@@ -1419,13 +1521,18 @@ namespace
 						tieStart = absTime;
 						tieCmdOffset = i->first;
 						tieKey = i->second.Cmd;
-						tieVel = i->second.Args[0];
+						tieVel = vel;
+						tieRawVel = rawVel;
 					}
 				}
 				// key is Cmd (< 0x80, always valid); a note is only rejected on its
-				// velocity. Velocity 0 is a legitimate silent note (the writer skips
-				// it and timing below still advances), so surface a drop only when
-				// the velocity is genuinely out of MIDI range, not merely zero.
+				// velocity. Velocity 0 as written is a legitimate silent note (the
+				// writer skips it and timing below still advances), so a drop is
+				// surfaced only when the velocity is out of MIDI range, or when a
+				// velocity range scaled a velocity of 1..127 down to 0: the player
+				// keeps that note, silent, and a note-on of velocity 0 is a note-off
+				// in MIDI, so it is not written either (and not raised to 1, which
+				// would sound).
 				else
 				{
 					// A note of length 0 sounds until something releases it or
@@ -1452,12 +1559,19 @@ namespace
 						}
 					}
 
-					const bool written = smfInsertNote(smf, absTime, chan, track, i->second.Cmd, i->second.Args[0], emitLen);
+					const bool written = smfInsertNote(smf, absTime, chan, track, i->second.Cmd, vel, emitLen);
 
-					if (!written && i->second.Args[0] > 127)
+					noteWritten = written;
+
+					if (!written && rawVel > 127)
 					{
 						Ctx.Warning(here, "note velocity out of MIDI range; note dropped",
 							"MIDI notes dropped (velocity out of range)");
+					}
+					else if (!written && (rawVel > 0) && (vel == 0))
+					{
+						Ctx.Warning(here, "note velocity scaled to 0 by the velocity range; note dropped",
+							"MIDI notes dropped (velocity range scaled the velocity to 0)");
 					}
 
 					// A note the track does not wait for goes on sounding after
@@ -1533,8 +1647,9 @@ namespace
 			else if (i->second.Cmd == 0xB2)
 			{
 				// Mono/poly: the engine's per-track voice-allocation flag (mono =
-				// a new note steals the track's previous voice; toggling it does
-				// nothing to already-sounding voices). This used to be emitted as
+				// a new note steals the track's previous voice). Turning it on also
+				// releases what the track is sounding (handled below); turning it
+				// off touches nothing. This used to be emitted as
 				// CC126/CC127, but those are Channel MODE messages, not channel
 				// controls: the MIDI 1.0 spec mandates an implicit All Notes Off
 				// on CC124-127, so a mid-track toggle -- 56 of the 249 corpus
@@ -1549,11 +1664,27 @@ namespace
 				// sequence itself; nothing is lost for suite stage 2.
 				Ctx.Warning(here, "mono/poly is a voice-allocation flag with no MIDI equivalent; dropped",
 					"mono/poly dropped (no MIDI equivalent)");
+
+				// Mono on releases every channel the track owns and empties its
+				// channel list (ReleaseAllChannel + FreeAllChannel): the notes the
+				// track wrote without waiting for end here, a held tie closes, and
+				// the list is empty again (see voicesAttached). Mono off does none
+				// of it. The flag itself is the notice above.
+				if (arg != 0)
+				{
+					releaseNotes(track, absTime);
+					closeTieAtRelease(track, absTime);
+
+					e.voicesAttached = false;
+				}
 			}
 			else if (i->second.Cmd == 0xB3)
 			{
-				Ctx.Warning(here, "velocity range not implemented; dropped",
-					"velocity range dropped (not implemented)");
+				// Velocity range: the track's note-on velocities are scaled by
+				// range/127 from here on (the note arm applies it). The range is
+				// the resolved byte, held to 0..127 like the player's. Zero corpus
+				// occurrences.
+				e.velRange = clamp(arg, 0, 127);
 			}
 			else if (i->second.Cmd == 0xB4)
 			{
@@ -1644,11 +1775,17 @@ namespace
 			else if (i->second.Cmd == 0xC8)
 			{
 				// Tie on/off. Both edges release the sounding voice on hardware
-				// (MML_SET_TIE releases and frees the track's channels before
-				// setting the flag), so either edge closes an open segment here.
-				// The flag is now the resolved value (plain, Var read or Rnd
-				// midpoint), so it always latches -- no stand-in to drop.
+				// (MML_SET_TIE runs ReleaseAllChannel + FreeAllChannel before
+				// setting the flag), so either edge closes an open segment here,
+				// ends the notes the track wrote without waiting for, and empties
+				// the channel list (see voicesAttached), whichever way the flag
+				// goes and whether or not it changes. The flag is now the resolved
+				// value (plain, Var read or Rnd midpoint), so it always latches --
+				// no stand-in to drop.
 				finalizeTie(absTime);
+				releaseNotes(track, absTime);
+
+				e.voicesAttached = false;
 
 				tieOn = (arg != 0);
 
@@ -1789,11 +1926,11 @@ namespace
 			}
 			else if (i->second.Cmd == 0xD0)
 			{
-				emitCtrl(Ctx, smfInsertControl(smf, absTime, chan, track, SMF_CONTROL_ATTACKTIME, (arg / 2) + 64), here);
+				sendEnvelope(0, SMF_CONTROL_ATTACKTIME, (arg / 2) + 64);
 			}
 			else if (i->second.Cmd == 0xD1)
 			{
-				emitCtrl(Ctx, smfInsertControl(smf, absTime, chan, track, SMF_CONTROL_DECAYTIME, (arg / 2) + 64), here);
+				sendEnvelope(1, SMF_CONTROL_DECAYTIME, (arg / 2) + 64);
 			}
 			else if (i->second.Cmd == 0xD2)
 			{
@@ -1804,7 +1941,7 @@ namespace
 			}
 			else if (i->second.Cmd == 0xD3)
 			{
-				emitCtrl(Ctx, smfInsertControl(smf, absTime, chan, track, SMF_CONTROL_RELEASETIME, (arg / 2) + 64), here);
+				sendEnvelope(2, SMF_CONTROL_RELEASETIME, (arg / 2) + 64);
 			}
 			else if (i->second.Cmd == 0xD4)
 			{
@@ -1905,8 +2042,14 @@ namespace
 			}
 			else if (i->second.Cmd == 0xDB)
 			{
-				Ctx.Warning(here, "main (dry) send not implemented; dropped",
-					"main send dropped (not implemented)");
+				// The main (dry) send: the level of the voice's direct path to the
+				// output, beside the two effect sends (0xD9/0xDA). MIDI has no dry-
+				// send controller. The nearest, CC7, is the channel volume the whole
+				// voice follows -- the effect sends included -- and 0xC1 already
+				// drives it, so mapping the send there would both clobber that
+				// volume and silence the reverb a wet-only voice is meant to keep.
+				Ctx.Warning(here, "main (dry) send has no MIDI equivalent (CC7 is the channel volume, which 0xC1 already sets); dropped",
+					"main send dropped (no MIDI equivalent)");
 			}
 			else if (i->second.Cmd == 0xDC)
 			{
@@ -1929,17 +2072,71 @@ namespace
 			}
 			else if (i->second.Cmd == 0xDD)
 			{
-				Ctx.Warning(here, "track mute not implemented; notes keep sounding",
-					"mute dropped (not implemented)");
+				// Track mute is a mode, the argument's low byte (SeqTrack::SetMute,
+				// disasm Session 8 Q4): 0 unmutes; 1 mutes, and the notes sounding
+				// are left alone; 2 mutes and releases every note the track is
+				// sounding; 3 mutes and stops them at once; 4 and above do nothing.
+				// A muted track skips its notes (the note arm) and keeps their
+				// timing, which is the VM's.
+				//
+				// The release ends the notes written without waiting (note-offs now)
+				// and closes a held tie. A note the track waited for has ended before
+				// any later command runs, so none is looked at; what stays approximated
+				// is a waited note the damper pedal keeps past its length (the pedal is
+				// CC64 in the .mid, where the console's release would end it). The
+				// stop is the same note-offs, plus All Sound
+				// Off on the track's channel: that cuts the release tails of notes the
+				// track let go earlier, as the console's channel stop does. It reaches
+				// only this track's voices, since a track has a MIDI channel to itself
+				// (channelOf is one to one, and track 9's relocation takes a channel no
+				// track of the entry uses).
+				//
+				// Both modes 2 and 3 empty the track's channel list, and the stop
+				// reaches only the channels still on it: a tail that a mode 2 (or a
+				// re-open, or a tie edge) detached keeps ringing through a later mode
+				// 3. All Sound Off is therefore sent only when a note has started since
+				// the list was last emptied (voicesAttached). It cuts every voice of the
+				// channel, and MIDI cannot cut one: a new note beside an older detached
+				// tail still ringing cuts that tail too, which is the approximation that
+				// remains.
+				const int32_t mode = arg & 0xFF;
+
+				if (mode == 0)
+				{
+					e.muted = false;
+				}
+				else if (mode <= 3)
+				{
+					if (mode >= 2)
+					{
+						const bool attached = e.voicesAttached;
+
+						releaseNotes(track, absTime);
+						closeTieAtRelease(track, absTime);
+
+						if ((mode == 3) && attached)
+						{
+							smfInsertControl(smf, absTime, chan, track, CC_ALL_SOUND_OFF, 0);
+						}
+
+						e.voicesAttached = false;
+					}
+
+					e.muted = true;
+				}
 			}
 			else if (i->second.Cmd == 0xDE)
 			{
 				// FX send C: the third aux bus. A real CTR command (zero corpus
 				// occurrences) that used to fall off the end of this chain with no
-				// trace at all. Buses A/B map to CC91/93; GM has no third effects
-				// send, so C drops -- but now visibly.
-				Ctx.Warning(here, "fx send C (third aux bus) has no MIDI equivalent; dropped",
-					"fx send C dropped (no MIDI equivalent)");
+				// trace at all. Buses A/B map to CC91/93. The 3DS sound engine has
+				// no third effect bus: its handler reads the byte and does nothing
+				// (disasm Session 8 Q10), so no MIDI controller (CC94/CC95 included)
+				// stands in for anything, and no sound is lost by not writing one.
+				// Still said once per sequence, since it shows the sequence was
+				// authored for an engine with a third bus.
+				Ctx.Warning(here, "fx send C (third aux bus): the engine has no such bus and ignores it; nothing written",
+					"fx send C not written (the engine ignores it; it has no third effect bus)");
 			}
 			else if (i->second.Cmd == 0xDF)
 			{
@@ -2020,8 +2217,23 @@ namespace
 			}
 			else if (i->second.Cmd == 0xFB)
 			{
-				Ctx.Warning(here, "envelope reset not implemented; dropped",
-					"envelope reset dropped (not implemented)");
+				// Envelope reset: the attack, decay, sustain, release and hold
+				// overrides all go back to "none", so the instrument's own envelope
+				// applies again. For the three that have a controller, that is the
+				// neutral 64 of the (arg / 2) + 64 mapping, sent for each one that is
+				// away from it; a track that never overrode them has nothing to undo.
+				// Sustain and hold have no controller (their own commands say so when
+				// they run), so there is nothing left to say here.
+				const int envelopeController[3] =
+					{ SMF_CONTROL_ATTACKTIME, SMF_CONTROL_DECAYTIME, SMF_CONTROL_RELEASETIME };
+
+				for (int slot = 0; slot < 3; ++slot)
+				{
+					if ((e.envWire[slot] >= 0) && (e.envWire[slot] != 64))
+					{
+						sendEnvelope(slot, envelopeController[slot], 64);
+					}
+				}
 			}
 			else if (i->second.Cmd == 0xFC)
 			{
@@ -2035,7 +2247,7 @@ namespace
 			else if ((i->second.Cmd == 0xFD) || (i->second.Cmd == 0xFE) || (i->second.Cmd == 0xFF))
 			{
 				// Return, AllocTrack, Fin: the VM's (Fin releases its notes
-				// through releaseNotesAtFin).
+				// through releaseNotes).
 			}
 			else
 			{
@@ -2627,21 +2839,27 @@ namespace
 
 		sink.command(exec.track, tick, exec.cmd, exec.primary, exec.noteWait, zeroLengthAs);
 
-		if (zeroLength && !unknownWhy.empty())
+		// What is said about a length-0 note is about how it is written, so a note
+		// that is not written (a muted track's, or one whose velocity cannot be
+		// written) gets none.
+		if (sink.wroteNote())
 		{
-			Ctx.Warning(pos(exec.cmd), unknownWhy, kZeroUnknownCategory);
-		}
-		else if ((m != nullptr) && !sink.tieMode(exec.track))
-		{
-			if (m->endless)
+			if (zeroLength && !unknownWhy.empty())
 			{
-				Ctx.Warning(pos(exec.cmd), "zero-length note on a sound only the game would stop; written to the end of the sequence",
-					kZeroHeldCategory);
+				Ctx.Warning(pos(exec.cmd), unknownWhy, kZeroUnknownCategory);
 			}
-			else if (m->sounds && !m->resolved)
+			else if ((m != nullptr) && !sink.tieMode(exec.track))
 			{
-				Ctx.Warning(pos(exec.cmd), "zero-length note whose wave is not in the archive; it ends at its release, or after one tick",
-					kZeroNoWaveCategory);
+				if (m->endless)
+				{
+					Ctx.Warning(pos(exec.cmd), "zero-length note on a sound only the game would stop; written to the end of the sequence",
+						kZeroHeldCategory);
+				}
+				else if (m->sounds && !m->resolved)
+				{
+					Ctx.Warning(pos(exec.cmd), "zero-length note whose wave is not in the archive; it ends at its release, or after one tick",
+						kZeroNoWaveCategory);
+				}
 			}
 		}
 
@@ -2739,7 +2957,7 @@ namespace
 		switch (why)
 		{
 			case SeqVmStop::Fin:
-				sink.releaseNotesAtFin(track, endTick);
+				sink.releaseNotes(track, endTick);
 				break;
 
 			case SeqVmStop::LoopBack:

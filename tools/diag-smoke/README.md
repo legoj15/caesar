@@ -173,6 +173,38 @@ names no sample, and writes a bank that names one out unconverted and says so in
 the default notice; `-cwav-adpcm-offset-outside` that a damaged loose wave stops at
 the bounds check. All of them fail on a build without the loose-file route.
 
+The `seq-*` fixtures are loose `.bcseq` files whose commands are written inline
+(`cseq_note`, `cseq_rest`, `cseq_padded`) and whose check (`check_midi_events`, with
+`read_midi_events`) reads the `.mid` back as events: the exact notes (channel, key,
+velocity, start and end tick) and the events of the controllers it names, each on the
+channel the expectation gives. They hold the sequence commands that decide what a `.mid`
+says about a track's notes:
+
+- velocity range (`0xB3`, a velocity scaled by range/127; one that changes under a tie
+  must not split the tie's segment; one that scales a velocity to 0 leaves the note out
+  and reports it);
+- track mute (`0xDD`): one fixture per mode, 1 to 4, plus mode 2 over a held tie. Mode 3
+  also expects All Sound Off (CC120), but only while a note has started since the track's
+  channels were last released, so there is one fixture for a mode 3 after a mode 2 and
+  one after a tie edge and mono on, where none is written. One fixture runs the mode 3 on
+  track 9, which is moved off the GM drum channel, to pin the All Sound Off to the channel
+  it moved to;
+- the envelope reset (`0xFB`): the controllers it moved go back to 64, held to the value
+  on the wire and not the argument;
+- the release of a note the track did not wait for, at its Fin (`seq-fin-release`), at
+  either edge of a tie command (`seq-release-at-tie-edge`, which includes a tie off while
+  the tie is already off) and where mono turns on and not where it turns off
+  (`seq-release-at-mono-on`, with `-tie` for a held tie).
+
+Each fails on a build without its rule, except four that pass on a build lacking the
+feature they sit beside, by design: `seq-fin-release` (the Fin rule was already in),
+`seq-mute-mode-4` (a value of 4 or more must not mute, which a build that mutes nothing
+passes; it is the guard against reading the mode as a boolean), `seq-tie-velocity-range`
+(it guards against a velocity-range implementation that splits ties, which a build
+without `0xB3` also passes) and `seq-mute-mode-3-track9` (a regression guard: the All
+Sound Off was already written on the channel the track was moved to, and this fixture
+holds it there; it passes on `400d07a`, before the fixture existed).
+
 More (`standalone-*-over-its-own-*`, `-name-collision`, `-is-another-input`,
 `-is-a-hard-link-of-the-input`, `-folder-is-an-input`, `-archive-over-a-loose-input`,
 `-loose-input-then-the-archive-over-it`) give caesar several inputs in one run, or an
